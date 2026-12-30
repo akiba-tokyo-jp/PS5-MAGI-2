@@ -1,0 +1,36 @@
+{
+  "schema": "ps5-magi2-dependencies-lock-v1",
+  "title_id": "PPSA99196",
+  "http_port": 8090,
+  "dual_rpc_port": 8091,
+  "radv_driver_contract": {
+    "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
+    "profile": "cumulative-compute-gl2-cache",
+    "radv_ps5_profile_cache_id": "c9a47e21b6084f3d91e52a70c48b19f6",
+    "driver_env_var": "PS5_VULKAN_DRIVER_ROOT",
+    "payload_sdk_env_var": "PS5_PAYLOAD_SDK"
+  },
+  "upstream_models": {
+    "dit_bf16_repo": "sand-ai/MAGI-2",
+    "comfy_quant_and_lora_repo": "Alissonerdx/MAGI-2-ComfyUI",
+    "non_moe_bf16_trunk": "lf_progressive/magi2_lf_non_moe_bf16.safetensors",
+    "moe_w4a8_shards_prefix": "w4a8_sharded/model-",
+    "dmd2_distill_lora": "loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+    "text_encoder": "qwen3.5_27b_w4a8_int.safetensors",
+    "text_tokenizer_repo": "Qwen/Qwen3.5-27B",
+    "video_decoder_repo": "sand-ai/MAGI-2-TurboVAED",
+    "audio_decoder_repo": "earlab/EAR_VAE",
+    "ref_video_vae_repo": "Wan-AI/Wan2.2-TI2V-5B",
+    "audio_stats": "audio_latent_stats.safetensors"
+  },
+  "quantization_layout": {
+    "trunk_magic": "MG2TRK01",
+    "moe_bundle_magic": "MG2MOE21",
+    "expert_iq2xs_gate_up_bytes": 606208,
+    "expert_iq2xs_down_bytes": 303104,
+    "expert_iq2xs_total_bytes": 909312,
+    "expert_o_direct_sectors_4k": 222,
+    "experts_per_layer": 4096,
+    "moe_layer_payload_bytes": 3724541952
+  }
+}

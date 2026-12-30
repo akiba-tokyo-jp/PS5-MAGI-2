@@ -1,0 +1,81 @@
+{
+  "schema": "ps5-magi2-geometry-v1",
+  "model_architecture": {
+    "model_id": "sand-ai/MAGI-2",
+    "total_parameters_approx": 482000000000,
+    "active_parameters_approx": 27000000000,
+    "num_layers": 40,
+    "hidden_size": 6144,
+    "head_dim": 128,
+    "num_heads_q": 64,
+    "num_heads_kv": 8,
+    "gqa_ratio": 8,
+    "video_in_channels": 48,
+    "audio_in_channels": 64,
+    "text_in_channels": 5120,
+    "time_channel_dim": 64,
+    "time_pos_fps": 5.0,
+    "video_vae_stride": [4, 16, 16],
+    "audio_sample_rate_hz": 44100,
+    "audio_hop_samples": 1024,
+    "intermediate_size": 16384,
+    "mm_layers": [0, 1, 38, 39],
+    "num_modalities": 3,
+    "use_multimodal_rope": true,
+    "fourier_rope_axes": 4,
+    "fourier_rope_bands": 16,
+    "rms_norm_eps": 1e-06,
+    "swiglu7_gate_max": 7.0,
+    "swiglu7_linear_abs_max": 7.0,
+    "swiglu7_alpha": 1.702,
+    "mhc_config": {
+      "num_stream": 4,
+      "wide_hidden_size": 24576,
+      "proj_out_dim": 24,
+      "sinkhorn_iters": 20,
+      "norm_eps": 1e-06,
+      "sinkhorn_eps": 1e-12
+    },
+    "moe_config": {
+      "moe_layers": [
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+      ],
+      "num_heads": 16,
+      "split_merge_intermediate_size": 8192,
+      "head_input_dim": 512,
+      "num_experts_per_head": 256,
+      "total_routed_experts_per_layer": 4096,
+      "top_k_per_head": 8,
+      "route_scale": 5.16,
+      "expert_intermediate_size": 2048,
+      "shared_expert_intermediate_size": 2048,
+      "modality_specific_expert_intermediate_size": 2048
+    },
+    "sampling_defaults": {
+      "video_shift": 7.0,
+      "audio_shift": 3.0,
+      "dmd2_lora_default": "loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+      "dmd2_recommended_steps": 6,
+      "base_recommended_steps": 16,
+      "cfg_scale": 1.0
+    }
+  },
+  "ps5_memory_and_cache_targets": {
+    "trunk_magic": "MG2TRK01",
+    "moe_bundle_magic": "MG2MOE21",
+    "rpc_request_magic": "MG2Q",
+    "rpc_response_magic": "MG2R",
+    "o_direct_alignment_bytes": 4096,
+    "min_free_direct_ram_bytes": 1073741824,
+    "min_free_flexible_ram_bytes": 276824064,
+    "max_direct_ram_suballocation_bytes": 2133525504,
+    "max_spirv_shader_bytes": 32768,
+    "direct_ram_resident_trunk_banks": 4,
+    "o_direct_moe_ring_buffers": 2,
+    "o_direct_moe_ring_slot_bytes": 67108864,
+    "activation_arena_bytes": 536870912,
+    "wire_residual_quant_modes": ["q8_0", "q4_0"],
+    "default_wire_residual_quant": "q4_0"
+  }
+}

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+// Isolated Binary Storage & Dual-PS5 Wire Protocol Format for PS5-MAGI-2
+// (Title PPSA99196, HTTP :8090, Head<->Tail RPC :8091).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Isolated file & RPC magics (never overlap PPSA99195 / PS5-MuseGlimmer-1.5)
+#define MAGI2_TRUNK_MAGIC_STR   "MG2TRK01"
+#define MAGI2_MOE_MAGIC_STR     "MG2MOE21"
+#define MAGI2_RPC_REQ_MAGIC     0x5132474Du // "MG2Q" little-endian
+#define MAGI2_RPC_RESP_MAGIC    0x5232474Du // "MG2R" little-endian
+
+#define MAGI2_O_DIRECT_ALIGN    4096u
+#define MAGI2_MAX_BANK_BYTES    2133525504ull // <= 1.987 GiB PS5 Direct-RAM suballocation cap
+#define MAGI2_MIN_DIRECT_FLOOR  1073741824ull // >= 1,024 MiB Direct RAM floor
+#define MAGI2_MIN_FLEX_FLOOR    276824064ull  // >= 264 MiB Flexible RAM floor
+#define MAGI2_MAX_SPIRV_BYTES   32768u        // < 32 KiB RDNA 2 SQC I-cache limit
+
+// Tensor quantization type IDs
+enum Magi2DType {
+    MAGI2_DTYPE_F32    = 0,
+    MAGI2_DTYPE_F16    = 1,
+    MAGI2_DTYPE_BF16   = 2,
+    MAGI2_DTYPE_Q4_0   = 3,
+    MAGI2_DTYPE_Q8_0   = 4,
+    MAGI2_DTYPE_IQ4_XS = 5,
+    MAGI2_DTYPE_IQ2_XS = 6,
+};
+
+// Pipeline roles
+enum Magi2PipelineRole {
+    MAGI2_ROLE_STANDALONE = 0,
+    MAGI2_ROLE_HEAD       = 1, // PreAdapter + Layers [0..19]
+    MAGI2_ROLE_TAIL       = 2, // Layers [20..39] + PostAdapter
+};
+
+// Modalities matching upstream sand-ai/MAGI-2
+enum Magi2Modality {
+    MAGI2_MOD_VIDEO = 0,
+    MAGI2_MOD_AUDIO = 1,
+    MAGI2_MOD_TEXT  = 2,
+    MAGI2_NUM_MODALITIES = 3,
+};
+
+#pragma pack(push, 1)
+
+// 128-byte GDDR6-resident trunk header ("MG2TRK01")
+typedef struct Magi2TrunkHeader {
+    char     magic[8];            // "MG2TRK01"
+    uint32_t version;             // 1
+    uint32_t role;                // Magi2PipelineRole
+    uint32_t num_layers_total;    // 40 (or mini-config count)
+    uint32_t layer_start;         // 0 for Head, 20 for Tail
+    uint32_t layer_end_inclusive; // 19 for Head, 39 for Tail
+    uint32_t hidden_size;         // 6144
+    uint32_t head_dim;            // 128
+    uint32_t num_heads_q;         // 64
+    uint32_t num_heads_kv;        // 8
+    uint32_t num_streams;         // 4 (mHC)
+    uint32_t intermediate_size;   // 16384 (dense layers)
+    uint32_t split_merge_size;    // 8192
+    uint32_t moe_num_heads;       // 16
+    uint32_t moe_experts_per_head;// 256
+    uint32_t moe_top_k;           // 8
+    float    moe_route_scale;     // 5.16f
+    uint32_t moe_expert_interm;   // 2048
+    uint32_t shared_expert_interm;// 2048
+    uint32_t modality_expert_interm;// 2048
+    uint32_t video_in_channels;   // 48
+    uint32_t audio_in_channels;   // 64
+    uint32_t text_in_channels;    // 5120
+    uint32_t num_tensors;         // count of Magi2TensorEntry records following header
+    uint32_t num_banks;           // count of <= 1.987 GiB Direct-RAM banks
+    uint64_t data_section_offset; // 4096-byte aligned start of raw tensor data
+    uint64_t total_file_bytes;
+    uint8_t  dmd2_lora_fused;     // 1 if 4-6 step DMD2 LoRA is pre-baked
+    uint8_t  reserved[15];
+} Magi2TrunkHeader;
+
+// 128-byte tensor directory entry inside MG2TRK01
+typedef struct Magi2TensorEntry {
+    char     name[72];            // null-terminated upstream tensor name
+    uint32_t dtype;               // Magi2DType
+    uint32_t ndim;                // 1..3
+    uint64_t shape[3];            // [d0, d1, d2], unused dims = 1
+    uint32_t bank_index;          // Direct-RAM bank index (0..3), each bank <= 1.987 GiB
+    uint64_t file_offset;         // 64-byte aligned absolute offset in .mg2trk
+    uint64_t byte_length;         // exact payload byte length
+} Magi2TensorEntry;
+
+// 4096-byte O_DIRECT per-layer MoE bundle header ("MG2MOE21")
+// In full MAGI-2:
+//   d_head = 512 (2 IQ2_XS superblocks = 148 B/row), f_expert = 2048 (8 IQ2_XS superblocks = 592 B/row)
+//   gate_up [2*f, d] = 4096 * 148 = 606,208 B
+//   down    [d, f]   =  512 * 592 = 303,104 B
+//   expert_stride    = 909,312 B == exact 222 * 4096 B O_DIRECT sectors (0 padding bytes!)
+typedef struct Magi2MoeBundleHeader {
+    char     magic[8];            // "MG2MOE21"
+    uint32_t version;             // 1
+    uint32_t layer_index;         // 2..37
+    uint32_t dtype;               // MAGI2_DTYPE_IQ2_XS (or MAGI2_DTYPE_IQ4_XS / F32 in mini fixtures)
+    uint32_t num_heads;           // 16
+    uint32_t experts_per_head;    // 256
+    uint32_t total_experts;       // 4096
+    uint32_t d_head;              // 512
+    uint32_t expert_interm;       // 2048
+    uint64_t gate_up_bytes;       // bytes of W_gate_up [2*expert_interm, d_head] per expert
+    uint64_t down_bytes;          // bytes of W_down [d_head, expert_interm] per expert
+    uint64_t expert_stride_bytes; // 4096-aligned stride per expert (909,312 B for full IQ2_XS)
+    uint64_t experts_base_offset; // 4096 (start of expert 0)
+    uint64_t total_file_bytes;    // 4096 + total_experts * expert_stride_bytes
+    uint8_t  reserved[4008];      // pad header to exact 4096 B O_DIRECT page
+} Magi2MoeBundleHeader;
+
+// Dual-PS5 Head <-> Tail Binary RPC Commands (:8091 TCP_NODELAY)
+enum Magi2RpcCommand {
+    MAGI2_RPC_PING_STATUS   = 1,
+    MAGI2_RPC_INIT_SESSION  = 2, // Uploads static per-generation context (modality, perm, inv_perm, rope, valid)
+    MAGI2_RPC_FORWARD_TAIL  = 3, // Streams quantized [L, 4*hidden] after Layer 19 -> returns [L, out_dim] FP32 velocity
+    MAGI2_RPC_CLOSE_SESSION = 4,
+};
+
+typedef struct Magi2RpcReqHeader {
+    uint32_t magic;               // MAGI2_RPC_REQ_MAGIC ("MG2Q")
+    uint16_t cmd;                 // Magi2RpcCommand
+    uint16_t wire_dtype;          // MAGI2_DTYPE_Q4_0 or MAGI2_DTYPE_Q8_0 or MAGI2_DTYPE_F32
+    uint32_t session_id;
+    uint32_t step_index;
+    uint32_t seq_total;           // L (padded sequence rows)
+    uint32_t seq_valid;           // valid active tokens
+    uint32_t wide_hidden;         // num_streams * hidden_size (24576)
+    uint32_t payload_bytes;
+} Magi2RpcReqHeader;
+
+typedef struct Magi2RpcRespHeader {
+    uint32_t magic;               // MAGI2_RPC_RESP_MAGIC ("MG2R")
+    uint16_t status;              // 0 = OK, non-zero = error
+    uint16_t wire_dtype;          // MAGI2_DTYPE_F32 (or F16)
+    uint32_t session_id;
+    uint32_t step_index;
+    uint32_t seq_total;           // L
+    uint32_t out_channels;        // 64 (max(video_in_channels=48, audio_in_channels=64))
+    uint32_t payload_bytes;
+    uint32_t tail_compute_us;     // Tail GPU + NVMe O_DIRECT latency telemetry
+} Magi2RpcRespHeader;
+
+#pragma pack(pop)
+
+#if defined(__cplusplus)
+static_assert(sizeof(Magi2TrunkHeader) == 128, "Magi2TrunkHeader must be 128 bytes");
+static_assert(sizeof(Magi2TensorEntry) == 128, "Magi2TensorEntry must be 128 bytes");
+static_assert(sizeof(Magi2MoeBundleHeader) == 4096, "Magi2MoeBundleHeader must be 4096 bytes");
+static_assert(sizeof(Magi2RpcReqHeader) == 32, "Magi2RpcReqHeader must be 32 bytes");
+static_assert(sizeof(Magi2RpcRespHeader) == 32, "Magi2RpcRespHeader must be 32 bytes");
+#endif
+
+#ifdef __cplusplus
+}
+#endif

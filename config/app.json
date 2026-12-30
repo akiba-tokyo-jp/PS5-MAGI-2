@@ -1,0 +1,35 @@
+{
+  "schema": "ps5-magi2-app-config-v1",
+  "title_id": "PPSA99196",
+  "concept_id": "99196",
+  "content_id": "IV0000-PPSA99196_00-PS5MAGI2482BDIT1",
+  "title_name": "PS5 MAGI-2 (482B Dual-PS5 Audio-Video DiT)",
+  "model_id": "sand-ai/MAGI-2",
+  "http_port": 8090,
+  "dual_rpc_port": 8091,
+  "app0_runtime_dir": "/app0/magi2-runtime",
+  "data_runtime_dir": "/data/magi2-runtime",
+  "radv_profile": "cumulative-compute-gl2-cache",
+  "radv_ps5_profile_cache_id": "c9a47e21b6084f3d91e52a70c48b19f6",
+  "pipeline_topology": {
+    "mode": "dual-ps5-asymmetric-40l",
+    "head": {
+      "role": "head",
+      "layer_start": 0,
+      "layer_end_inclusive": 19,
+      "dense_layers": [0, 1],
+      "moe_layers": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+      "has_pre_adapter": true,
+      "has_post_adapter": false
+    },
+    "tail": {
+      "role": "tail",
+      "layer_start": 20,
+      "layer_end_inclusive": 39,
+      "dense_layers": [38, 39],
+      "moe_layers": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+      "has_pre_adapter": false,
+      "has_post_adapter": true
+    }
+  }
+}

@@ -1,0 +1,29 @@
+PS5-MAGI-2 Third-Party and Model License Notices
+================================================
+
+1. Repository Source Code
+   The C++20 runtime, GLSL/SPIR-V Wave64 compute shaders, quantization packers,
+   and Python host orchestration scripts in this repository are released under
+   the MIT License (see LICENSE). No model weights are stored in or distributed
+   with this repository.
+
+2. Sand AI MAGI-2 Model Weights (Non-Commercial)
+   Upstream model weights (`sand-ai/MAGI-2`, `sand-ai/MAGI-2-TurboVAED`, and
+   derivative quantized checkpoints/distillation LoRAs such as
+   `Alissonerdx/MAGI-2-ComfyUI`) are governed by the
+   **Sand AI MAGI Model Community License Agreement v1.0** (Non-Commercial).
+   Users downloading, converting, or running MAGI-2 weights with PS5-MAGI-2 must
+   comply with Sand AI's non-commercial license terms and attribution rules:
+   https://huggingface.co/sand-ai/MAGI-2/blob/main/LICENSE
+
+3. Companion Encoders / Decoders
+   - `Qwen/Qwen3.5-27B` text encoder: Apache License 2.0.
+   - `Wan2.2_VAE.pth` reference-frame video encoder: Apache License 2.0.
+   - `EAR_VAE` 44.1 kHz stereo audio VAE: governed by its upstream license.
+
+4. PS5 Vulkan / RADV Toolchain Lineage
+   - `PS5-Vulkan-Inference` / `PS5_Vulkan` / Mesa RADV (`gfx1013`) integration
+     follows the Shared PS5 Driver Integration Contract without modifying shared
+     driver archives in place.
+   - `IQ2_XS` and `IQ4_XS` block quantization grid tables follow the MIT-licensed
+     `ggml` quantization specification.

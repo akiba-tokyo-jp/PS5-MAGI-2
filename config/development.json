@@ -1,0 +1,19 @@
+{
+  "schema": "ps5-magi2-development-policy-v1",
+  "phase": "ps5-magi2-offline-build-and-parity",
+  "title_id": "PPSA99196",
+  "http_port": 8090,
+  "dual_rpc_port": 8091,
+  "console_operations_enabled": false,
+  "deployment_enabled": false,
+  "console_validation_enabled": false,
+  "validation_deployment_enabled": false,
+  "CPU_matrix_fallback_enabled": false,
+  "file_backed_model_mmap_enabled": false,
+  "persistent_unscoped_caches_enabled": false,
+  "allowed_modes": [
+    "offline-host-verification",
+    "dual-ps5-head-server",
+    "dual-ps5-tail-worker"
+  ]
+}

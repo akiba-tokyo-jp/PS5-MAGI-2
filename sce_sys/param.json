@@ -1,0 +1,42 @@
+{
+  "titleId": "PPSA99196",
+  "conceptId": "99196",
+  "contentId": "IV0000-PPSA99196_00-PS5MAGI2482BDIT1",
+  "contentVersion": "01.000.000",
+  "masterVersion": "01.00",
+  "downloadDataSize": 0,
+  "applicationCategoryType": 0,
+  "applicationDrmType": "free",
+  "contentBadgeType": 1,
+  "ageLevel": {
+    "default": 0
+  },
+  "attribute": 0,
+  "attribute2": 0,
+  "attribute3": 0,
+  "gameIntent": {
+    "permittedIntents": [
+      {
+        "intentType": "launchActivity"
+      }
+    ]
+  },
+  "localizedParameters": {
+    "defaultLanguage": "en-US",
+    "en-US": {
+      "titleName": "PS5 MAGI-2 (482B Audio-Video DiT)"
+    },
+    "ja-JP": {
+      "titleName": "PS5 MAGI-2 (482B 音声・動画生成)"
+    }
+  },
+  "amm": {
+    "multimapVaRangeInGib": 512,
+    "pagetableMemorySizeInMib": 256,
+    "vaRangeInGib": 512
+  },
+  "kernel": {
+    "cpuPageTableSize": 268435456,
+    "gpuPageTableSize": 268435456
+  }
+}
