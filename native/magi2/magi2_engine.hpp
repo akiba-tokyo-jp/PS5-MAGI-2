@@ -414,8 +414,11 @@ private:
     void release_gpu_buffers() noexcept {
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
         if (vk_ctx_.is_ready()) {
-            vk_ctx_.free_uma_buffer(ws_main_buf_);
-            vk_ctx_.free_uma_buffer(ws_scratch_buf_);
+            vk_ctx_.free_uma_buffer(ws_streams_buf_);
+            vk_ctx_.free_uma_buffer(ws_branch_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_ab_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_cd_buf_);
+            vk_ctx_.free_uma_buffer(ws_moe_buf_);
             vk_ctx_.free_uma_buffer(gpu_moe_luts_);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[0]);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[1]);
@@ -561,9 +564,20 @@ private:
         return true;
     }
 
+    static void split_wg_2d(std::uint32_t total_wgs, std::uint32_t & gx, std::uint32_t & gy) noexcept {
+        if (total_wgs == 0u) {
+            gx = 0u;
+            gy = 0u;
+            return;
+        }
+        gx = (total_wgs > 16384u) ? 16384u : total_wgs;
+        gy = (total_wgs + gx - 1u) / gx;
+    }
+
     bool ensure_gpu_workspace(std::uint32_t T_req) noexcept {
         if (!vk_ctx_.is_ready()) return false;
-        if (T_req <= ws_cap_tokens_ && ws_main_buf_.mapped && ws_scratch_buf_.mapped) {
+        if (T_req <= ws_cap_tokens_ && ws_streams_buf_.mapped && ws_branch_buf_.mapped &&
+            ws_scratch_ab_buf_.mapped && ws_scratch_cd_buf_.mapped && ws_moe_buf_.mapped) {
             return true;
         }
         const std::uint32_t T = std::max(T_req, 64u);
@@ -580,21 +594,21 @@ private:
         const std::size_t f_mod = hdr_.modality_expert_interm;
         const std::size_t tot_exp = static_cast<std::size_t>(hdr_.moe_num_heads) * hdr_.moe_experts_per_head;
 
-        // Bank A (ws_main_buf_): persistent streams, branch_in/out, x_norm, mHC states, perm/mod/rope, dummy
-        std::size_t off_m = 0;
-        const std::size_t o_streams  = off_m; off_m += align256(T * W * 4u);
-        const std::size_t o_br_in    = off_m; off_m += align256(T * C * 4u);
-        const std::size_t o_br_out   = off_m; off_m += align256(T * C * 4u);
-        const std::size_t o_xnorm    = off_m; off_m += align256(T * C * 4u);
-        const std::size_t o_hpost    = off_m; off_m += align256(T * 4u * 4u);
-        const std::size_t o_hres     = off_m; off_m += align256(T * 16u * 4u);
-        const std::size_t o_perm     = off_m; off_m += align256(T * 4u);
-        const std::size_t o_invperm  = off_m; off_m += align256(T * 4u);
-        const std::size_t o_mod      = off_m; off_m += align256(T * 4u);
-        const std::size_t o_rope     = off_m; off_m += align256(T * hdr_.head_dim * 4u);
-        const std::size_t o_dummy    = off_m; off_m += align256(4096u);
+        // 5 UMA Direct-RAM banks (each strictly <= 1.987 GiB up to T = 21,703 tokens)
+        const std::size_t sz_streams = align256(T * W * 4u);
 
-        // Bank B (ws_scratch_buf_): large transient layer buffers (strictly <= 1.987 GiB)
+        std::size_t off_br = 0;
+        const std::size_t o_br_in    = off_br; off_br += align256(T * C * 4u);
+        const std::size_t o_br_out   = off_br; off_br += align256(T * C * 4u);
+        const std::size_t o_xnorm    = off_br; off_br += align256(T * C * 4u);
+        const std::size_t o_hpost    = off_br; off_br += align256(T * 4u * 4u);
+        const std::size_t o_hres     = off_br; off_br += align256(T * 16u * 4u);
+        const std::size_t o_perm     = off_br; off_br += align256(T * 4u);
+        const std::size_t o_invperm  = off_br; off_br += align256(T * 4u);
+        const std::size_t o_mod      = off_br; off_br += align256(T * 4u);
+        const std::size_t o_rope     = off_br; off_br += align256(T * hdr_.head_dim * 4u);
+        const std::size_t o_dummy    = off_br; off_br += align256(4096u);
+
         const std::size_t cap_a = T * std::max({QKVsz, F, mid, f_shr, f_mod, static_cast<std::size_t>(hdr_.text_in_channels)}) * 4u;
         const std::size_t cap_b = T * std::max(Qsz, mid) * 4u;
         const std::size_t cap_c = T * std::max(Qsz, C) * 4u;
@@ -602,42 +616,50 @@ private:
         const std::size_t cap_interm = std::max(T * K * f_exp, T * std::max<std::size_t>(tot_exp, 64u)) * 4u;
         const std::size_t cap_ids = T * K * 4u;
 
-        std::size_t off_s = 0;
-        const std::size_t o_sa      = off_s; off_s += align256(cap_a);
-        const std::size_t o_sb      = off_s; off_s += align256(cap_b);
-        const std::size_t o_sc      = off_s; off_s += align256(cap_c);
-        const std::size_t o_sd      = off_s; off_s += align256(cap_d);
-        const std::size_t o_interm  = off_s; off_s += align256(cap_interm);
-        const std::size_t o_tok_ids = off_s; off_s += align256(cap_ids);
-        const std::size_t o_probs   = off_s; off_s += align256(cap_ids);
+        std::size_t off_ab = 0;
+        const std::size_t o_sa = off_ab; off_ab += align256(cap_a);
+        const std::size_t o_sb = off_ab; off_ab += align256(cap_b);
 
-        if (off_m > MAGI2_MAX_BANK_BYTES || off_s > MAGI2_MAX_BANK_BYTES) {
+        std::size_t off_cd = 0;
+        const std::size_t o_sc = off_cd; off_cd += align256(cap_c);
+        const std::size_t o_sd = off_cd; off_cd += align256(cap_d);
+
+        std::size_t off_moe = 0;
+        const std::size_t o_interm  = off_moe; off_moe += align256(cap_interm);
+        const std::size_t o_tok_ids = off_moe; off_moe += align256(cap_ids);
+        const std::size_t o_probs   = off_moe; off_moe += align256(cap_ids);
+
+        if (sz_streams > MAGI2_MAX_BANK_BYTES || off_br > MAGI2_MAX_BANK_BYTES ||
+            off_ab > MAGI2_MAX_BANK_BYTES || off_cd > MAGI2_MAX_BANK_BYTES || off_moe > MAGI2_MAX_BANK_BYTES) {
             return false;
         }
-        if (!vk_ctx_.alloc_uma_buffer(off_m, ws_main_buf_) ||
-            !vk_ctx_.alloc_uma_buffer(off_s, ws_scratch_buf_)) {
+        if (!vk_ctx_.alloc_uma_buffer(sz_streams, ws_streams_buf_) ||
+            !vk_ctx_.alloc_uma_buffer(off_br, ws_branch_buf_) ||
+            !vk_ctx_.alloc_uma_buffer(off_ab, ws_scratch_ab_buf_) ||
+            !vk_ctx_.alloc_uma_buffer(off_cd, ws_scratch_cd_buf_) ||
+            !vk_ctx_.alloc_uma_buffer(off_moe, ws_moe_buf_)) {
             return false;
         }
 
-        ws_streams_     = make_span(ws_main_buf_, o_streams, T * W * 4u);
-        ws_branch_in_   = make_span(ws_main_buf_, o_br_in,   T * C * 4u);
-        ws_branch_out_  = make_span(ws_main_buf_, o_br_out,  T * C * 4u);
-        ws_x_norm_      = make_span(ws_main_buf_, o_xnorm,   T * C * 4u);
-        ws_h_post_      = make_span(ws_main_buf_, o_hpost,   T * 16u);
-        ws_h_res_       = make_span(ws_main_buf_, o_hres,    T * 64u);
-        ws_perm_        = make_span(ws_main_buf_, o_perm,    T * 4u);
-        ws_inv_perm_    = make_span(ws_main_buf_, o_invperm, T * 4u);
-        ws_mod_         = make_span(ws_main_buf_, o_mod,     T * 4u);
-        ws_rope_        = make_span(ws_main_buf_, o_rope,    T * hdr_.head_dim * 4u);
-        ws_dummy_       = make_span(ws_main_buf_, o_dummy,   4096u);
+        ws_streams_     = make_span(ws_streams_buf_, 0u,      T * W * 4u);
+        ws_branch_in_   = make_span(ws_branch_buf_, o_br_in,  T * C * 4u);
+        ws_branch_out_  = make_span(ws_branch_buf_, o_br_out, T * C * 4u);
+        ws_x_norm_      = make_span(ws_branch_buf_, o_xnorm,  T * C * 4u);
+        ws_h_post_      = make_span(ws_branch_buf_, o_hpost,  T * 16u);
+        ws_h_res_       = make_span(ws_branch_buf_, o_hres,   T * 64u);
+        ws_perm_        = make_span(ws_branch_buf_, o_perm,   T * 4u);
+        ws_inv_perm_    = make_span(ws_branch_buf_, o_invperm,T * 4u);
+        ws_mod_         = make_span(ws_branch_buf_, o_mod,    T * 4u);
+        ws_rope_        = make_span(ws_branch_buf_, o_rope,   T * hdr_.head_dim * 4u);
+        ws_dummy_       = make_span(ws_branch_buf_, o_dummy,  4096u);
 
-        ws_scratch_a_   = make_span(ws_scratch_buf_, o_sa,      cap_a);
-        ws_scratch_b_   = make_span(ws_scratch_buf_, o_sb,      cap_b);
-        ws_scratch_c_   = make_span(ws_scratch_buf_, o_sc,      cap_c);
-        ws_scratch_d_   = make_span(ws_scratch_buf_, o_sd,      cap_d);
-        ws_moe_interm_  = make_span(ws_scratch_buf_, o_interm,  cap_interm);
-        ws_moe_tok_ids_ = make_span(ws_scratch_buf_, o_tok_ids, cap_ids);
-        ws_moe_probs_   = make_span(ws_scratch_buf_, o_probs,   cap_ids);
+        ws_scratch_a_   = make_span(ws_scratch_ab_buf_, o_sa, cap_a);
+        ws_scratch_b_   = make_span(ws_scratch_ab_buf_, o_sb, cap_b);
+        ws_scratch_c_   = make_span(ws_scratch_cd_buf_, o_sc, cap_c);
+        ws_scratch_d_   = make_span(ws_scratch_cd_buf_, o_sd, cap_d);
+        ws_moe_interm_  = make_span(ws_moe_buf_, o_interm,    cap_interm);
+        ws_moe_tok_ids_ = make_span(ws_moe_buf_, o_tok_ids,   cap_ids);
+        ws_moe_probs_   = make_span(ws_moe_buf_, o_probs,     cap_ids);
 
         ws_cap_tokens_ = T;
         return true;
@@ -730,7 +752,9 @@ private:
         PushLinear pc{};
         pc.num_rows = total_elems;
         pc.op_mode  = 2u;
-        return vk_ctx_.record_dispatch(kPipeLinear, spans, 6u, &pc, sizeof(pc), (total_elems + 63u) >> 6u, 1u, 1u, true);
+        std::uint32_t gx = 0u, gy = 0u;
+        split_wg_2d((total_elems + 63u) >> 6u, gx, gy);
+        return vk_ctx_.record_dispatch(kPipeLinear, spans, 6u, &pc, sizeof(pc), gx, gy, 1u, true);
     }
 
     bool record_gpu_attention_block(
@@ -900,7 +924,9 @@ private:
             pcz.assign_offset = T * mid;
             pcz.n_assigned    = 0u;
             pcz.mode_flags    = 3u;
-            if (!vk_ctx_.record_dispatch(kPipeMoe, z_spans, 6u, &pcz, sizeof(pcz), (T * mid + 63u) >> 6u, 1u, 1u, false)) return false;
+            std::uint32_t z_gx = 0u, z_gy = 0u;
+            split_wg_2d((T * mid + 63u) >> 6u, z_gx, z_gy);
+            if (!vk_ctx_.record_dispatch(kPipeMoe, z_spans, 6u, &pcz, sizeof(pcz), z_gx, z_gy, 1u, false)) return false;
         }
         if (!vk_ctx_.submit_and_wait()) return false;
 
@@ -1004,7 +1030,9 @@ private:
                 PushMoe pcr{};
                 pcr.assign_offset = (T * mid) >> 8u;
                 pcr.mode_flags    = 2u | 4u;
-                if (!vk_ctx_.record_dispatch(kPipeMoe, rot_spans, 6u, &pcr, sizeof(pcr), pcr.assign_offset, 1u, 1u, false)) {
+                std::uint32_t r_gx = 0u, r_gy = 0u;
+                split_wg_2d(pcr.assign_offset, r_gx, r_gy);
+                if (!vk_ctx_.record_dispatch(kPipeMoe, rot_spans, 6u, &pcr, sizeof(pcr), r_gx, r_gy, 1u, false)) {
                     if (prefetch_thr.joinable()) prefetch_thr.join();
                     return false;
                 }
@@ -1049,7 +1077,9 @@ private:
                     PushMoe pcr{};
                     pcr.assign_offset = (n_asg_head * f_exp) >> 8u;
                     pcr.mode_flags    = 2u | 4u;
-                    if (!vk_ctx_.record_dispatch(kPipeMoe, rot_spans, 6u, &pcr, sizeof(pcr), pcr.assign_offset, 1u, 1u, false)) {
+                    std::uint32_t r_gx = 0u, r_gy = 0u;
+                    split_wg_2d(pcr.assign_offset, r_gx, r_gy);
+                    if (!vk_ctx_.record_dispatch(kPipeMoe, rot_spans, 6u, &pcr, sizeof(pcr), r_gx, r_gy, 1u, false)) {
                         if (prefetch_thr.joinable()) prefetch_thr.join();
                         return false;
                     }
@@ -1095,7 +1125,9 @@ private:
                 pcr.assign_offset = T * mid;
                 pcr.n_assigned    = 1u;
                 pcr.mode_flags    = 3u;
-                if (!vk_ctx_.record_dispatch(kPipeMoe, r_spans, 6u, &pcr, sizeof(pcr), (T * mid + 63u) >> 6u, 1u, 1u, true) ||
+                std::uint32_t r_gx = 0u, r_gy = 0u;
+                split_wg_2d((T * mid + 63u) >> 6u, r_gx, r_gy);
+                if (!vk_ctx_.record_dispatch(kPipeMoe, r_spans, 6u, &pcr, sizeof(pcr), r_gx, r_gy, 1u, true) ||
                     !record_gpu_linear(*merge_w, nullptr, C, mid, T, 1u, ws_scratch_b_, ws_branch_out_, 0u, true, true) ||
                     !record_gpu_3way_combine(T * C, ws_branch_out_, ws_scratch_c_, ws_scratch_d_, ws_branch_in_) ||
                     !record_gpu_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, ws_branch_in_, true, true)) {
@@ -1839,8 +1871,11 @@ private:
     std::vector<UmaBuffer>             gpu_banks_;
     UmaBuffer                          gpu_moe_ring_[2];
     UmaBuffer                          gpu_moe_luts_;
-    UmaBuffer                          ws_main_buf_;
-    UmaBuffer                          ws_scratch_buf_;
+    UmaBuffer                          ws_streams_buf_;
+    UmaBuffer                          ws_branch_buf_;
+    UmaBuffer                          ws_scratch_ab_buf_;
+    UmaBuffer                          ws_scratch_cd_buf_;
+    UmaBuffer                          ws_moe_buf_;
     std::uint32_t                      ws_cap_tokens_ = 0;
     BufferSpan                         ws_streams_{};
     BufferSpan                         ws_branch_in_{};

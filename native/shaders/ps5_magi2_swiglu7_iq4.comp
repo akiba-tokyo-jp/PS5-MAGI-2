@@ -200,7 +200,8 @@ void emit_tile(uint r0, uint cnt, uint mod_id, uint out_col, uint tid) {
 
 void main() {
     if (pc.op_mode == 2u) {
-        const uint idx = gl_GlobalInvocationID.x;
+        const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        const uint idx = wg * 64u + gl_LocalInvocationID.x;
         if (idx < pc.num_rows) {
             const float sm = round_bf16(aux_a[idx] + aux_b[idx]);
             y_out[idx] = round_bf16(x_in[idx] + sm);

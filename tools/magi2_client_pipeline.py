@@ -537,10 +537,25 @@ def main() -> None:
     from turbo_vaed_standalone import get_turbo_vaed
 
     dec_dev = torch.device(args.host_device)
-    tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=torch.float32)
-    with torch.no_grad():
-        vid_dec = tvae.decode(v_lat.unsqueeze(0).to(dec_dev)).squeeze(0).detach().cpu()  # [3, F, H_px, W_px] in [-1, 1]
-    del tvae
+    if dec_dev.type == "cuda":
+        torch.cuda.empty_cache()
+        free_b, _ = torch.cuda.mem_get_info(dec_dev)
+        vae_dev = dec_dev if free_b >= (7 << 30) else torch.device("cpu")
+    else:
+        vae_dev = dec_dev
+    vae_dtype = torch.bfloat16 if vae_dev.type == "cuda" else torch.float32
+    try:
+        tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(vae_dev), weight_dtype=vae_dtype)
+        with torch.no_grad():
+            vid_dec = tvae.decode(v_lat.unsqueeze(0).to(device=vae_dev, dtype=vae_dtype)).float().squeeze(0).detach().cpu()
+        del tvae
+    except torch.OutOfMemoryError:
+        if dec_dev.type == "cuda":
+            torch.cuda.empty_cache()
+        tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device="cpu", weight_dtype=torch.float32)
+        with torch.no_grad():
+            vid_dec = tvae.decode(v_lat.unsqueeze(0).float()).squeeze(0).detach().cpu()
+        del tvae
     if dec_dev.type == "cuda":
         torch.cuda.empty_cache()
 
