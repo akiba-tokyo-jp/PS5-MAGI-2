@@ -402,7 +402,7 @@ def encode_prompt_qwen35_w4a8(
                         group_size=int(cq.get("group_size", 16)),
                         convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
                         device=dev,
-                    ).to(torch.bfloat16)
+                    ).to(device=dev, dtype=torch.bfloat16)
 
                 sub.weight = nn.Parameter(w_deq, requires_grad=False)
                 if bias is not None:
