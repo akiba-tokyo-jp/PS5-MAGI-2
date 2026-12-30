@@ -127,7 +127,7 @@ def compile_wave64_shaders(out_dir: Path) -> tuple[Path, list[dict]]:
     return hdr_path, shader_receipts
 
 
-def build_host_server(out_dir: Path, embedded_hdr: Path, enable_host_vulkan: bool = False) -> dict:
+def build_host_server(out_dir: Path, embedded_hdr: Path, enable_host_vulkan: bool = True) -> dict:
     cxx = os.environ.get("HOST_CXX") or shutil.which("clang++") or shutil.which("g++")
     if not cxx:
         raise RuntimeError("No C++20 compiler found")

@@ -24,14 +24,18 @@ extern "C" {
 
 // Tensor quantization type IDs
 enum Magi2DType {
-    MAGI2_DTYPE_F32    = 0,
-    MAGI2_DTYPE_F16    = 1,
-    MAGI2_DTYPE_BF16   = 2,
-    MAGI2_DTYPE_Q4_0   = 3,
-    MAGI2_DTYPE_Q8_0   = 4,
-    MAGI2_DTYPE_IQ4_XS = 5,
-    MAGI2_DTYPE_IQ2_XS = 6,
+    MAGI2_DTYPE_F32       = 0,
+    MAGI2_DTYPE_F16       = 1,
+    MAGI2_DTYPE_BF16      = 2,
+    MAGI2_DTYPE_Q4_0      = 3,
+    MAGI2_DTYPE_Q8_0      = 4,
+    MAGI2_DTYPE_IQ4_XS    = 5,
+    MAGI2_DTYPE_IQ2_XS    = 6,
+    MAGI2_DTYPE_QTIP_2BIT = 7, // Official QTIP TCQ 2-bit (L=10, S=64, V=2, R=2 + ConvRot-256)
 };
+
+#define MAGI2_QTIP_LUT_FLOATS 2048u // [1024, 2] floats = 8,192 B per matrix (gate_up + down = 16,384 B)
+#define MAGI2_QTIP_LUTS_BYTES 16384u
 
 // Pipeline roles
 enum Magi2PipelineRole {

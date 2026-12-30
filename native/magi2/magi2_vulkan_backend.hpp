@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// PS5 Direct-Vulkan (RADV gfx1013 Wave64) Compute Backend for PS5-MAGI-2 (Title PPSA99196).
+// PS5 Direct-Vulkan (RADV gfx1013 Wave64) & Linux RADV UMA Compute Backend for PS5-MAGI-2 (Title PPSA99196).
 // Honors Shared PS5 Driver Integration Contract:
 //   - Links directly to RADV's vk_icdGetInstanceProcAddr without a Vulkan loader on PS5
 //   - Sets isolated RADV_PS5_PROFILE_CACHE_ID ("c9a47e21b6084f3d91e52a70c48b19f6") before Vulkan init
 //   - Prefers non-graphics compute queue family (queue_family_index != 0) for GL2 retention
-//   - Suballocates Direct-RAM banks strictly <= 1.987 GiB (MAGI2_MAX_BANK_BYTES)
+//   - Suballocates Direct-RAM / UMA banks strictly <= 1.987 GiB (MAGI2_MAX_BANK_BYTES)
 //   - Validates every SPIR-V shader < 32,768 B (32 KiB RDNA 2 SQC I-cache ceiling)
 #pragma once
 
@@ -31,6 +31,63 @@ namespace magi2 {
 
 static constexpr const char * kMagi2RadvProfileCacheId = "c9a47e21b6084f3d91e52a70c48b19f6";
 
+enum Magi2PipeId : std::uint32_t {
+    kPipeMhc    = 0, // ps5_magi2_rmsnorm_mhc.comp (7 bindings, 32 B push)
+    kPipeAttn   = 1, // ps5_magi2_rope_sink_gqa.comp (13 bindings, 32 B push)
+    kPipeLinear = 2, // ps5_magi2_swiglu7_iq4.comp (6 bindings, 32 B push)
+    kPipeMoe    = 3, // ps5_magi2_moe_iq2.comp (6 bindings, 32 B push)
+    kPipeCount  = 4,
+};
+
+struct PushMhc {
+    std::uint32_t num_rows;
+    std::uint32_t hidden_size;
+    std::uint32_t num_modality;
+    std::uint32_t mode;
+    float         rms_eps;
+    float         sinkhorn_eps;
+    std::uint32_t has_weight;
+    std::uint32_t bf16_round;
+};
+
+struct PushAttn {
+    std::uint32_t seq_total;
+    std::uint32_t seq_valid;
+    std::uint32_t num_heads_q;
+    std::uint32_t num_heads_kv;
+    std::uint32_t num_modality;
+    std::uint32_t pass_mode;
+    float         rms_eps;
+    float         softmax_scale;
+};
+
+struct PushLinear {
+    std::uint32_t num_rows;
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t num_modality;
+    std::uint32_t weight_dtype;
+    std::uint32_t op_mode;
+    std::uint32_t has_bias;
+    std::uint32_t bf16_round;
+};
+
+struct PushMoe {
+    std::uint32_t assign_offset;
+    std::uint32_t n_assigned;
+    std::uint32_t head_idx;
+    std::uint32_t num_heads;
+    std::uint32_t d_head;
+    std::uint32_t expert_interm;
+    std::uint32_t expert_byte_off;
+    std::uint32_t mode_flags;
+};
+
+static_assert(sizeof(PushMhc) == 32, "PushMhc must be 32 bytes");
+static_assert(sizeof(PushAttn) == 32, "PushAttn must be 32 bytes");
+static_assert(sizeof(PushLinear) == 32, "PushLinear must be 32 bytes");
+static_assert(sizeof(PushMoe) == 32, "PushMoe must be 32 bytes");
+
 struct VulkanDeviceInfo {
     bool          initialized        = false;
     char          device_name[256]   = {};
@@ -41,8 +98,35 @@ struct VulkanDeviceInfo {
 
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
 
+struct UmaBuffer {
+    VkBuffer       buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::uint8_t * mapped = nullptr;
+    std::size_t    size   = 0;
+};
+
+struct BufferSpan {
+    VkBuffer       buffer = VK_NULL_HANDLE;
+    VkDeviceSize   offset = 0;
+    VkDeviceSize   range  = 0;
+    std::uint8_t * ptr    = nullptr;
+};
+
+inline BufferSpan make_span(const UmaBuffer & b, std::size_t off = 0, std::size_t len = 0) noexcept {
+    const std::size_t actual_len = (len == 0 && b.size > off) ? (b.size - off) : len;
+    return BufferSpan{
+        b.buffer,
+        static_cast<VkDeviceSize>(off),
+        static_cast<VkDeviceSize>(actual_len > 0 ? actual_len : 4u),
+        b.mapped ? (b.mapped + off) : nullptr,
+    };
+}
+
 class Magi2VulkanContext {
 public:
+    static constexpr std::uint32_t kMaxSetsPerPipe = 128u;
+    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u};
+
     Magi2VulkanContext() noexcept = default;
     ~Magi2VulkanContext() noexcept { shutdown(); }
 
@@ -52,7 +136,6 @@ public:
     bool init() noexcept {
         if (info_.initialized) return true;
 
-        // Lock persistent pipeline/disk cache UUID to Title PPSA99196 before RADV initializes
         ::setenv("RADV_PS5_PROFILE_CACHE_ID", kMagi2RadvProfileCacheId, 1);
 
         if (sizeof(kSpvPs5Magi2RmsnormMhc) >= MAGI2_MAX_SPIRV_BYTES ||
@@ -85,7 +168,7 @@ public:
             return false;
         }
 
-        if (!resolve_dispatch()) {
+        if (!resolve_instance_dispatch()) {
             shutdown();
             return false;
         }
@@ -108,6 +191,7 @@ public:
         pfn_get_props2_(phys_, &props2);
         std::strncpy(info_.device_name, props2.properties.deviceName, sizeof(info_.device_name) - 1);
         info_.subgroup_size = sg_props.subgroupSize;
+        pfn_get_mem_props_(phys_, &mem_props_);
 
         std::uint32_t qf_count = 0;
         pfn_get_qf_props_(phys_, &qf_count, nullptr);
@@ -115,7 +199,6 @@ public:
         if (qf_count > 16) qf_count = 16;
         pfn_get_qf_props_(phys_, &qf_count, qfs);
 
-        // Prefer non-graphics compute queue (queue_family_index != 0) per cumulative-compute-gl2 contract
         std::uint32_t chosen_qf = UINT32_MAX;
         for (std::uint32_t i = 0; i < qf_count; ++i) {
             if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
@@ -153,12 +236,83 @@ public:
             shutdown();
             return false;
         }
+        if (!resolve_device_dispatch()) {
+            shutdown();
+            return false;
+        }
         pfn_get_device_queue_(device_, chosen_qf, 0, &queue_);
 
-        if (!create_shader_module(kSpvPs5Magi2RmsnormMhc, sizeof(kSpvPs5Magi2RmsnormMhc), &mod_mhc_) ||
-            !create_shader_module(kSpvPs5Magi2RopeSinkGqa, sizeof(kSpvPs5Magi2RopeSinkGqa), &mod_attn_) ||
-            !create_shader_module(kSpvPs5Magi2Swiglu7Iq4, sizeof(kSpvPs5Magi2Swiglu7Iq4), &mod_iq4_) ||
-            !create_shader_module(kSpvPs5Magi2MoeIq2, sizeof(kSpvPs5Magi2MoeIq2), &mod_iq2_)) {
+        const std::uint32_t * spv_codes[kPipeCount] = {
+            kSpvPs5Magi2RmsnormMhc,
+            kSpvPs5Magi2RopeSinkGqa,
+            kSpvPs5Magi2Swiglu7Iq4,
+            kSpvPs5Magi2MoeIq2,
+        };
+        const std::size_t spv_sizes[kPipeCount] = {
+            sizeof(kSpvPs5Magi2RmsnormMhc),
+            sizeof(kSpvPs5Magi2RopeSinkGqa),
+            sizeof(kSpvPs5Magi2Swiglu7Iq4),
+            sizeof(kSpvPs5Magi2MoeIq2),
+        };
+
+        for (std::uint32_t p = 0; p < kPipeCount; ++p) {
+            if (!create_shader_module(spv_codes[p], spv_sizes[p], &shaders_[p]) ||
+                !create_compute_pipeline(p, shaders_[p])) {
+                shutdown();
+                return false;
+            }
+        }
+
+        // Pre-allocate reusable descriptor pool + sets (zero runtime allocations in denoising loop)
+        VkDescriptorPoolSize pool_sz{};
+        pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u);
+
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = kMaxSetsPerPipe * kPipeCount;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &pool_sz;
+        if (pfn_create_desc_pool_(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
+            shutdown();
+            return false;
+        }
+
+        for (std::uint32_t p = 0; p < kPipeCount; ++p) {
+            VkDescriptorSetLayout layouts[kMaxSetsPerPipe];
+            for (std::uint32_t i = 0; i < kMaxSetsPerPipe; ++i) layouts[i] = ds_layouts_[p];
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = desc_pool_;
+            dsai.descriptorSetCount = kMaxSetsPerPipe;
+            dsai.pSetLayouts = layouts;
+            if (pfn_alloc_desc_sets_(device_, &dsai, desc_sets_[p]) != VK_SUCCESS) {
+                shutdown();
+                return false;
+            }
+        }
+
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = chosen_qf;
+        if (pfn_create_cmd_pool_(device_, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) {
+            shutdown();
+            return false;
+        }
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmd_pool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        if (pfn_alloc_cmd_bufs_(device_, &cbai, &cmd_) != VK_SUCCESS) {
+            shutdown();
+            return false;
+        }
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (pfn_create_fence_(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
             shutdown();
             return false;
         }
@@ -170,13 +324,37 @@ public:
     void shutdown() noexcept {
         if (device_ != VK_NULL_HANDLE) {
             if (pfn_device_wait_idle_) pfn_device_wait_idle_(device_);
-            if (pfn_destroy_shader_) {
-                if (mod_mhc_ != VK_NULL_HANDLE)  pfn_destroy_shader_(device_, mod_mhc_, nullptr);
-                if (mod_attn_ != VK_NULL_HANDLE) pfn_destroy_shader_(device_, mod_attn_, nullptr);
-                if (mod_iq4_ != VK_NULL_HANDLE)  pfn_destroy_shader_(device_, mod_iq4_, nullptr);
-                if (mod_iq2_ != VK_NULL_HANDLE)  pfn_destroy_shader_(device_, mod_iq2_, nullptr);
+            if (fence_ != VK_NULL_HANDLE && pfn_destroy_fence_) {
+                pfn_destroy_fence_(device_, fence_, nullptr);
+                fence_ = VK_NULL_HANDLE;
             }
-            mod_mhc_ = mod_attn_ = mod_iq4_ = mod_iq2_ = VK_NULL_HANDLE;
+            if (cmd_pool_ != VK_NULL_HANDLE && pfn_destroy_cmd_pool_) {
+                pfn_destroy_cmd_pool_(device_, cmd_pool_, nullptr);
+                cmd_pool_ = VK_NULL_HANDLE;
+                cmd_ = VK_NULL_HANDLE;
+            }
+            if (desc_pool_ != VK_NULL_HANDLE && pfn_destroy_desc_pool_) {
+                pfn_destroy_desc_pool_(device_, desc_pool_, nullptr);
+                desc_pool_ = VK_NULL_HANDLE;
+            }
+            for (std::uint32_t p = 0; p < kPipeCount; ++p) {
+                if (pipelines_[p] != VK_NULL_HANDLE && pfn_destroy_pipeline_) {
+                    pfn_destroy_pipeline_(device_, pipelines_[p], nullptr);
+                }
+                if (pipe_layouts_[p] != VK_NULL_HANDLE && pfn_destroy_pipe_layout_) {
+                    pfn_destroy_pipe_layout_(device_, pipe_layouts_[p], nullptr);
+                }
+                if (ds_layouts_[p] != VK_NULL_HANDLE && pfn_destroy_ds_layout_) {
+                    pfn_destroy_ds_layout_(device_, ds_layouts_[p], nullptr);
+                }
+                if (shaders_[p] != VK_NULL_HANDLE && pfn_destroy_shader_) {
+                    pfn_destroy_shader_(device_, shaders_[p], nullptr);
+                }
+                pipelines_[p] = VK_NULL_HANDLE;
+                pipe_layouts_[p] = VK_NULL_HANDLE;
+                ds_layouts_[p] = VK_NULL_HANDLE;
+                shaders_[p] = VK_NULL_HANDLE;
+            }
             if (pfn_destroy_device_) pfn_destroy_device_(device_, nullptr);
             device_ = VK_NULL_HANDLE;
         }
@@ -184,14 +362,202 @@ public:
             if (pfn_destroy_instance_) pfn_destroy_instance_(instance_, nullptr);
             instance_ = VK_NULL_HANDLE;
         }
+        recording_ = false;
         info_ = VulkanDeviceInfo{};
     }
 
+    bool                     is_ready() const noexcept { return info_.initialized; }
     const VulkanDeviceInfo & info() const noexcept { return info_; }
+
+    bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out) noexcept {
+        free_uma_buffer(out);
+        if (!info_.initialized || nbytes == 0) return false;
+        const std::size_t aligned = (nbytes + MAGI2_O_DIRECT_ALIGN - 1u) & ~static_cast<std::size_t>(MAGI2_O_DIRECT_ALIGN - 1u);
+        if (aligned > MAGI2_MAX_BANK_BYTES) return false;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(aligned);
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (pfn_create_buffer_(device_, &bci, nullptr, &out.buffer) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkMemoryRequirements reqs{};
+        pfn_get_buf_reqs_(device_, out.buffer, &reqs);
+        if (reqs.size > MAGI2_MAX_BANK_BYTES) {
+            pfn_destroy_buffer_(device_, out.buffer, nullptr);
+            out.buffer = VK_NULL_HANDLE;
+            return false;
+        }
+
+        const VkMemoryPropertyFlags wants[2] = {
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        };
+        bool allocated = false;
+        for (int pass = 0; pass < 2 && !allocated; ++pass) {
+            for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+                if ((reqs.memoryTypeBits & (1u << i)) == 0u) continue;
+                const auto flags = mem_props_.memoryTypes[i].propertyFlags;
+                if ((flags & wants[pass]) != wants[pass]) continue;
+                const auto heap_sz = mem_props_.memoryHeaps[mem_props_.memoryTypes[i].heapIndex].size;
+                if (heap_sz < reqs.size + (64ull << 20)) continue;
+
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = reqs.size;
+                mai.memoryTypeIndex = i;
+                if (pfn_alloc_mem_(device_, &mai, nullptr, &out.memory) == VK_SUCCESS) {
+                    allocated = true;
+                    break;
+                }
+            }
+        }
+        if (!allocated) {
+            pfn_destroy_buffer_(device_, out.buffer, nullptr);
+            out.buffer = VK_NULL_HANDLE;
+            return false;
+        }
+        if (pfn_bind_buf_mem_(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
+            free_uma_buffer(out);
+            return false;
+        }
+        void * ptr = nullptr;
+        if (pfn_map_mem_(device_, out.memory, 0, static_cast<VkDeviceSize>(aligned), 0, &ptr) != VK_SUCCESS || !ptr) {
+            free_uma_buffer(out);
+            return false;
+        }
+        std::memset(ptr, 0, aligned);
+        out.mapped = static_cast<std::uint8_t *>(ptr);
+        out.size = aligned;
+        return true;
+    }
+
+    void free_uma_buffer(UmaBuffer & buf) noexcept {
+        if (device_ == VK_NULL_HANDLE) {
+            buf = UmaBuffer{};
+            return;
+        }
+        if (buf.mapped && buf.memory != VK_NULL_HANDLE && pfn_unmap_mem_) {
+            pfn_unmap_mem_(device_, buf.memory);
+        }
+        if (buf.buffer != VK_NULL_HANDLE && pfn_destroy_buffer_) {
+            pfn_destroy_buffer_(device_, buf.buffer, nullptr);
+        }
+        if (buf.memory != VK_NULL_HANDLE && pfn_free_mem_) {
+            pfn_free_mem_(device_, buf.memory, nullptr);
+        }
+        buf = UmaBuffer{};
+    }
+
+    bool begin_batch() noexcept {
+        if (!info_.initialized) return false;
+        if (recording_) return true;
+        if (pfn_reset_cmd_pool_(device_, cmd_pool_, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (pfn_begin_cmd_(cmd_, &cbbi) != VK_SUCCESS) return false;
+        for (std::uint32_t p = 0; p < kPipeCount; ++p) set_cursor_[p] = 0;
+        recording_ = true;
+        return true;
+    }
+
+    void cmd_compute_barrier() noexcept {
+        if (!recording_) return;
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        pfn_cmd_barrier_(
+            cmd_,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            1, &mb,
+            0, nullptr,
+            0, nullptr);
+    }
+
+    bool bind_pipeline_and_descriptors(
+        Magi2PipeId        pid,
+        const BufferSpan * spans,
+        std::uint32_t      num_spans
+    ) noexcept {
+        if (!recording_ && !begin_batch()) return false;
+        if (num_spans != kPipeBindings[pid]) return false;
+        if (set_cursor_[pid] >= kMaxSetsPerPipe) {
+            if (!submit_and_wait() || !begin_batch()) return false;
+        }
+        VkDescriptorSet ds = desc_sets_[pid][set_cursor_[pid]++];
+        VkDescriptorBufferInfo dbis[16]{};
+        VkWriteDescriptorSet writes[16]{};
+        for (std::uint32_t i = 0; i < num_spans; ++i) {
+            dbis[i].buffer = spans[i].buffer;
+            dbis[i].offset = spans[i].offset;
+            dbis[i].range  = spans[i].range;
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = ds;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &dbis[i];
+        }
+        pfn_update_desc_sets_(device_, num_spans, writes, 0, nullptr);
+        pfn_cmd_bind_pipe_(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pid]);
+        pfn_cmd_bind_ds_(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layouts_[pid], 0, 1, &ds, 0, nullptr);
+        return true;
+    }
+
+    void cmd_push_and_dispatch(
+        Magi2PipeId   pid,
+        const void *  push_data,
+        std::uint32_t push_bytes,
+        std::uint32_t gx,
+        std::uint32_t gy = 1u,
+        std::uint32_t gz = 1u
+    ) noexcept {
+        if (!recording_ || gx == 0 || gy == 0 || gz == 0) return;
+        pfn_cmd_push_(cmd_, pipe_layouts_[pid], VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
+        pfn_cmd_dispatch_(cmd_, gx, gy, gz);
+    }
+
+    bool record_dispatch(
+        Magi2PipeId        pid,
+        const BufferSpan * spans,
+        std::uint32_t      num_spans,
+        const void *       push_data,
+        std::uint32_t      push_bytes,
+        std::uint32_t      gx,
+        std::uint32_t      gy = 1u,
+        std::uint32_t      gz = 1u,
+        bool               barrier_before = true
+    ) noexcept {
+        if (!recording_ && !begin_batch()) return false;
+        if (barrier_before) cmd_compute_barrier();
+        if (!bind_pipeline_and_descriptors(pid, spans, num_spans)) return false;
+        cmd_push_and_dispatch(pid, push_data, push_bytes, gx, gy, gz);
+        return true;
+    }
+
+    bool submit_and_wait() noexcept {
+        if (!recording_) return true;
+        recording_ = false;
+        if (pfn_end_cmd_(cmd_) != VK_SUCCESS) return false;
+        if (pfn_reset_fences_(device_, 1, &fence_) != VK_SUCCESS) return false;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_;
+        if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
+        return pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    }
 
 private:
     template <typename Fn>
-    Fn lookup_proc(const char * name) noexcept {
+    Fn lookup_inst_proc(const char * name) noexcept {
 #if defined(__PROSPERO__) || defined(MAGI2_STATIC_RADV_ICD)
         return reinterpret_cast<Fn>(vk_icdGetInstanceProcAddr(instance_, name));
 #else
@@ -199,24 +565,84 @@ private:
 #endif
     }
 
-    bool resolve_dispatch() noexcept {
-        pfn_destroy_instance_ = lookup_proc<PFN_vkDestroyInstance>("vkDestroyInstance");
-        pfn_enum_phys_        = lookup_proc<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
-        pfn_get_props2_       = lookup_proc<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
-        pfn_get_qf_props_     = lookup_proc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
-        pfn_create_device_    = lookup_proc<PFN_vkCreateDevice>("vkCreateDevice");
-        pfn_destroy_device_   = lookup_proc<PFN_vkDestroyDevice>("vkDestroyDevice");
-        pfn_get_device_queue_ = lookup_proc<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
-        pfn_device_wait_idle_ = lookup_proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
-        pfn_create_shader_    = lookup_proc<PFN_vkCreateShaderModule>("vkCreateShaderModule");
-        pfn_destroy_shader_   = lookup_proc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+    template <typename Fn>
+    Fn lookup_dev_proc(const char * name) noexcept {
+        if (pfn_get_dev_proc_) {
+            if (auto fn = pfn_get_dev_proc_(device_, name)) {
+                return reinterpret_cast<Fn>(fn);
+            }
+        }
+        return lookup_inst_proc<Fn>(name);
+    }
+
+    bool resolve_instance_dispatch() noexcept {
+        pfn_destroy_instance_ = lookup_inst_proc<PFN_vkDestroyInstance>("vkDestroyInstance");
+        pfn_enum_phys_        = lookup_inst_proc<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
+        pfn_get_props2_       = lookup_inst_proc<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
+        pfn_get_qf_props_     = lookup_inst_proc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+        pfn_get_mem_props_    = lookup_inst_proc<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties");
+        pfn_create_device_    = lookup_inst_proc<PFN_vkCreateDevice>("vkCreateDevice");
+        pfn_get_dev_proc_     = lookup_inst_proc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
         return pfn_destroy_instance_ && pfn_enum_phys_ && pfn_get_props2_ && pfn_get_qf_props_ &&
-               pfn_create_device_ && pfn_destroy_device_ && pfn_get_device_queue_ &&
-               pfn_device_wait_idle_ && pfn_create_shader_ && pfn_destroy_shader_;
+               pfn_get_mem_props_ && pfn_create_device_;
+    }
+
+    bool resolve_device_dispatch() noexcept {
+        pfn_destroy_device_     = lookup_dev_proc<PFN_vkDestroyDevice>("vkDestroyDevice");
+        pfn_get_device_queue_   = lookup_dev_proc<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
+        pfn_device_wait_idle_   = lookup_dev_proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
+        pfn_create_shader_      = lookup_dev_proc<PFN_vkCreateShaderModule>("vkCreateShaderModule");
+        pfn_destroy_shader_     = lookup_dev_proc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+        pfn_create_buffer_      = lookup_dev_proc<PFN_vkCreateBuffer>("vkCreateBuffer");
+        pfn_destroy_buffer_     = lookup_dev_proc<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        pfn_get_buf_reqs_       = lookup_dev_proc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements");
+        pfn_alloc_mem_          = lookup_dev_proc<PFN_vkAllocateMemory>("vkAllocateMemory");
+        pfn_free_mem_           = lookup_dev_proc<PFN_vkFreeMemory>("vkFreeMemory");
+        pfn_bind_buf_mem_       = lookup_dev_proc<PFN_vkBindBufferMemory>("vkBindBufferMemory");
+        pfn_map_mem_            = lookup_dev_proc<PFN_vkMapMemory>("vkMapMemory");
+        pfn_unmap_mem_          = lookup_dev_proc<PFN_vkUnmapMemory>("vkUnmapMemory");
+        pfn_create_ds_layout_   = lookup_dev_proc<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout");
+        pfn_destroy_ds_layout_  = lookup_dev_proc<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout");
+        pfn_create_pipe_layout_ = lookup_dev_proc<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout");
+        pfn_destroy_pipe_layout_= lookup_dev_proc<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
+        pfn_create_pipelines_   = lookup_dev_proc<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+        pfn_destroy_pipeline_   = lookup_dev_proc<PFN_vkDestroyPipeline>("vkDestroyPipeline");
+        pfn_create_desc_pool_   = lookup_dev_proc<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool");
+        pfn_destroy_desc_pool_  = lookup_dev_proc<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool");
+        pfn_alloc_desc_sets_    = lookup_dev_proc<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
+        pfn_update_desc_sets_   = lookup_dev_proc<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
+        pfn_create_cmd_pool_    = lookup_dev_proc<PFN_vkCreateCommandPool>("vkCreateCommandPool");
+        pfn_destroy_cmd_pool_   = lookup_dev_proc<PFN_vkDestroyCommandPool>("vkDestroyCommandPool");
+        pfn_reset_cmd_pool_     = lookup_dev_proc<PFN_vkResetCommandPool>("vkResetCommandPool");
+        pfn_alloc_cmd_bufs_     = lookup_dev_proc<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers");
+        pfn_begin_cmd_          = lookup_dev_proc<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
+        pfn_end_cmd_            = lookup_dev_proc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
+        pfn_cmd_bind_pipe_      = lookup_dev_proc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+        pfn_cmd_bind_ds_        = lookup_dev_proc<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets");
+        pfn_cmd_push_           = lookup_dev_proc<PFN_vkCmdPushConstants>("vkCmdPushConstants");
+        pfn_cmd_dispatch_       = lookup_dev_proc<PFN_vkCmdDispatch>("vkCmdDispatch");
+        pfn_cmd_barrier_        = lookup_dev_proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+        pfn_create_fence_       = lookup_dev_proc<PFN_vkCreateFence>("vkCreateFence");
+        pfn_destroy_fence_      = lookup_dev_proc<PFN_vkDestroyFence>("vkDestroyFence");
+        pfn_reset_fences_       = lookup_dev_proc<PFN_vkResetFences>("vkResetFences");
+        pfn_wait_fences_        = lookup_dev_proc<PFN_vkWaitForFences>("vkWaitForFences");
+        pfn_queue_submit_       = lookup_dev_proc<PFN_vkQueueSubmit>("vkQueueSubmit");
+
+        return pfn_destroy_device_ && pfn_get_device_queue_ && pfn_device_wait_idle_ &&
+               pfn_create_shader_ && pfn_destroy_shader_ && pfn_create_buffer_ && pfn_destroy_buffer_ &&
+               pfn_get_buf_reqs_ && pfn_alloc_mem_ && pfn_free_mem_ && pfn_bind_buf_mem_ &&
+               pfn_map_mem_ && pfn_unmap_mem_ && pfn_create_ds_layout_ && pfn_destroy_ds_layout_ &&
+               pfn_create_pipe_layout_ && pfn_destroy_pipe_layout_ && pfn_create_pipelines_ &&
+               pfn_destroy_pipeline_ && pfn_create_desc_pool_ && pfn_destroy_desc_pool_ &&
+               pfn_alloc_desc_sets_ && pfn_update_desc_sets_ && pfn_create_cmd_pool_ &&
+               pfn_destroy_cmd_pool_ && pfn_reset_cmd_pool_ && pfn_alloc_cmd_bufs_ &&
+               pfn_begin_cmd_ && pfn_end_cmd_ && pfn_cmd_bind_pipe_ && pfn_cmd_bind_ds_ &&
+               pfn_cmd_push_ && pfn_cmd_dispatch_ && pfn_cmd_barrier_ && pfn_create_fence_ &&
+               pfn_destroy_fence_ && pfn_reset_fences_ && pfn_wait_fences_ && pfn_queue_submit_;
     }
 
     bool create_shader_module(const std::uint32_t * code, std::size_t bytes, VkShaderModule * out) noexcept {
-        if (bytes == 0 || bytes >= MAGI2_MAX_SPIRV_BYTES || !pfn_create_shader_) return false;
+        if (bytes == 0 || bytes >= MAGI2_MAX_SPIRV_BYTES) return false;
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = bytes;
@@ -224,35 +650,131 @@ private:
         return pfn_create_shader_(device_, &smci, nullptr, out) == VK_SUCCESS;
     }
 
-    PFN_vkCreateInstance                        pfn_create_instance_  = nullptr;
-    PFN_vkDestroyInstance                       pfn_destroy_instance_ = nullptr;
-    PFN_vkEnumeratePhysicalDevices              pfn_enum_phys_        = nullptr;
-    PFN_vkGetPhysicalDeviceProperties2          pfn_get_props2_       = nullptr;
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_get_qf_props_    = nullptr;
-    PFN_vkCreateDevice                          pfn_create_device_    = nullptr;
-    PFN_vkDestroyDevice                         pfn_destroy_device_   = nullptr;
-    PFN_vkGetDeviceQueue                        pfn_get_device_queue_ = nullptr;
-    PFN_vkDeviceWaitIdle                        pfn_device_wait_idle_ = nullptr;
-    PFN_vkCreateShaderModule                    pfn_create_shader_    = nullptr;
-    PFN_vkDestroyShaderModule                   pfn_destroy_shader_   = nullptr;
+    bool create_compute_pipeline(std::uint32_t pid, VkShaderModule mod) noexcept {
+        const std::uint32_t nb = kPipeBindings[pid];
+        VkDescriptorSetLayoutBinding bindings[16]{};
+        for (std::uint32_t i = 0; i < nb; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = nb;
+        dslci.pBindings = bindings;
+        if (pfn_create_ds_layout_(device_, &dslci, nullptr, &ds_layouts_[pid]) != VK_SUCCESS) {
+            return false;
+        }
 
-    VkInstance       instance_ = VK_NULL_HANDLE;
-    VkPhysicalDevice phys_     = VK_NULL_HANDLE;
-    VkDevice         device_   = VK_NULL_HANDLE;
-    VkQueue          queue_    = VK_NULL_HANDLE;
-    VkShaderModule   mod_mhc_  = VK_NULL_HANDLE;
-    VkShaderModule   mod_attn_ = VK_NULL_HANDLE;
-    VkShaderModule   mod_iq4_  = VK_NULL_HANDLE;
-    VkShaderModule   mod_iq2_  = VK_NULL_HANDLE;
-    VulkanDeviceInfo info_{};
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = 32u;
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &ds_layouts_[pid];
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (pfn_create_pipe_layout_(device_, &plci, nullptr, &pipe_layouts_[pid]) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = mod;
+        cpci.stage.pName = "main";
+        cpci.layout = pipe_layouts_[pid];
+        return pfn_create_pipelines_(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipelines_[pid]) == VK_SUCCESS;
+    }
+
+    PFN_vkCreateInstance                         pfn_create_instance_    = nullptr;
+    PFN_vkDestroyInstance                        pfn_destroy_instance_   = nullptr;
+    PFN_vkEnumeratePhysicalDevices               pfn_enum_phys_          = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2           pfn_get_props2_         = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_get_qf_props_       = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties      pfn_get_mem_props_      = nullptr;
+    PFN_vkCreateDevice                           pfn_create_device_      = nullptr;
+    PFN_vkGetDeviceProcAddr                      pfn_get_dev_proc_       = nullptr;
+    PFN_vkDestroyDevice                          pfn_destroy_device_     = nullptr;
+    PFN_vkGetDeviceQueue                         pfn_get_device_queue_   = nullptr;
+    PFN_vkDeviceWaitIdle                         pfn_device_wait_idle_   = nullptr;
+    PFN_vkCreateShaderModule                     pfn_create_shader_      = nullptr;
+    PFN_vkDestroyShaderModule                    pfn_destroy_shader_     = nullptr;
+    PFN_vkCreateBuffer                           pfn_create_buffer_      = nullptr;
+    PFN_vkDestroyBuffer                          pfn_destroy_buffer_     = nullptr;
+    PFN_vkGetBufferMemoryRequirements            pfn_get_buf_reqs_       = nullptr;
+    PFN_vkAllocateMemory                         pfn_alloc_mem_          = nullptr;
+    PFN_vkFreeMemory                             pfn_free_mem_           = nullptr;
+    PFN_vkBindBufferMemory                       pfn_bind_buf_mem_       = nullptr;
+    PFN_vkMapMemory                              pfn_map_mem_            = nullptr;
+    PFN_vkUnmapMemory                            pfn_unmap_mem_          = nullptr;
+    PFN_vkCreateDescriptorSetLayout              pfn_create_ds_layout_   = nullptr;
+    PFN_vkDestroyDescriptorSetLayout             pfn_destroy_ds_layout_  = nullptr;
+    PFN_vkCreatePipelineLayout                   pfn_create_pipe_layout_ = nullptr;
+    PFN_vkDestroyPipelineLayout                  pfn_destroy_pipe_layout_= nullptr;
+    PFN_vkCreateComputePipelines                 pfn_create_pipelines_   = nullptr;
+    PFN_vkDestroyPipeline                        pfn_destroy_pipeline_   = nullptr;
+    PFN_vkCreateDescriptorPool                   pfn_create_desc_pool_   = nullptr;
+    PFN_vkDestroyDescriptorPool                  pfn_destroy_desc_pool_  = nullptr;
+    PFN_vkAllocateDescriptorSets                 pfn_alloc_desc_sets_    = nullptr;
+    PFN_vkUpdateDescriptorSets                   pfn_update_desc_sets_   = nullptr;
+    PFN_vkCreateCommandPool                      pfn_create_cmd_pool_    = nullptr;
+    PFN_vkDestroyCommandPool                     pfn_destroy_cmd_pool_   = nullptr;
+    PFN_vkResetCommandPool                       pfn_reset_cmd_pool_     = nullptr;
+    PFN_vkAllocateCommandBuffers                 pfn_alloc_cmd_bufs_     = nullptr;
+    PFN_vkBeginCommandBuffer                     pfn_begin_cmd_          = nullptr;
+    PFN_vkEndCommandBuffer                       pfn_end_cmd_            = nullptr;
+    PFN_vkCmdBindPipeline                        pfn_cmd_bind_pipe_      = nullptr;
+    PFN_vkCmdBindDescriptorSets                  pfn_cmd_bind_ds_        = nullptr;
+    PFN_vkCmdPushConstants                       pfn_cmd_push_           = nullptr;
+    PFN_vkCmdDispatch                            pfn_cmd_dispatch_       = nullptr;
+    PFN_vkCmdPipelineBarrier                     pfn_cmd_barrier_        = nullptr;
+    PFN_vkCreateFence                            pfn_create_fence_       = nullptr;
+    PFN_vkDestroyFence                           pfn_destroy_fence_      = nullptr;
+    PFN_vkResetFences                            pfn_reset_fences_       = nullptr;
+    PFN_vkWaitForFences                          pfn_wait_fences_        = nullptr;
+    PFN_vkQueueSubmit                            pfn_queue_submit_       = nullptr;
+
+    VkInstance                              instance_                  = VK_NULL_HANDLE;
+    VkPhysicalDevice                        phys_                      = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties        mem_props_{};
+    VkDevice                                device_                    = VK_NULL_HANDLE;
+    VkQueue                                 queue_                     = VK_NULL_HANDLE;
+    VkShaderModule                          shaders_[kPipeCount]{};
+    VkDescriptorSetLayout                   ds_layouts_[kPipeCount]{};
+    VkPipelineLayout                        pipe_layouts_[kPipeCount]{};
+    VkPipeline                              pipelines_[kPipeCount]{};
+    VkDescriptorPool                        desc_pool_                 = VK_NULL_HANDLE;
+    VkDescriptorSet                         desc_sets_[kPipeCount][kMaxSetsPerPipe]{};
+    std::uint32_t                           set_cursor_[kPipeCount]{};
+    VkCommandPool                           cmd_pool_                  = VK_NULL_HANDLE;
+    VkCommandBuffer                         cmd_                       = VK_NULL_HANDLE;
+    VkFence                                 fence_                     = VK_NULL_HANDLE;
+    bool                                    recording_                 = false;
+    VulkanDeviceInfo                        info_{};
 };
 
 #else
+
+struct UmaBuffer {
+    std::uint8_t * mapped = nullptr;
+    std::size_t    size   = 0;
+};
+
+struct BufferSpan {
+    std::uint8_t * ptr = nullptr;
+};
 
 class Magi2VulkanContext {
 public:
     bool init() noexcept { return false; }
     void shutdown() noexcept {}
+    bool is_ready() const noexcept { return false; }
     const VulkanDeviceInfo & info() const noexcept { return info_; }
 private:
     VulkanDeviceInfo info_{};

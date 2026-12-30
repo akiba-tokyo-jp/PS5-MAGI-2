@@ -1,25 +1,37 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 0-LDS Register-LUT IQ4_XS Modality-Grouped Linear & Clamped SwiGLU7 Shader.
-// Decodes 136-byte block_iq4_xs blocks directly from GDDR6 Direct-RAM banks using a 4-word
-// SGPR bitfieldExtract kvalues_iq4nl LUT and optionally fuses clamped SwiGLU7 (< 32 KiB SQC I-cache).
+// PS5 gfx1013 Wave64 8-Token-Tiled (BM=8) Register-LUT IQ4_XS / F32 / BF16 / Q8_0
+// Modality-Grouped Linear, Clamped SwiGLU7, and 3-Way MoE Residual Combine Shader (< 32 KiB SQC I-cache).
 #version 450
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer BufWeightU32 { uint w_u32[]; }; // Packed block_iq4_xs (34 uint32 / 256 cols)
-layout(set = 0, binding = 1) readonly buffer BufX { float x_in[]; };         // [T, in_features]
+layout(set = 0, binding = 0) readonly buffer BufWeightU32 { uint w_u32[]; }; // Packed weight matrix
+layout(set = 0, binding = 1) readonly buffer BufX { float x_in[]; };         // [T, in_features] (or routed_out in op_mode 2)
 layout(set = 0, binding = 2) readonly buffer BufMod { int mod_sorted[]; };   // [T] modality IDs (0, 1, 2)
-layout(set = 0, binding = 3) writeonly buffer BufOut { float y_out[]; };     // [T, out_features] (or [T, out_features/2] when SwiGLU7)
+layout(set = 0, binding = 3) writeonly buffer BufOut { float y_out[]; };     // [T, out_features] (or [T, out_features/2])
+layout(set = 0, binding = 4) readonly buffer BufAuxA { float aux_a[]; };     // Optional bias (op_mode 0) or shared_out (op_mode 2)
+layout(set = 0, binding = 5) readonly buffer BufAuxB { float aux_b[]; };     // Optional mod_out (op_mode 2)
 
 layout(push_constant) uniform Push {
-    uint num_rows;       // T
-    uint in_features;    // multiple of 256
-    uint out_features;   // per-modality out_features (for SwiGLU7, 2 * intermediate)
+    uint num_rows;       // T (or total elements when op_mode == 2)
+    uint in_features;    // K
+    uint out_features;   // N per modality (2 * intermediate when op_mode == 1)
     uint num_modality;   // 1 or 3
-    uint fuse_swiglu7;   // 0 = linear, 1 = clamped swiglu7_pair(gate, up)
+    uint weight_dtype;   // 5 = IQ4_XS, 0 = F32, 2 = BF16, 4 = Q8_0
+    uint op_mode;        // 0 = Linear, 1 = Fused Clamped SwiGLU7, 2 = 3-Way BF16 Residual Sum
+    uint has_bias;       // 0 = none, 1 = add aux_a[out_col]
+    uint bf16_round;     // 1 = round output to BF16 grid
 } pc;
 
-shared float s_red[64];
+shared float s_red[8][64];
+
+float round_bf16(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        b += 0x00007FFFu + ((b >> 16u) & 1u);
+    }
+    return uintBitsToFloat(b & 0xFFFF0000u);
+}
 
 // Register-resident signed 8-bit kvalues_iq4nl LUT:
 // {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
@@ -28,90 +40,195 @@ float iq4nl_val(uint idx) {
     return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
 }
 
-float wg_sum64(uint tid, float v) {
-    s_red[tid] = v;
+void wg_reduce_tile(uint tid, uint cnt, inout float acc[8]) {
+    for (uint m = 0u; m < cnt; ++m) {
+        s_red[m][tid] = acc[m];
+    }
     memoryBarrierShared();
     barrier();
     for (uint s = 32u; s > 0u; s >>= 1u) {
         if (tid < s) {
-            s_red[tid] += s_red[tid + s];
+            for (uint m = 0u; m < cnt; ++m) {
+                s_red[m][tid] += s_red[m][tid + s];
+            }
         }
         memoryBarrierShared();
         barrier();
     }
-    return s_red[0];
-}
-
-// Compute dot(W_row, X_row) across Wave64 (8 lanes per 256-col superblock, 8 blocks per Wave64 step)
-float dot_iq4_row(uint weight_row_idx, uint x_base, uint num_blocks, uint tid) {
-    const uint ib32 = tid & 7u;        // 0..7 sub-block of 32 elements within 256-element superblock
-    const uint blk_step = tid >> 3u;   // 0..7 superblock offset per Wave64 iteration
-    const uint row_u32_base = weight_row_idx * num_blocks * 34u; // 136 B = 34 uint32s per superblock
-    float acc = 0.0;
-
-    for (uint b = blk_step; b < num_blocks; b += 8u) {
-        const uint blk_u32 = row_u32_base + b * 34u;
-        const uint w0 = w_u32[blk_u32 + 0u]; // low16 = fp16 d, high16 = scales_h
-        const uint w1 = w_u32[blk_u32 + 1u]; // 4 bytes of scales_l
-        const float d = unpackHalf2x16(w0).x;
-        const uint scales_h = w0 >> 16u;
-        const uint sl = (w1 >> (4u * ib32)) & 0xFu;
-        const uint sh = (scales_h >> (2u * ib32)) & 0x3u;
-        const float dl = d * float(int(sl | (sh << 4u)) - 32);
-
-        const uint q_u32_base = blk_u32 + 2u + ib32 * 4u; // 16 bytes = 4 uint32s per 32-elem sub-block
-        const uint xb = x_base + b * 256u + ib32 * 32u;
-        float sub_sum = 0.0;
-        for (uint l = 0u; l < 4u; ++l) {
-            const uint qw = w_u32[q_u32_base + l];
-            const uint j0 = l * 4u;
-            sub_sum += x_in[xb + j0 + 0u]  * iq4nl_val((qw >>  0u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 1u]  * iq4nl_val((qw >>  8u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 2u]  * iq4nl_val((qw >> 16u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 3u]  * iq4nl_val((qw >> 24u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 16u] * iq4nl_val((qw >>  4u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 17u] * iq4nl_val((qw >> 12u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 18u] * iq4nl_val((qw >> 20u) & 0xFu);
-            sub_sum += x_in[xb + j0 + 19u] * iq4nl_val((qw >> 28u) & 0xFu);
+    if (tid == 0u) {
+        for (uint m = 0u; m < cnt; ++m) {
+            acc[m] = s_red[m][0];
         }
-        acc = fma(dl, sub_sum, acc);
     }
-    return wg_sum64(tid, acc);
+    barrier();
 }
 
-void main() {
-    const uint row = gl_WorkGroupID.y;
-    const uint out_col = gl_WorkGroupID.x;
-    const uint tid = gl_LocalInvocationID.x;
-    if (row >= pc.num_rows) {
-        return;
+void dot_row_tile(uint weight_row_idx, uint out_col, uint r0, uint cnt, uint tid, out float acc[8]) {
+    for (uint m = 0u; m < 8u; ++m) {
+        acc[m] = 0.0;
+    }
+    const uint h_blks = max(1u, pc.has_bias >> 8u);
+    const uint x_stride = pc.in_features * h_blks;
+    const uint x_col_off = (h_blks > 1u) ? ((out_col / (pc.out_features / h_blks)) * pc.in_features) : 0u;
+
+    if (pc.weight_dtype == 5u) {
+        // IQ4_XS: 256 elements = 136 B = 34 uint32s per superblock
+        const uint num_blocks = pc.in_features >> 8u;
+        const uint ib32 = tid & 7u;
+        const uint blk_step = tid >> 3u;
+        const uint row_u32_base = weight_row_idx * num_blocks * 34u;
+
+        for (uint b = blk_step; b < num_blocks; b += 8u) {
+            const uint blk_u32 = row_u32_base + b * 34u;
+            const uint w0 = w_u32[blk_u32 + 0u];
+            const uint w1 = w_u32[blk_u32 + 1u];
+            const float d = unpackHalf2x16(w0).x;
+            const uint scales_h = w0 >> 16u;
+            const uint sl = (w1 >> (4u * ib32)) & 0xFu;
+            const uint sh = (scales_h >> (2u * ib32)) & 0x3u;
+            const float dl = d * float(int(sl | (sh << 4u)) - 32);
+
+            const uint q_u32_base = blk_u32 + 2u + ib32 * 4u;
+            const uint col_base = b * 256u + ib32 * 32u;
+            float sub_sum[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint qw = w_u32[q_u32_base + l];
+                const uint j0 = col_base + l * 4u;
+                const float v0  = iq4nl_val((qw >>  0u) & 0xFu);
+                const float v1  = iq4nl_val((qw >>  8u) & 0xFu);
+                const float v2  = iq4nl_val((qw >> 16u) & 0xFu);
+                const float v3  = iq4nl_val((qw >> 24u) & 0xFu);
+                const float v16 = iq4nl_val((qw >>  4u) & 0xFu);
+                const float v17 = iq4nl_val((qw >> 12u) & 0xFu);
+                const float v18 = iq4nl_val((qw >> 20u) & 0xFu);
+                const float v19 = iq4nl_val((qw >> 28u) & 0xFu);
+                for (uint m = 0u; m < cnt; ++m) {
+                    const uint xb = (r0 + m) * x_stride + x_col_off + j0;
+                    sub_sum[m] += x_in[xb + 0u]  * v0  + x_in[xb + 1u]  * v1  +
+                                  x_in[xb + 2u]  * v2  + x_in[xb + 3u]  * v3  +
+                                  x_in[xb + 16u] * v16 + x_in[xb + 17u] * v17 +
+                                  x_in[xb + 18u] * v18 + x_in[xb + 19u] * v19;
+                }
+            }
+            for (uint m = 0u; m < cnt; ++m) {
+                acc[m] = fma(dl, sub_sum[m], acc[m]);
+            }
+        }
+    } else if (pc.weight_dtype == 0u) {
+        // F32: 1 uint32 per element
+        const uint row_base = weight_row_idx * pc.in_features;
+        for (uint j = tid; j < pc.in_features; j += 64u) {
+            const float wv = uintBitsToFloat(w_u32[row_base + j]);
+            for (uint m = 0u; m < cnt; ++m) {
+                acc[m] = fma(x_in[(r0 + m) * x_stride + x_col_off + j], wv, acc[m]);
+            }
+        }
+    } else if (pc.weight_dtype == 2u) {
+        // BF16: 2 BF16 weights per uint32
+        const uint half_k = pc.in_features >> 1u;
+        const uint row_u32_base = weight_row_idx * half_k;
+        for (uint u = tid; u < half_k; u += 64u) {
+            const uint packed = w_u32[row_u32_base + u];
+            const float w0 = uintBitsToFloat(packed << 16u);
+            const float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
+            const uint j0 = u * 2u;
+            for (uint m = 0u; m < cnt; ++m) {
+                const uint xb = (r0 + m) * x_stride + x_col_off + j0;
+                acc[m] = fma(x_in[xb], w0, fma(x_in[xb + 1u], w1, acc[m]));
+            }
+        }
+    } else if (pc.weight_dtype == 4u) {
+        // Q8_0: 32 elements = 34 B per block
+        const uint nblk32 = pc.in_features >> 5u;
+        const uint row_byte_base = weight_row_idx * nblk32 * 34u;
+        for (uint b = tid; b < nblk32; b += 64u) {
+            const uint blk_byte = row_byte_base + b * 34u;
+            const uint d_word = w_u32[blk_byte >> 2u];
+            const uint d_u16 = ((blk_byte & 2u) != 0u) ? (d_word >> 16u) : (d_word & 0xFFFFu);
+            const float d = unpackHalf2x16(d_u16).x;
+            float sub_sum[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            const uint q_byte0 = blk_byte + 2u;
+            for (uint j = 0u; j < 32u; ++j) {
+                const uint qb = q_byte0 + j;
+                const int qi = bitfieldExtract(int(w_u32[qb >> 2u]), int((qb & 3u) << 3u), 8);
+                const float qf = float(qi);
+                for (uint m = 0u; m < cnt; ++m) {
+                    sub_sum[m] += x_in[(r0 + m) * x_stride + x_col_off + b * 32u + j] * qf;
+                }
+            }
+            for (uint m = 0u; m < cnt; ++m) {
+                acc[m] = fma(d, sub_sum[m], acc[m]);
+            }
+        }
     }
 
-    const uint num_blocks = pc.in_features >> 8u;
-    const uint mod_id = (pc.num_modality > 1u) ? uint(mod_sorted[row]) : 0u;
+    wg_reduce_tile(tid, cnt, acc);
+}
+
+void emit_tile(uint r0, uint cnt, uint mod_id, uint out_col, uint tid) {
     const uint mod_row_base = mod_id * pc.out_features;
-    const uint x_base = row * pc.in_features;
-
-    if (pc.fuse_swiglu7 == 0u) {
-        if (out_col >= pc.out_features) {
-            return;
-        }
-        const float val = dot_iq4_row(mod_row_base + out_col, x_base, num_blocks, tid);
+    if (pc.op_mode == 0u) {
+        float vals[8];
+        dot_row_tile(mod_row_base + out_col, out_col, r0, cnt, tid, vals);
         if (tid == 0u) {
-            y_out[row * pc.out_features + out_col] = val;
+            const float b = ((pc.has_bias & 0xFFu) != 0u) ? aux_a[out_col] : 0.0;
+            for (uint m = 0u; m < cnt; ++m) {
+                float v = vals[m] + b;
+                if (pc.bf16_round != 0u) v = round_bf16(v);
+                y_out[(r0 + m) * pc.out_features + out_col] = v;
+            }
         }
     } else {
         const uint half_out = pc.out_features >> 1u;
-        if (out_col >= half_out) {
-            return;
-        }
-        float gate = dot_iq4_row(mod_row_base + out_col, x_base, num_blocks, tid);
-        float up   = dot_iq4_row(mod_row_base + half_out + out_col, x_base, num_blocks, tid);
+        float gates[8];
+        float ups[8];
+        dot_row_tile(mod_row_base + out_col, out_col, r0, cnt, tid, gates);
+        dot_row_tile(mod_row_base + half_out + out_col, out_col, r0, cnt, tid, ups);
         if (tid == 0u) {
-            gate = min(gate, 7.0);
-            up   = clamp(up, -7.0, 7.0);
-            const float sig = 1.0 / (1.0 + exp(-1.702 * gate));
-            y_out[row * half_out + out_col] = gate * sig * (up + 1.0);
+            for (uint m = 0u; m < cnt; ++m) {
+                const float g = min(gates[m], 7.0);
+                const float u = clamp(ups[m], -7.0, 7.0);
+                const float sig = 1.0 / (1.0 + exp(-1.702 * g));
+                float v = g * sig * (u + 1.0);
+                if (pc.bf16_round != 0u) v = round_bf16(v);
+                y_out[(r0 + m) * half_out + out_col] = v;
+            }
+        }
+    }
+}
+
+void main() {
+    if (pc.op_mode == 2u) {
+        const uint idx = gl_GlobalInvocationID.x;
+        if (idx < pc.num_rows) {
+            const float sm = round_bf16(aux_a[idx] + aux_b[idx]);
+            y_out[idx] = round_bf16(x_in[idx] + sm);
+        }
+        return;
+    }
+
+    const uint out_col = gl_WorkGroupID.x;
+    const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
+    if (out_col >= target_cols) {
+        return;
+    }
+
+    const uint r0 = gl_WorkGroupID.y * 8u;
+    if (r0 >= pc.num_rows) {
+        return;
+    }
+    const uint r_end = min(r0 + 8u, pc.num_rows);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint m0 = (pc.num_modality > 1u) ? uint(mod_sorted[r0]) : 0u;
+    const uint m_last = (pc.num_modality > 1u) ? uint(mod_sorted[r_end - 1u]) : 0u;
+
+    if (m0 == m_last) {
+        emit_tile(r0, r_end - r0, m0, out_col, tid);
+    } else {
+        for (uint r = r0; r < r_end; ++r) {
+            const uint mr = uint(mod_sorted[r]);
+            emit_tile(r, 1u, mr, out_col, tid);
         }
     }
 }

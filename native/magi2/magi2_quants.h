@@ -533,6 +533,76 @@ static inline void magi2_dequantize_row_iq2_xs(const magi2_block_iq2_xs * x, flo
     }
 }
 
+// ---------------- QTIP TCQ 2-Bit (L=10, S=64, V=2, R=2 + ConvRot-256) ----------------
+static inline float magi2_fp8_e4m3_to_fp32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t exp = (b >> 3) & 0x0Fu;
+    const uint32_t man = b & 0x07u;
+    if (exp == 15u && man == 7u) {
+        return 0.0f;
+    }
+    if (exp == 0u) {
+        return sign * ((float)man * (1.0f / 512.0f));
+    }
+    return sign * ldexpf((float)(8u + man), (int)exp - 10);
+}
+
+// In-place 4-stage radix-4 ConvRot-256 (_H4^{\otimes 4} / 16) matching rotate_groups(x, 256)
+static inline void magi2_convrot256_inplace(float * x, uint32_t total_floats) {
+    const uint32_t nblk = total_floats / 256u;
+    const uint32_t strides[4] = {1u, 4u, 16u, 64u};
+    for (uint32_t b = 0; b < nblk; ++b) {
+        float * blk = x + (size_t)b * 256u;
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t s = strides[st];
+            for (uint32_t tid = 0; tid < 64u; ++tid) {
+                const uint32_t grp = tid / s;
+                const uint32_t rem = tid - grp * s;
+                const uint32_t i0 = grp * (4u * s) + rem;
+                const float v0 = blk[i0];
+                const float v1 = blk[i0 + s];
+                const float v2 = blk[i0 + 2u * s];
+                const float v3 = blk[i0 + 3u * s];
+                const float sm = v0 + v1 + v2 + v3;
+                blk[i0]          = sm - 2.0f * v3;
+                blk[i0 + s]      = sm - 2.0f * v2;
+                blk[i0 + 2u * s] = sm - 2.0f * v1;
+                blk[i0 + 3u * s] = sm - 2.0f * v0;
+            }
+        }
+        for (uint32_t j = 0; j < 256u; ++j) {
+            blk[j] *= 0.0625f;
+        }
+    }
+}
+
+static inline void magi2_dequantize_row_qtip_2bit(
+    const uint8_t * pk_row,
+    const uint8_t * sr_row,
+    float           sc_val,
+    const float *   lut_1024x2,
+    uint32_t        cols,
+    float *         out_f32
+) {
+    const uint32_t nb = cols >> 2u;
+    uint32_t prev_b = 0u;
+    for (uint32_t j = 0; j < nb; ++j) {
+        const uint32_t cur_b = pk_row[j];
+        const uint32_t b_even = cur_b & 0x0Fu;
+        const uint32_t b_odd  = (cur_b >> 4u) & 0x0Fu;
+        const uint32_t p_even = prev_b & 0x0Fu;
+        const uint32_t p_odd  = (prev_b >> 4u) & 0x0Fu;
+        const uint32_t e_even = ((p_even & 0x03u) << 8u) | (p_odd << 4u) | b_even;
+        const uint32_t e_odd  = ((p_odd  & 0x03u) << 8u) | (b_even << 4u) | b_odd;
+        const float scale = magi2_fp8_e4m3_to_fp32(sr_row[(j * 4u) >> 6u]) * sc_val;
+        out_f32[j * 4u + 0u] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(lut_1024x2[e_even * 2u + 0u] * scale));
+        out_f32[j * 4u + 1u] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(lut_1024x2[e_even * 2u + 1u] * scale));
+        out_f32[j * 4u + 2u] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(lut_1024x2[e_odd  * 2u + 0u] * scale));
+        out_f32[j * 4u + 3u] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(lut_1024x2[e_odd  * 2u + 1u] * scale));
+        prev_b = cur_b;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

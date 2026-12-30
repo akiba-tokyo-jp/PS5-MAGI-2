@@ -141,7 +141,7 @@ public:
     DirectMoeBundleReader & operator=(const DirectMoeBundleReader &) = delete;
 
     DirectMoeBundleReader(DirectMoeBundleReader && o) noexcept
-        : fd_(o.fd_), is_o_direct_(o.is_o_direct_), hdr_(o.hdr_) {
+        : fd_(o.fd_), is_o_direct_(o.is_o_direct_), hdr_(o.hdr_), qtip_luts_(static_cast<AlignedBuffer &&>(o.qtip_luts_)) {
         o.fd_ = -1;
         o.is_o_direct_ = false;
     }
@@ -186,6 +186,14 @@ public:
             close();
             return false;
         }
+        if (hdr_.dtype == MAGI2_DTYPE_QTIP_2BIT) {
+            if (hdr_.experts_base_offset < MAGI2_O_DIRECT_ALIGN + MAGI2_QTIP_LUTS_BYTES ||
+                !qtip_luts_.allocate(MAGI2_QTIP_LUTS_BYTES, MAGI2_O_DIRECT_ALIGN) ||
+                !pread_exact(fd_, qtip_luts_.data(), MAGI2_QTIP_LUTS_BYTES, MAGI2_O_DIRECT_ALIGN)) {
+                close();
+                return false;
+            }
+        }
         return true;
     }
 
@@ -195,6 +203,19 @@ public:
             fd_ = -1;
         }
         is_o_direct_ = false;
+        qtip_luts_.reset();
+    }
+
+    // Stream 1 or more contiguous experts [first_expert .. first_expert + count - 1] into arbitrary 4K-aligned destination
+    bool read_expert_span_raw(std::uint32_t first_expert, std::uint32_t count, void * dst, std::size_t dst_cap) const noexcept {
+        if (fd_ < 0 || !dst || count == 0 || first_expert + count > hdr_.total_experts) {
+            return false;
+        }
+        const std::size_t total_bytes = static_cast<std::size_t>(hdr_.expert_stride_bytes) * count;
+        if (dst_cap < total_bytes) return false;
+        const std::uint64_t off = hdr_.experts_base_offset +
+                                  static_cast<std::uint64_t>(first_expert) * hdr_.expert_stride_bytes;
+        return pread_exact(fd_, dst, total_bytes, off);
     }
 
     // Stream 1 or more contiguous experts [first_expert .. first_expert + count - 1] in a single 4K-aligned pread
@@ -206,19 +227,23 @@ public:
         if (slot_buf.size() < total_bytes) {
             if (!slot_buf.allocate(total_bytes, MAGI2_O_DIRECT_ALIGN)) return false;
         }
-        const std::uint64_t off = hdr_.experts_base_offset +
-                                  static_cast<std::uint64_t>(first_expert) * hdr_.expert_stride_bytes;
-        return pread_exact(fd_, slot_buf.data(), total_bytes, off);
+        return read_expert_span_raw(first_expert, count, slot_buf.data(), slot_buf.size());
     }
 
     bool                         is_open() const noexcept { return fd_ >= 0; }
     bool                         uses_o_direct() const noexcept { return is_o_direct_; }
     const Magi2MoeBundleHeader & header() const noexcept { return hdr_; }
+    const float *                qtip_luts() const noexcept {
+        return qtip_luts_.size() >= MAGI2_QTIP_LUTS_BYTES
+                   ? reinterpret_cast<const float *>(qtip_luts_.data())
+                   : nullptr;
+    }
 
 private:
     int                  fd_          = -1;
     bool                 is_o_direct_ = false;
     Magi2MoeBundleHeader hdr_{};
+    AlignedBuffer        qtip_luts_{};
 };
 
 } // namespace magi2

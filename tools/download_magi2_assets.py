@@ -68,6 +68,20 @@ TIER0_AND_1_ASSETS: list[tuple[str, str, str]] = [
 
 def build_asset_plan(moe_source: str) -> list[tuple[str, str, str]]:
     plan = list(TIER0_AND_1_ASSETS)
+    if moe_source == "qtip":
+        # Recommended 137.3 GB 38-shard official QTIP TCQ 2-bit (includes all 40-layer non-MoE + 36-layer 2-bit MoE)
+        plan.append(
+            (
+                "Alissonerdx/MAGI-2-ComfyUI",
+                "qtip_2bit_sharded/model.safetensors.index.json",
+                "dit/qtip_2bit_sharded/model.safetensors.index.json",
+            )
+        )
+        for shard_idx in range(1, 39):
+            name = f"model-{shard_idx:05d}-of-00038.safetensors"
+            plan.append(("Alissonerdx/MAGI-2-ComfyUI", f"qtip_2bit_sharded/{name}", f"dit/qtip_2bit_sharded/{name}"))
+        return plan
+
     # Tier 2: Pristine BF16 non-MoE trunk across all 40 layers (37.37 GB)
     plan.append(
         (
@@ -273,9 +287,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--moe-source",
-        choices=("w4a8", "bf16", "none"),
-        default="w4a8",
-        help="MoE expert shard source: w4a8 (246.6 GB, fast download) | bf16 (954 GB) | none (trunk + encoders/decoders only)",
+        choices=("qtip", "w4a8", "bf16", "none"),
+        default="qtip",
+        help="MoE expert shard source: qtip (137.3 GB recommended QTIP TCQ 2-bit) | w4a8 (271.6 GB) | bf16 (954 GB) | none",
     )
     parser.add_argument("--workers", type=int, default=16, help="Parallel HTTP Range connections per file")
     parser.add_argument("--chunk-mb", type=int, default=32, help="Chunk size in MiB")

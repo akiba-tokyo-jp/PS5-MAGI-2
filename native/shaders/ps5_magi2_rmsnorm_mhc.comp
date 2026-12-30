@@ -6,7 +6,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) buffer BufStreams { float streams[]; };   // [T, 4 * C] (mHC) or [T, C] (mode 2 input)
+layout(set = 0, binding = 0) buffer BufStreams { float streams[]; };        // [T, 4 * C] (mHC) or [T, C] (mode 2 input)
 layout(set = 0, binding = 1) readonly buffer BufWeight { float weight[]; }; // mHC proj [G*24, 4*C] or RMSNorm weight [G*C]
 layout(set = 0, binding = 2) readonly buffer BufBias { float bias[]; };     // mHC bias [24]
 layout(set = 0, binding = 3) buffer BufBranch { float branch_buf[]; };      // mHC.pre out [T, C] / mHC.post in [T, C] / mode 2 out [T, C]
@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
     float rms_eps;       // 1e-6
     float sinkhorn_eps;  // 1e-12
     uint has_weight;     // 1 = scaled RMSNorm, 0 = unscaled RMSNorm
+    uint bf16_round;     // 1 = round output to BF16 grid
 } pc;
 
 shared float s_red[64];
@@ -29,6 +30,14 @@ shared float s_logits[24];
 shared float s_pre_sig[4];
 shared float s_post_sig2[4];
 shared float s_mat[16];
+
+float round_bf16(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        b += 0x00007FFFu + ((b >> 16u) & 1u);
+    }
+    return uintBitsToFloat(b & 0xFFFF0000u);
+}
 
 float fast_sigmoid(float x) {
     return 1.0 / (1.0 + exp(-x));
@@ -68,6 +77,7 @@ void main() {
         s_red[tid] = sq;
         wg_reduce_sum64(tid);
         const float inv_rms = inversesqrt(s_red[0] / float(W) + pc.rms_eps);
+        barrier();
 
         // 2. Project 24 logits (pre[4], post[4], res[16])
         const uint w_mod_base = mod_id * 24u * W;
@@ -82,6 +92,7 @@ void main() {
             if (tid == 0u) {
                 s_logits[k] = s_red[0] + bias[k];
             }
+            barrier();
         }
         memoryBarrierShared();
         barrier();
@@ -89,8 +100,8 @@ void main() {
         // 3. Lane 0 runs row-wise softmax + 20 Sinkhorn-Knopp iterations on 4x4 res matrix
         if (tid == 0u) {
             for (uint i = 0u; i < 4u; ++i) {
-                s_pre_sig[i] = fast_sigmoid(s_logits[i]);
-                s_post_sig2[i] = 2.0 * fast_sigmoid(s_logits[4u + i]);
+                s_pre_sig[i] = round_bf16(fast_sigmoid(s_logits[i]));
+                s_post_sig2[i] = round_bf16(2.0 * fast_sigmoid(s_logits[4u + i]));
                 h_post_buf[row * 4u + i] = s_post_sig2[i];
             }
             for (uint r = 0u; r < 4u; ++r) {
@@ -110,7 +121,6 @@ void main() {
                 }
             }
             for (uint it = 0u; it < 20u; ++it) {
-                // Column normalize (dim = -2)
                 for (uint c = 0u; c < 4u; ++c) {
                     const float csum = s_mat[0u + c] + s_mat[4u + c] + s_mat[8u + c] + s_mat[12u + c] + pc.sinkhorn_eps;
                     const float inv_c = 1.0 / csum;
@@ -119,7 +129,6 @@ void main() {
                     s_mat[8u + c] *= inv_c;
                     s_mat[12u + c] *= inv_c;
                 }
-                // Row normalize (dim = -1)
                 for (uint r = 0u; r < 4u; ++r) {
                     const uint rb = r * 4u;
                     const float rsum = s_mat[rb + 0u] + s_mat[rb + 1u] + s_mat[rb + 2u] + s_mat[rb + 3u] + pc.sinkhorn_eps;
@@ -131,7 +140,7 @@ void main() {
                 }
             }
             for (uint idx = 0u; idx < 16u; ++idx) {
-                h_res_buf[row * 16u + idx] = s_mat[idx];
+                h_res_buf[row * 16u + idx] = round_bf16(s_mat[idx]);
             }
         }
         memoryBarrierShared();
@@ -144,11 +153,12 @@ void main() {
         const float p3 = s_pre_sig[3];
         const uint b_base = row * C;
         for (uint c = tid; c < C; c += 64u) {
-            branch_buf[b_base + c] =
+            const float mix =
                 p0 * streams[s_base + c] +
                 p1 * streams[s_base + C + c] +
                 p2 * streams[s_base + 2u * C + c] +
                 p3 * streams[s_base + 3u * C + c];
+            branch_buf[b_base + c] = round_bf16(mix);
         }
     } else if (pc.mode == 1u) {
         // mHC.post: s_new[i, c] = sum_j h_res[i, j] * s[j, c] + h_post[i] * branch_out[c]
@@ -171,12 +181,13 @@ void main() {
             const float bo = branch_buf[b_base + c];
             for (uint i = 0u; i < 4u; ++i) {
                 const uint mb = i * 4u;
-                streams[s_base + i * C + c] =
+                const float acc =
                     s_mat[mb + 0u] * s0 +
                     s_mat[mb + 1u] * s1 +
                     s_mat[mb + 2u] * s2 +
                     s_mat[mb + 3u] * s3 +
                     s_post_sig2[i] * bo;
+                streams[s_base + i * C + c] = round_bf16(acc);
             }
         }
     } else {
@@ -191,14 +202,12 @@ void main() {
         wg_reduce_sum64(tid);
         const float inv_rms = inversesqrt(s_red[0] / float(C) + pc.rms_eps);
         const uint w_base = mod_id * C;
-        if (pc.has_weight != 0u) {
-            for (uint c = tid; c < C; c += 64u) {
-                branch_buf[base + c] = streams[base + c] * inv_rms * weight[w_base + c];
+        for (uint c = tid; c < C; c += 64u) {
+            float v = streams[base + c] * inv_rms;
+            if (pc.has_weight != 0u) {
+                v *= weight[w_base + c];
             }
-        } else {
-            for (uint c = tid; c < C; c += 64u) {
-                branch_buf[base + c] = streams[base + c] * inv_rms;
-            }
+            branch_buf[base + c] = (pc.bf16_round != 0u) ? round_bf16(v) : v;
         }
     }
 }

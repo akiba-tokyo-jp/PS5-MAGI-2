@@ -51,6 +51,8 @@ MAGI2_DTYPE_Q4_0 = 3
 MAGI2_DTYPE_Q8_0 = 4
 MAGI2_DTYPE_IQ4_XS = 5
 MAGI2_DTYPE_IQ2_XS = 6
+MAGI2_DTYPE_QTIP_2BIT = 7
+MAGI2_QTIP_LUTS_BYTES = 16384
 
 MAGI2_ROLE_STANDALONE = 0
 MAGI2_ROLE_HEAD = 1
@@ -588,6 +590,181 @@ def _iter_moe_experts_from_shard(
     return _gen(gu_base), _gen(dn_base)
 
 
+def pack_moe_qtip_layer_bundle(
+    out_path: Path,
+    *,
+    layer_index: int,
+    num_heads: int,
+    experts_per_head: int,
+    d_head: int,
+    expert_interm: int,
+    qtip_dir: Path,
+    weight_map: dict[str, str],
+    chunk_experts: int = 128,
+) -> dict[str, Any]:
+    """Zero-loss O_DIRECT packer for official QTIP TCQ 2-bit (L=10, S=64, V=2, R=2 + ConvRot-256) MoE experts."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    total_experts = num_heads * experts_per_head
+    gu_pfx = f"block.layers.{layer_index}.mlp.moe_mlp.W_gate_up"
+    dn_pfx = f"block.layers.{layer_index}.mlp.moe_mlp.W_down"
+
+    gu_rows = 2 * expert_interm
+    dn_rows = d_head
+    gate_up_bytes = gu_rows * ((d_head // 4) + (d_head // 64) + 4)
+    down_bytes = dn_rows * ((expert_interm // 4) + (expert_interm // 64) + 4)
+    expert_stride = _align_up(gate_up_bytes + down_bytes, MAGI2_O_DIRECT_ALIGN)
+    experts_base_offset = MAGI2_O_DIRECT_ALIGN + MAGI2_QTIP_LUTS_BYTES  # 20,480 B (5 x 4096 B)
+    total_file_bytes = experts_base_offset + total_experts * expert_stride
+
+    def _load_full(key: str) -> torch.Tensor:
+        sh = qtip_dir / weight_map[key]
+        with safe_open(str(sh), framework="pt", device="cpu") as f:
+            return f.get_tensor(key)
+
+    gu_cb_raw = _load_full(f"{gu_pfx}.weight_codebook_qtip").to(torch.float32).contiguous().numpy().tobytes()
+    dn_cb_raw = _load_full(f"{dn_pfx}.weight_codebook_qtip").to(torch.float32).contiguous().numpy().tobytes()
+    if len(gu_cb_raw) != 8192 or len(dn_cb_raw) != 8192:
+        raise ValueError(f"Expected 8192-byte [1024, 2] QTIP codebooks, got {len(gu_cb_raw)} / {len(dn_cb_raw)}")
+
+    hdr_core = struct.pack(
+        "<8s8I5Q",
+        MAGI2_MOE_MAGIC,
+        1,
+        int(layer_index),
+        MAGI2_DTYPE_QTIP_2BIT,
+        int(num_heads),
+        int(experts_per_head),
+        int(total_experts),
+        int(d_head),
+        int(expert_interm),
+        int(gate_up_bytes),
+        int(down_bytes),
+        int(expert_stride),
+        int(experts_base_offset),
+        int(total_file_bytes),
+    )
+    hdr = hdr_core + b"\x00" * (MAGI2_O_DIRECT_ALIGN - len(hdr_core))
+    pad_bytes = b"\x00" * (expert_stride - (gate_up_bytes + down_bytes))
+
+    gu_pk_sh = qtip_dir / weight_map[f"{gu_pfx}.weight"]
+    gu_sr_sh = qtip_dir / weight_map[f"{gu_pfx}.weight_s_rel"]
+    gu_sc_sh = qtip_dir / weight_map[f"{gu_pfx}.weight_s_channel"]
+    dn_pk_sh = qtip_dir / weight_map[f"{dn_pfx}.weight"]
+    dn_sr_sh = qtip_dir / weight_map[f"{dn_pfx}.weight_s_rel"]
+    dn_sc_sh = qtip_dir / weight_map[f"{dn_pfx}.weight_s_channel"]
+
+    # Cache open safe_open handles across the 1..2 shards touched by this layer
+    unique_paths = sorted({gu_pk_sh, gu_sr_sh, gu_sc_sh, dn_pk_sh, dn_sr_sh, dn_sc_sh})
+    handles = {p: safe_open(str(p), framework="pt", device="cpu") for p in unique_paths}
+    h = hashlib.sha256()
+    try:
+        gu_pk_sl = handles[gu_pk_sh].get_slice(f"{gu_pfx}.weight")
+        gu_sr_sl = handles[gu_sr_sh].get_slice(f"{gu_pfx}.weight_s_rel")
+        gu_sc_sl = handles[gu_sc_sh].get_slice(f"{gu_pfx}.weight_s_channel")
+        dn_pk_sl = handles[dn_pk_sh].get_slice(f"{dn_pfx}.weight")
+        dn_sr_sl = handles[dn_sr_sh].get_slice(f"{dn_pfx}.weight_s_rel")
+        dn_sc_sl = handles[dn_sc_sh].get_slice(f"{dn_pfx}.weight_s_channel")
+
+        with out_path.open("wb") as out_f:
+            for blk in (hdr, gu_cb_raw, dn_cb_raw):
+                out_f.write(blk)
+                h.update(blk)
+
+            for e0 in range(0, total_experts, chunk_experts):
+                e1 = min(total_experts, e0 + chunk_experts)
+                g_pk = gu_pk_sl[e0:e1].view(torch.uint8).contiguous().numpy()
+                g_sr = gu_sr_sl[e0:e1].view(torch.uint8).contiguous().numpy()
+                g_sc = gu_sc_sl[e0:e1].to(torch.float32).contiguous().numpy()
+                d_pk = dn_pk_sl[e0:e1].view(torch.uint8).contiguous().numpy()
+                d_sr = dn_sr_sl[e0:e1].view(torch.uint8).contiguous().numpy()
+                d_sc = dn_sc_sl[e0:e1].to(torch.float32).contiguous().numpy()
+
+                for i in range(e1 - e0):
+                    rec_bytes = b"".join(
+                        (
+                            g_pk[i].tobytes(),
+                            g_sr[i].tobytes(),
+                            g_sc[i].tobytes(),
+                            d_pk[i].tobytes(),
+                            d_sr[i].tobytes(),
+                            d_sc[i].tobytes(),
+                            pad_bytes,
+                        )
+                    )
+                    if len(rec_bytes) != expert_stride:
+                        raise RuntimeError(f"QTIP expert record size mismatch: {len(rec_bytes)} != {expert_stride}")
+                    out_f.write(rec_bytes)
+                    h.update(rec_bytes)
+    finally:
+        handles.clear()
+
+    return {
+        "layer_index": layer_index,
+        "path": str(out_path),
+        "dtype": MAGI2_DTYPE_QTIP_2BIT,
+        "expert_stride_bytes": expert_stride,
+        "gate_up_bytes": gate_up_bytes,
+        "down_bytes": down_bytes,
+        "experts_base_offset": experts_base_offset,
+        "bytes": total_file_bytes,
+        "sha256": h.hexdigest(),
+    }
+
+
+def _load_non_moe_tensors_from_indexed_shards(
+    sharded_dir: Path,
+    weight_map: dict[str, str],
+    device: torch.device,
+) -> list[tuple[str, torch.Tensor]]:
+    """Yield (canonical_tensor_name, f32_tensor) for all non-MoE tensors from QTIP or W4A8 sharded index."""
+    # Group non-MoE prefixes by shard so each shard is opened cleanly
+    quant_prefixes: set[str] = set()
+    plain_keys: list[str] = []
+    quant_Sfx = (
+        ".weight_s_rel",
+        ".weight_s_channel",
+        ".weight_codebook",
+        ".weight_codebook_qtip",
+        ".comfy_quant",
+    )
+    for k in sorted(weight_map.keys()):
+        if ".moe_mlp.W_" in k:
+            continue
+        if k.endswith(".comfy_quant"):
+            quant_prefixes.add(k[: -len(".comfy_quant")])
+        elif any(k.endswith(s) for s in quant_Sfx):
+            continue
+        else:
+            plain_keys.append(k)
+
+    results: list[tuple[str, torch.Tensor]] = []
+    for k in plain_keys:
+        if k.endswith(".weight") and k[: -len(".weight")] in quant_prefixes:
+            pfx = k[: -len(".weight")]
+            def _get(subk: str) -> torch.Tensor:
+                sp = sharded_dir / weight_map[subk]
+                with safe_open(str(sp), framework="pt", device="cpu") as sf:
+                    return sf.get_tensor(subk)
+            cq_raw = bytes(_get(f"{pfx}.comfy_quant").view(torch.uint8).numpy().tobytes()).decode("utf-8").strip("\x00")
+            cq = json.loads(cq_raw)
+            t_f32 = dequant_latentflow_w4a8(
+                _get(f"{pfx}.weight"),
+                _get(f"{pfx}.weight_s_rel"),
+                _get(f"{pfx}.weight_s_channel"),
+                _get(f"{pfx}.weight_codebook"),
+                group_size=int(cq.get("group_size", 16)),
+                convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
+                device=device,
+            ).cpu()
+            results.append((f"{pfx}.weight", t_f32))
+        else:
+            sp = sharded_dir / weight_map[k]
+            with safe_open(str(sp), framework="pt", device="cpu") as sf:
+                results.append((k, sf.get_tensor(k).float()))
+    results.sort(key=lambda pair: pair[0])
+    return results
+
+
 def convert_downloaded_magi2(
     *,
     models_dir: Path,
@@ -596,8 +773,10 @@ def convert_downloaded_magi2(
     prefer_iq4: bool = True,
     moe_dtype: int | None = None,
     layers_filter: set[int] | None = None,
+    skip_trunk: bool = False,
+    skip_moe: bool = False,
 ) -> dict[str, Any]:
-    """Convert downloaded MAGI-2 directory into Head & Tail PS5 bundles."""
+    """Convert downloaded MAGI-2 directory (QTIP 2-bit sharded, W4A8 sharded, or BF16) into Head & Tail PS5 bundles."""
     repo_root = ROOT
     out_dir = out_dir.resolve()
     if out_dir == repo_root or repo_root in out_dir.parents:
@@ -617,20 +796,37 @@ def convert_downloaded_magi2(
     lora_map = load_dmd2_lora_map(lora_path)
     lib = compile_quantizer_lib()
 
-    non_moe_path = models_dir / "dit/magi2_lf_non_moe_bf16.safetensors"
-    if not non_moe_path.is_file():
-        raise FileNotFoundError(f"Missing pristine BF16 non-MoE trunk: {non_moe_path}")
-
-    head_tensors: list[tuple[str, int, tuple[int, ...], bytes]] = []
-    tail_tensors: list[tuple[str, int, tuple[int, ...], bytes]] = []
+    qtip_dir = models_dir / "dit/qtip_2bit_sharded"
+    qtip_idx_path = qtip_dir / "model.safetensors.index.json"
+    if not qtip_idx_path.is_file() and (models_dir / "dit/qtip_2bit.index.json").is_file():
+        qtip_idx_path = models_dir / "dit/qtip_2bit.index.json"
+    qtip_wmap: dict[str, str] = {}
+    if qtip_idx_path.is_file():
+        qtip_wmap = json.loads(qtip_idx_path.read_text(encoding="utf-8"))["weight_map"]
 
     t0 = time.monotonic()
-    with safe_open(str(non_moe_path), framework="pt", device="cpu") as f:
-        for key in sorted(f.keys()):
+    head_trk_rec: dict[str, Any] | None = None
+    tail_trk_rec: dict[str, Any] | None = None
+
+    if not skip_trunk:
+        non_moe_path = models_dir / "dit/magi2_lf_non_moe_bf16.safetensors"
+        head_tensors: list[tuple[str, int, tuple[int, ...], bytes]] = []
+        tail_tensors: list[tuple[str, int, tuple[int, ...], bytes]] = []
+        dev = torch.device("cuda") if (torch is not None and torch.cuda.is_available()) else torch.device("cpu")
+
+        if non_moe_path.is_file():
+            with safe_open(str(non_moe_path), framework="pt", device="cpu") as f:
+                raw_items = [(k, f.get_tensor(k).float()) for k in sorted(f.keys()) if ".moe_mlp.W_" not in k]
+        elif qtip_wmap:
+            raw_items = _load_non_moe_tensors_from_indexed_shards(qtip_dir, qtip_wmap, dev)
+        else:
+            w4_dir = models_dir / "dit/w4a8_sharded"
+            w4_wmap = json.loads((w4_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+            raw_items = _load_non_moe_tensors_from_indexed_shards(w4_dir, w4_wmap, dev)
+
+        for key, t_f32 in raw_items:
             if key.startswith("block.layers."):
                 l_idx = int(key.split(".")[2])
-                if ".moe_mlp.W_" in key:
-                    continue
                 target = head_tensors if l_idx <= head_end else tail_tensors
                 num_mod = 3 if (l_idx in mm_layers or ".modality_" in key) else 1
             elif key.startswith("pre_adapter."):
@@ -642,7 +838,6 @@ def convert_downloaded_magi2(
             else:
                 continue
 
-            t_f32 = f.get_tensor(key).float()
             orig_shape = tuple(int(s) for s in t_f32.shape)
             t_fused = fuse_lora_into_weight(key, t_f32, lora_map, num_modality=num_mod)
             cols = orig_shape[-1]
@@ -650,59 +845,86 @@ def convert_downloaded_magi2(
             raw = quantize_tensor_2d(lib, t_fused, dt)
             target.append((key, dt, orig_shape, raw))
 
-    head_trk_rec = pack_trunk_file(
-        out_dir / "head/magi2-head.mg2trk",
-        role=MAGI2_ROLE_HEAD,
-        cfg=cfg,
-        layer_start=0,
-        layer_end_inc=head_end,
-        tensors=head_tensors,
-        dmd2_fused=bool(lora_map),
-    )
-    tail_trk_rec = pack_trunk_file(
-        out_dir / "tail/magi2-tail.mg2trk",
-        role=MAGI2_ROLE_TAIL,
-        cfg=cfg,
-        layer_start=head_end + 1,
-        layer_end_inc=num_layers - 1,
-        tensors=tail_tensors,
-        dmd2_fused=bool(lora_map),
-    )
+        head_trk_rec = pack_trunk_file(
+            out_dir / "head/magi2-head.mg2trk",
+            role=MAGI2_ROLE_HEAD,
+            cfg=cfg,
+            layer_start=0,
+            layer_end_inc=head_end,
+            tensors=head_tensors,
+            dmd2_fused=bool(lora_map),
+        )
+        tail_trk_rec = pack_trunk_file(
+            out_dir / "tail/magi2-tail.mg2trk",
+            role=MAGI2_ROLE_TAIL,
+            cfg=cfg,
+            layer_start=head_end + 1,
+            layer_end_inc=num_layers - 1,
+            tensors=tail_tensors,
+            dmd2_fused=bool(lora_map),
+        )
 
     moe_receipts = []
-    d_head = int((moe_cfg.get("split_merge_intermediate_size") or cfg["hidden_size"]) // moe_cfg["num_heads"])
-    f_exp = int(moe_cfg["expert_intermediate_size"])
-    n_heads = int(moe_cfg["num_heads"])
-    n_exp = int(moe_cfg["num_experts"])
+    if not skip_moe:
+        d_head = int((moe_cfg.get("split_merge_intermediate_size") or cfg["hidden_size"]) // moe_cfg["num_heads"])
+        f_exp = int(moe_cfg["expert_intermediate_size"])
+        n_heads = int(moe_cfg["num_heads"])
+        n_exp = int(moe_cfg["num_experts"])
 
-    for l_idx in sorted(moe_layers):
-        if layers_filter is not None and l_idx not in layers_filter:
-            continue
-        shard_idx = l_idx + 2  # layer 2 -> model-00004-of-00041.safetensors
-        shard_name = f"model-{shard_idx:05d}-of-00041.safetensors"
-        bf16_cand = models_dir / f"dit/bf16_sharded/{shard_name}"
-        w4a8_cand = models_dir / f"dit/w4a8_sharded/{shard_name}"
-        shard_path = bf16_cand if bf16_cand.is_file() else w4a8_cand
-        if not shard_path.is_file():
-            raise FileNotFoundError(f"Missing MoE layer {l_idx} shard: checked {bf16_cand} and {w4a8_cand}")
+        for l_idx in sorted(moe_layers):
+            if layers_filter is not None and l_idx not in layers_filter:
+                continue
+            role_sub = "head" if l_idx <= head_end else "tail"
+            bundle_out = out_dir / role_sub / f"moe_layer_{l_idx:02d}.mg2moe"
 
-        role_sub = "head" if l_idx <= head_end else "tail"
-        bundle_out = out_dir / role_sub / f"moe_layer_{l_idx:02d}.mg2moe"
-        print(f"[PACK] Layer {l_idx:02d} ({shard_path.name}) -> {bundle_out.name}", flush=True)
-        gu_iter, dn_iter = _iter_moe_experts_from_shard(shard_path, l_idx, n_heads * n_exp)
-        rec = pack_moe_layer_bundle(
-            lib,
-            bundle_out,
-            layer_index=l_idx,
-            num_heads=n_heads,
-            experts_per_head=n_exp,
-            w_gate_up_f32_or_iter=gu_iter,
-            w_down_f32_or_iter=dn_iter,
-            d_head=d_head,
-            expert_interm=f_exp,
-            moe_dtype=moe_dtype,
-        )
-        moe_receipts.append(rec)
+            # Prefer zero-loss QTIP TCQ 2-bit repacking whenever this layer's QTIP shards are downloaded
+            qtip_needed_keys = [
+                f"block.layers.{l_idx}.mlp.moe_mlp.{mat}.{sfx}"
+                for mat in ("W_gate_up", "W_down")
+                for sfx in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook_qtip")
+            ]
+            if qtip_wmap and all(
+                k in qtip_wmap and (qtip_dir / qtip_wmap[k]).is_file() for k in qtip_needed_keys
+            ):
+                print(f"[PACK-QTIP] Layer {l_idx:02d} -> {role_sub}/{bundle_out.name}", flush=True)
+                rec = pack_moe_qtip_layer_bundle(
+                    bundle_out,
+                    layer_index=l_idx,
+                    num_heads=n_heads,
+                    experts_per_head=n_exp,
+                    d_head=d_head,
+                    expert_interm=f_exp,
+                    qtip_dir=qtip_dir,
+                    weight_map=qtip_wmap,
+                )
+                moe_receipts.append(rec)
+                continue
+
+            shard_idx = l_idx + 2
+            shard_name = f"model-{shard_idx:05d}-of-00041.safetensors"
+            bf16_cand = models_dir / f"dit/bf16_sharded/{shard_name}"
+            w4a8_cand = models_dir / f"dit/w4a8_sharded/{shard_name}"
+            shard_path = bf16_cand if bf16_cand.is_file() else w4a8_cand
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing MoE layer {l_idx} shards: checked QTIP ({qtip_dir}), {bf16_cand}, and {w4a8_cand}"
+                )
+
+            print(f"[PACK-IQ2] Layer {l_idx:02d} ({shard_path.name}) -> {role_sub}/{bundle_out.name}", flush=True)
+            gu_iter, dn_iter = _iter_moe_experts_from_shard(shard_path, l_idx, n_heads * n_exp)
+            rec = pack_moe_layer_bundle(
+                lib,
+                bundle_out,
+                layer_index=l_idx,
+                num_heads=n_heads,
+                experts_per_head=n_exp,
+                w_gate_up_f32_or_iter=gu_iter,
+                w_down_f32_or_iter=dn_iter,
+                d_head=d_head,
+                expert_interm=f_exp,
+                moe_dtype=moe_dtype,
+            )
+            moe_receipts.append(rec)
 
     receipt = {
         "schema": "ps5-magi2-model-conversion-receipt-v1",
@@ -715,7 +937,8 @@ def convert_downloaded_magi2(
         "tail_trunk": tail_trk_rec,
         "moe_bundles": moe_receipts,
     }
-    (out_dir / "model-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if not skip_trunk and not skip_moe and layers_filter is None:
+        (out_dir / "model-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
@@ -730,6 +953,8 @@ def main() -> None:
         default=None,
         help="Optional comma-separated MoE layer subset (e.g. '2,3,20') for incremental conversion",
     )
+    parser.add_argument("--skip-trunk", action="store_true", help="Convert only specified MoE layers")
+    parser.add_argument("--skip-moe", action="store_true", help="Convert only Head & Tail trunks")
     args = parser.parse_args()
 
     lfilter = None
@@ -741,14 +966,17 @@ def main() -> None:
         out_dir=args.out_dir,
         lora_path=args.lora,
         layers_filter=lfilter,
+        skip_trunk=args.skip_trunk,
+        skip_moe=args.skip_moe,
     )
     print(
         json.dumps(
             {
                 "schema": rec["schema"],
-                "head_trunk_bytes": rec["head_trunk"]["bytes"],
-                "tail_trunk_bytes": rec["tail_trunk"]["bytes"],
+                "head_trunk_bytes": rec["head_trunk"]["bytes"] if rec["head_trunk"] else None,
+                "tail_trunk_bytes": rec["tail_trunk"]["bytes"] if rec["tail_trunk"] else None,
                 "moe_bundles": len(rec["moe_bundles"]),
+                "elapsed_seconds": rec["elapsed_seconds"],
             },
             indent=2,
         ),
