@@ -74,14 +74,14 @@ struct PushLinear {
 };
 
 struct PushMoe {
-    std::uint32_t assign_offset;
-    std::uint32_t n_assigned;
+    std::uint32_t num_tiles_or_elems;
+    std::uint32_t tok_ids_u32_off;
     std::uint32_t head_idx;
     std::uint32_t num_heads;
     std::uint32_t d_head;
     std::uint32_t expert_interm;
-    std::uint32_t expert_byte_off;
-    std::uint32_t mode_flags;
+    std::uint32_t expert_stride_bytes;
+    std::uint32_t mode_and_gu_off;
 };
 
 static_assert(sizeof(PushMhc) == 32, "PushMhc must be 32 bytes");

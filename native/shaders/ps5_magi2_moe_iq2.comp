@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 Compute Shader: 8-Token-Tiled (BM=8) O_DIRECT-Streamed Multi-Head MoE Kernel
-// Supporting BOTH Official QTIP TCQ 2-Bit (L=10, S=64, V=2, R=2 + ConvRot-256) AND IQ2_XS
-// (16 heads x 256 experts, d_head=512, expert_interm=2048, top_k=8, route_scale=5.16, clamped SwiGLU7).
+// PS5 gfx1013 Wave64 Compute Shader (v2): 2D Register-Blocked Shared-Memory MoE GEMM (BM=32 x BN=16, BK=64)
+// Single-Dispatch Flat Tile Table + Zero-Barrier Slot Output & Gather-Sum Kernel
+// Supporting BOTH Official QTIP TCQ 2-Bit (L=10, S=64, V=2, R=2 + ConvRot-256) AND IQ2_XS.
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 
@@ -10,31 +10,35 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer BufExpertU32 { uint exp_u32[]; };
 layout(set = 0, binding = 1) readonly buffer BufIn { float x_in[]; };
 layout(set = 0, binding = 2) buffer BufOut { float y_out[]; };
-layout(set = 0, binding = 3) readonly buffer BufTokIds { uint tok_ids[]; };
+// Pass 0/1: [tiles_u32 (4 uints/tile: rel_e, a0, cnt, 0) | tok_ids (T*K uints)]
+// Pass 3:   tok_slots [T * top_k]
+layout(set = 0, binding = 3) readonly buffer BufIdx { uint idx_u32[]; };
 layout(set = 0, binding = 4) readonly buffer BufProbs { float probs[]; };
-// When is_qtip=1: [0..1023] = gu_lut (vec2), [1024..2047] = dn_lut (vec2).
-// When is_qtip=0: [0..127] holds packed kgrid_2bit_512 (256 uint32s stored as 128 vec2s).
-layout(set = 0, binding = 5) readonly buffer BufLut { vec2 lut_v2[]; };
+layout(set = 0, binding = 5) readonly buffer BufLut { uvec2 lut_u2[]; };
 
 layout(push_constant) uniform Push {
-    uint assign_offset;
-    uint n_assigned;
-    uint head_idx;
-    uint num_heads;
-    uint d_head;
-    uint expert_interm;
-    uint expert_byte_off;
-    uint mode_flags; // bits 0..1: pass_mode (0=gate_up, 1=down, 2=ConvRot256, 3=ZeroOrRoundBF16)
-                     // bit 2: is_qtip, bit 3: lut_is_down
+    uint num_tiles_or_elems; // Pass 0/1: num_tiles; Pass 2: num_blocks_256; Pass 3: T
+    uint tok_ids_u32_off;    // Pass 0/1: uint32 offset of tok_ids in BufIdx; Pass 3: top_k
+    uint head_idx;           // 0..15
+    uint num_heads;          // 16
+    uint d_head;             // 512
+    uint expert_interm;      // 2048
+    uint expert_stride_bytes;// mhdr.expert_stride_bytes
+    uint mode_and_gu_off;    // bits 0..3: mode_flags (bits 0..1: pass 0=gu,1=down,2=ConvRot256,3=GatherSlots; bit 2: is_qtip; bit 3: lut_is_down)
+                             // bits 4..31: (mhdr.gate_up_bytes >> 2)
 } pc;
 
 shared vec2 s_qtip_lut[1024];
 shared uint s_grid[256];
-shared float s_red[8][64];
+shared float s_x[32][65];
+shared float s_w[16][65];
 
 float round_bf16(float f) {
-    const uint b = floatBitsToUint(f);
-    return uintBitsToFloat((b + 0x7FFFu + ((b >> 16u) & 1u)) & 0xFFFF0000u);
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        b += 0x00007FFFu + ((b >> 16u) & 1u);
+    }
+    return uintBitsToFloat(b & 0xFFFF0000u);
 }
 
 float fp8_e4m3_to_f32(uint b) {
@@ -51,27 +55,109 @@ uint load_u16_at_byte(uint byte_addr) {
     return (byte_addr & 2u) != 0u ? (w >> 16u) : (w & 0xFFFFu);
 }
 
+void unpack_expert_w16(
+    uint wn, uint sub, uint row_idx, uint k0,
+    uint expert_byte_off, uint cols, uint total_rows, bool is_qtip, bool valid_col
+) {
+    const uint dst_c0 = sub * 16u;
+    if (!valid_col) {
+        for (uint c = 0u; c < 16u; ++c) s_w[wn][dst_c0 + c] = 0.0;
+        return;
+    }
+    if (is_qtip) {
+        const uint row_pk_bytes = cols >> 2u;
+        const uint row_sr_bytes = cols >> 6u;
+        const uint pk_total = total_rows * row_pk_bytes;
+        const uint sr_total = total_rows * row_sr_bytes;
+        const uint pk_u32_base = (expert_byte_off + row_idx * row_pk_bytes) >> 2u;
+        const uint sr_byte_base = expert_byte_off + pk_total + row_idx * row_sr_bytes;
+        const float sc_val = uintBitsToFloat(exp_u32[((expert_byte_off + pk_total + sr_total) >> 2u) + row_idx]);
+
+        const uint w_idx = (k0 >> 4u) + sub;
+        const uint cur_w = exp_u32[pk_u32_base + w_idx];
+        uint prev_b = (w_idx > 0u) ? ((exp_u32[pk_u32_base + w_idx - 1u] >> 24u) & 0xFFu) : 0u;
+        const uint sr_addr = sr_byte_base + (w_idx >> 2u);
+        const uint sr_u8 = (exp_u32[sr_addr >> 2u] >> ((sr_addr & 3u) * 8u)) & 0xFFu;
+        const float scale = fp8_e4m3_to_f32(sr_u8) * sc_val;
+
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint cur_b = (cur_w >> (k * 8u)) & 0xFFu;
+            const uint b_even = cur_b & 0xFu;
+            const uint b_odd  = (cur_b >> 4u) & 0xFu;
+            const uint p_even = prev_b & 0xFu;
+            const uint p_odd  = (prev_b >> 4u) & 0xFu;
+            for (uint p = 0u; p < 2u; ++p) {
+                const uint idx10 = (p == 0u)
+                    ? (((p_even & 3u) << 8u) | (p_odd << 4u) | b_even)
+                    : (((p_odd  & 3u) << 8u) | (b_even << 4u) | b_odd);
+                const vec2 vp = s_qtip_lut[idx10] * scale;
+                s_w[wn][dst_c0 + k * 4u + p * 2u + 0u] = round_bf16(vp.x);
+                s_w[wn][dst_c0 + k * 4u + p * 2u + 1u] = round_bf16(vp.y);
+            }
+            prev_b = cur_b;
+        }
+    } else {
+        // IQ2_XS: 256 elements = 74 B per superblock, 16 sub-blocks of 16 elements
+        const uint num_blocks = cols >> 8u;
+        const uint b = k0 >> 8u;
+        const uint sub16 = ((k0 & 255u) >> 4u) + sub;
+        const uint blk_off = expert_byte_off + (row_idx * num_blocks + b) * 74u;
+        const float d = unpackHalf2x16(load_u16_at_byte(blk_off)).x;
+        const uint sc_u16 = load_u16_at_byte(blk_off + 66u + ((sub16 >> 1u) & ~1u));
+        const uint sc_byte = ((sub16 >> 1u) & 1u) != 0u ? (sc_u16 >> 8u) : (sc_u16 & 0xFFu);
+        const uint sc_nib = (sub16 & 1u) != 0u ? ((sc_byte >> 4u) & 0xFu) : (sc_byte & 0xFu);
+        const float db = d * (0.125 + 0.25 * float(sc_nib));
+
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            const uint qs = load_u16_at_byte(blk_off + 2u + (2u * sub16 + half_i) * 2u);
+            const uint idx512 = qs & 511u;
+            const uint gw = s_grid[idx512 >> 1u];
+            const uint code = (idx512 & 1u) != 0u ? (gw >> 16u) : (gw & 0xFFFFu);
+            const uint s7 = qs >> 9u;
+            const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+            for (uint j = 0u; j < 8u; ++j) {
+                const float gv = float(1u + 2u * ((code >> (2u * j)) & 3u));
+                const float sv = (s8 & (1u << j)) != 0u ? -gv : gv;
+                s_w[wn][dst_c0 + half_i * 8u + j] = db * sv;
+            }
+        }
+    }
+}
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    const uint pass_mode = pc.mode_flags & 3u;
-    const bool is_qtip = (pc.mode_flags & 4u) != 0u;
-    const uint lut_off = ((pc.mode_flags & 8u) != 0u) ? 1024u : 0u;
+    const uint mode_flags = pc.mode_and_gu_off & 0xFu;
+    const uint pass_mode = mode_flags & 3u;
+    const bool is_qtip = (mode_flags & 4u) != 0u;
+    const uint lut_off = ((mode_flags & 8u) != 0u) ? 1024u : 0u;
 
+    // Pass 3: Zero-barrier deterministic gather-sum of top-K expert slots -> heads_out [T, H*d_head]
     if (pass_mode == 3u) {
         const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
         const uint idx = wg * 64u + tid;
-        if (idx < pc.assign_offset) {
-            y_out[idx] = (pc.n_assigned == 0u) ? 0.0 : round_bf16(y_out[idx]);
+        const uint total_elems = pc.num_tiles_or_elems * pc.d_head;
+        if (idx < total_elems) {
+            const uint s = idx / pc.d_head;
+            const uint col = idx - s * pc.d_head;
+            const uint top_k = pc.tok_ids_u32_off;
+            float sum_v = 0.0;
+            const uint sb = s * top_k;
+            for (uint k = 0u; k < top_k; ++k) {
+                const uint a_idx = idx_u32[sb + k];
+                sum_v += x_in[a_idx * pc.d_head + col];
+            }
+            y_out[(s * pc.num_heads + pc.head_idx) * pc.d_head + col] = round_bf16(sum_v);
         }
         return;
     }
 
+    // Pass 2: In-place radix-4 ConvRot-256 Walsh-Hadamard butterfly (reuses s_x[0..3][0..63])
     if (pass_mode == 2u) {
         const uint blk = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-        if (blk >= pc.assign_offset) return;
+        if (blk >= pc.num_tiles_or_elems) return;
         const uint base = blk * 256u;
         for (uint k = 0u; k < 4u; ++k) {
-            s_red[k][tid] = y_out[base + k * 64u + tid];
+            s_x[k][tid] = y_out[base + k * 64u + tid];
         }
         memoryBarrierShared();
         barrier();
@@ -79,184 +165,132 @@ void main() {
         for (uint s = 1u; s <= 64u; s <<= 2u) {
             const uint grp = tid / s;
             const uint i0 = grp * (4u * s) + (tid - grp * s);
-            const uint i1 = i0 + s;
-            const uint i2 = i0 + 2u * s;
-            const uint i3 = i0 + 3u * s;
-            const float a = s_red[i0 >> 6u][i0 & 63u];
-            const float b = s_red[i1 >> 6u][i1 & 63u];
-            const float c = s_red[i2 >> 6u][i2 & 63u];
-            const float d = s_red[i3 >> 6u][i3 & 63u];
-            const float sm = a + b + c + d;
+            float v[4];
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint iq = i0 + q * s;
+                v[q] = s_x[iq >> 6u][iq & 63u];
+            }
+            const float sm = v[0] + v[1] + v[2] + v[3];
             memoryBarrierShared();
             barrier();
-            s_red[i0 >> 6u][i0 & 63u] = sm - 2.0 * d;
-            s_red[i1 >> 6u][i1 & 63u] = sm - 2.0 * c;
-            s_red[i2 >> 6u][i2 & 63u] = sm - 2.0 * b;
-            s_red[i3 >> 6u][i3 & 63u] = sm - 2.0 * a;
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint iq = i0 + q * s;
+                s_x[iq >> 6u][iq & 63u] = sm - 2.0 * v[3u - q];
+            }
             memoryBarrierShared();
             barrier();
         }
         for (uint k = 0u; k < 4u; ++k) {
-            y_out[base + k * 64u + tid] = round_bf16(s_red[k][tid] * 0.0625);
+            y_out[base + k * 64u + tid] = round_bf16(s_x[k][tid] * 0.0625);
         }
         return;
     }
 
+    // Pass 0 (W_gate_up + SwiGLU7: BM=32 x BN=8) and Pass 1 (W_down -> slot_out: BM=32 x BN=16)
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.num_tiles_or_elems) return;
+
+    const bool is_gu = (pass_mode == 0u);
+    const uint tile_cols = is_gu ? 8u : 16u;
+    const uint target_cols = is_gu ? pc.expert_interm : pc.d_head;
+    const uint col0 = gl_WorkGroupID.x * tile_cols;
+    if (col0 >= target_cols) return;
+
     if (is_qtip) {
         for (uint i = tid; i < 1024u; i += 64u) {
-            s_qtip_lut[i] = lut_v2[lut_off + i];
+            s_qtip_lut[i] = uintBitsToFloat(lut_u2[lut_off + i]);
         }
     } else {
         for (uint i = tid; i < 128u; i += 64u) {
-            const vec2 p = lut_v2[i];
-            s_grid[2u * i + 0u] = floatBitsToUint(p.x);
-            s_grid[2u * i + 1u] = floatBitsToUint(p.y);
+            const uvec2 p = lut_u2[i];
+            s_grid[2u * i + 0u] = p.x;
+            s_grid[2u * i + 1u] = p.y;
         }
     }
     memoryBarrierShared();
     barrier();
 
-    const uint rel0 = gl_WorkGroupID.y * 8u;
-    if (rel0 >= pc.n_assigned) return;
-    const uint cnt = min(8u, pc.n_assigned - rel0);
-    const uint a0 = pc.assign_offset + rel0;
-    const uint out_col = gl_WorkGroupID.x;
-    const bool is_gu = (pass_mode == 0u);
-    const uint target_cols = is_gu ? pc.expert_interm : pc.d_head;
-    if (out_col >= target_cols) return;
+    const uint rel_e = idx_u32[tile_id * 4u + 0u];
+    const uint a0    = idx_u32[tile_id * 4u + 1u];
+    const uint cnt   = idx_u32[tile_id * 4u + 2u];
+    const uint gu_byte_off = (pc.mode_and_gu_off >> 4u) << 2u;
+    const uint expert_byte_off = rel_e * pc.expert_stride_bytes + (is_gu ? 0u : gu_byte_off);
 
     const uint cols = is_gu ? pc.d_head : pc.expert_interm;
     const uint total_rows = is_gu ? (2u * pc.expert_interm) : pc.d_head;
-    const uint num_subpasses = is_gu ? 2u : 1u;
 
-    uint x_bases[8];
-    for (uint m = 0u; m < cnt; ++m) {
-        x_bases[m] = is_gu
-            ? ((tok_ids[a0 + m] * pc.num_heads + pc.head_idx) * pc.d_head)
-            : ((a0 + m) * pc.expert_interm);
+    const uint tm = tid & 7u;
+    const uint tn = tid >> 3u;
+    const uint wn = tid >> 2u;
+    const uint sub = tid & 3u;
+    const uint xr_local = tid >> 1u;
+    const uint xc_base = (tid & 1u) * 32u;
+
+    bool w_valid = false;
+    uint w_row_idx = 0u;
+    if (is_gu) {
+        const uint c = col0 + (wn & 7u);
+        w_valid = (c < target_cols);
+        w_row_idx = (wn >= 8u) ? (pc.expert_interm + c) : c;
+    } else {
+        const uint c = col0 + wn;
+        w_valid = (c < target_cols);
+        w_row_idx = c;
     }
 
-    float gates[8];
-    float vals[8];
+    const uint xb_row = (xr_local < cnt)
+        ? (is_gu
+            ? ((idx_u32[pc.tok_ids_u32_off + a0 + xr_local] * pc.num_heads + pc.head_idx) * pc.d_head)
+            : ((a0 + xr_local) * pc.expert_interm))
+        : 0u;
 
-    for (uint sp = 0u; sp < num_subpasses; ++sp) {
-        const uint row_idx = out_col + sp * pc.expert_interm;
-        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    vec2 acc[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
 
-        if (is_qtip) {
-            const uint row_pk_bytes = cols >> 2u;
-            const uint row_sr_bytes = cols >> 6u;
-            const uint pk_total = total_rows * row_pk_bytes;
-            const uint sr_total = total_rows * row_sr_bytes;
-            const uint pk_u32_base = (pc.expert_byte_off + row_idx * row_pk_bytes) >> 2u;
-            const uint sr_byte_base = pc.expert_byte_off + pk_total + row_idx * row_sr_bytes;
-            const float sc_val = uintBitsToFloat(exp_u32[((pc.expert_byte_off + pk_total + sr_total) >> 2u) + row_idx]);
-            const uint num_u32 = cols >> 4u;
-
-            for (uint w_idx = tid; w_idx < num_u32; w_idx += 64u) {
-                const uint cur_w = exp_u32[pk_u32_base + w_idx];
-                uint prev_b = (w_idx > 0u) ? ((exp_u32[pk_u32_base + w_idx - 1u] >> 24u) & 0xFFu) : 0u;
-                const uint sr_addr = sr_byte_base + (w_idx >> 2u);
-                const uint sr_u8 = (exp_u32[sr_addr >> 2u] >> ((sr_addr & 3u) * 8u)) & 0xFFu;
-                const float scale = fp8_e4m3_to_f32(sr_u8) * sc_val;
-                const uint c_base = w_idx * 16u;
-
-                for (uint k = 0u; k < 4u; ++k) {
-                    const uint cur_b = (cur_w >> (k * 8u)) & 0xFFu;
-                    const uint b_even = cur_b & 0xFu;
-                    const uint b_odd  = (cur_b >> 4u) & 0xFu;
-                    const uint p_even = prev_b & 0xFu;
-                    const uint p_odd  = (prev_b >> 4u) & 0xFu;
-                    const vec2 v01 = s_qtip_lut[((p_even & 3u) << 8u) | (p_odd << 4u) | b_even];
-                    const vec2 v23 = s_qtip_lut[((p_odd  & 3u) << 8u) | (b_even << 4u) | b_odd];
-                    const float w0 = round_bf16(v01.x * scale);
-                    const float w1 = round_bf16(v01.y * scale);
-                    const float w2 = round_bf16(v23.x * scale);
-                    const float w3 = round_bf16(v23.y * scale);
-                    const uint c0 = c_base + k * 4u;
-                    for (uint m = 0u; m < cnt; ++m) {
-                        const uint xb = x_bases[m] + c0;
-                        acc[m] += x_in[xb + 0u] * w0 + x_in[xb + 1u] * w1 +
-                                  x_in[xb + 2u] * w2 + x_in[xb + 3u] * w3;
-                    }
-                    prev_b = cur_b;
-                }
-            }
-        } else {
-            const uint num_blocks = cols >> 8u;
-            const uint row_byte_base = pc.expert_byte_off + row_idx * num_blocks * 74u;
-            const uint sub16 = tid & 15u;
-            const uint blk_step = tid >> 4u;
-
-            for (uint b = blk_step; b < num_blocks; b += 4u) {
-                const uint blk_off = row_byte_base + b * 74u;
-                const float d = unpackHalf2x16(load_u16_at_byte(blk_off)).x;
-                const uint sc_u16 = load_u16_at_byte(blk_off + 66u + ((sub16 >> 1u) & ~1u));
-                const uint sc_byte = ((sub16 >> 1u) & 1u) != 0u ? (sc_u16 >> 8u) : (sc_u16 & 0xFFu);
-                const uint sc_nib = (sub16 & 1u) != 0u ? ((sc_byte >> 4u) & 0xFu) : (sc_byte & 0xFu);
-                const float db = d * (0.125 + 0.25 * float(sc_nib));
-
-                float sub_sum[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                const uint col_off = b * 256u + sub16 * 16u;
-                for (uint half_i = 0u; half_i < 2u; ++half_i) {
-                    const uint qs = load_u16_at_byte(blk_off + 2u + (2u * sub16 + half_i) * 2u);
-                    const uint idx512 = qs & 511u;
-                    const uint gw = s_grid[idx512 >> 1u];
-                    const uint code = (idx512 & 1u) != 0u ? (gw >> 16u) : (gw & 0xFFFFu);
-                    const uint s7 = qs >> 9u;
-                    const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
-                    for (uint j = 0u; j < 8u; ++j) {
-                        const float gv = float(1u + 2u * ((code >> (2u * j)) & 3u));
-                        const float sv = (s8 & (1u << j)) != 0u ? -gv : gv;
-                        const uint c = col_off + half_i * 8u + j;
-                        for (uint m = 0u; m < cnt; ++m) {
-                            sub_sum[m] = fma(x_in[x_bases[m] + c], sv, sub_sum[m]);
-                        }
-                    }
-                }
-                for (uint m = 0u; m < cnt; ++m) {
-                    acc[m] = fma(db, sub_sum[m], acc[m]);
-                }
-            }
+    for (uint k0 = 0u; k0 < cols; k0 += 64u) {
+        for (uint c = 0u; c < 32u; ++c) {
+            s_x[xr_local][xc_base + c] = (xr_local < cnt) ? x_in[xb_row + k0 + xc_base + c] : 0.0;
         }
-
-        for (uint m = 0u; m < cnt; ++m) {
-            s_red[m][tid] = acc[m];
-        }
+        unpack_expert_w16(wn, sub, w_row_idx, k0, expert_byte_off, cols, total_rows, is_qtip, w_valid);
         memoryBarrierShared();
         barrier();
-        for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (tid < s) {
-                for (uint m = 0u; m < cnt; ++m) {
-                    s_red[m][tid] += s_red[m][tid + s];
-                }
-            }
-            memoryBarrierShared();
-            barrier();
+
+        const uint m_base = tm * 4u;
+        const uint n0 = is_gu ? tn : (tn * 2u + 0u);
+        const uint n1 = is_gu ? (8u + tn) : (tn * 2u + 1u);
+
+        for (uint k = 0u; k < 64u; ++k) {
+            const vec2 w01 = vec2(s_w[n0][k], s_w[n1][k]);
+            acc[0] = fma(vec2(s_x[m_base + 0u][k]), w01, acc[0]);
+            acc[1] = fma(vec2(s_x[m_base + 1u][k]), w01, acc[1]);
+            acc[2] = fma(vec2(s_x[m_base + 2u][k]), w01, acc[2]);
+            acc[3] = fma(vec2(s_x[m_base + 3u][k]), w01, acc[3]);
         }
-        if (tid == 0u) {
-            for (uint m = 0u; m < cnt; ++m) {
-                if (sp == 0u) gates[m] = s_red[m][0];
-                else vals[m] = s_red[m][0];
-            }
-        }
-        memoryBarrierShared();
         barrier();
     }
 
-    if (tid == 0u) {
-        if (is_gu) {
-            for (uint m = 0u; m < cnt; ++m) {
-                const float g = min(gates[m], 7.0);
-                const float u = clamp(vals[m], -7.0, 7.0);
-                const float sig = 1.0 / (1.0 + exp(-1.702 * g));
-                y_out[(a0 + m) * pc.expert_interm + out_col] = round_bf16(g * sig * (u + 1.0));
+    if (is_gu) {
+        const uint c = col0 + tn;
+        if (c < target_cols) {
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint m = tm * 4u + i;
+                if (m < cnt) {
+                    const float g = min(acc[i].x, 7.0);
+                    const float u = clamp(acc[i].y, -7.0, 7.0);
+                    y_out[(a0 + m) * pc.expert_interm + c] = round_bf16(g * (1.0 / (1.0 + exp(-1.702 * g))) * (u + 1.0));
+                }
             }
-        } else {
-            for (uint m = 0u; m < cnt; ++m) {
-                const uint tok = tok_ids[a0 + m];
-                const uint dst_idx = (tok * pc.num_heads + pc.head_idx) * pc.d_head + out_col;
-                y_out[dst_idx] += probs[a0 + m] * round_bf16(gates[m]);
+        }
+    } else {
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint m = tm * 4u + i;
+            if (m < cnt) {
+                const float pr = probs[a0 + m];
+                for (uint q = 0u; q < 2u; ++q) {
+                    const uint cq = col0 + tn * 2u + q;
+                    if (cq < target_cols) {
+                        y_out[(a0 + m) * pc.d_head + cq] = pr * round_bf16((q == 0u) ? acc[i].x : acc[i].y);
+                    }
+                }
             }
         }
     }

@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 8-Token-Tiled (BM=8) Register-LUT IQ4_XS / F32 / BF16 / Q8_0
-// Modality-Grouped Linear, Clamped SwiGLU7, and 3-Way MoE Residual Combine Shader (< 32 KiB SQC I-cache).
+// PS5 gfx1013 Wave64 2D Register-Blocked Shared-Memory GEMM (v2: BM=32 x BN=16, BK=64)
+// IQ4_XS / F32 / BF16 / Q8_0 Modality-Grouped Linear, Fused Clamped SwiGLU7 (BM=32 x BN=8 gate+up),
+// and 3-Way MoE Residual Combine Shader (< 32 KiB RDNA 2 SQC I-cache ceiling).
 #version 450
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer BufWeightU32 { uint w_u32[]; }; // Packed weight matrix
-layout(set = 0, binding = 1) readonly buffer BufX { float x_in[]; };         // [T, in_features] (or routed_out in op_mode 2)
-layout(set = 0, binding = 2) readonly buffer BufMod { int mod_sorted[]; };   // [T] modality IDs (0, 1, 2)
-layout(set = 0, binding = 3) writeonly buffer BufOut { float y_out[]; };     // [T, out_features] (or [T, out_features/2])
-layout(set = 0, binding = 4) readonly buffer BufAuxA { float aux_a[]; };     // Optional bias (op_mode 0) or shared_out (op_mode 2)
-layout(set = 0, binding = 5) readonly buffer BufAuxB { float aux_b[]; };     // Optional mod_out (op_mode 2)
+layout(set = 0, binding = 0) readonly buffer BufWeightU32 { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_in[]; };
+layout(set = 0, binding = 2) readonly buffer BufMod { int mod_sorted[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float y_out[]; };
+layout(set = 0, binding = 4) readonly buffer BufAuxA { float aux_a[]; };
+layout(set = 0, binding = 5) readonly buffer BufAuxB { float aux_b[]; };
 
 layout(push_constant) uniform Push {
     uint num_rows;       // T (or total elements when op_mode == 2)
-    uint in_features;    // K
+    uint in_features;    // K (multiple of 64; multiple of 256 for IQ4_XS)
     uint out_features;   // N per modality (2 * intermediate when op_mode == 1)
     uint num_modality;   // 1 or 3
     uint weight_dtype;   // 5 = IQ4_XS, 0 = F32, 2 = BF16, 4 = Q8_0
-    uint op_mode;        // 0 = Linear, 1 = Fused Clamped SwiGLU7, 2 = 3-Way BF16 Residual Sum
-    uint has_bias;       // 0 = none, 1 = add aux_a[out_col]
+    uint op_mode;        // 0 = Linear (BM=32, BN=16), 1 = Fused SwiGLU7 (BM=32, BN=8), 2 = 3-Way Sum
+    uint has_bias;       // bits 0..7: bias flag, bits 8..31: head_blocks (16 for MoE router)
     uint bf16_round;     // 1 = round output to BF16 grid
 } pc;
 
-shared float s_red[8][64];
+shared float s_x[32][65];
+shared float s_w[16][65];
 
 float round_bf16(float f) {
     uint b = floatBitsToUint(f);
@@ -33,175 +35,184 @@ float round_bf16(float f) {
     return uintBitsToFloat(b & 0xFFFF0000u);
 }
 
-// Register-resident signed 8-bit kvalues_iq4nl LUT:
-// {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
 float iq4nl_val(uint idx) {
     const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
     return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
 }
 
-void wg_reduce_tile(uint tid, uint cnt, inout float acc[8]) {
-    for (uint m = 0u; m < cnt; ++m) {
-        s_red[m][tid] = acc[m];
+void unpack_w16(uint wn, uint sub, uint weight_row_idx, uint k0, bool valid_col) {
+    const uint dst_c0 = sub * 16u;
+    if (!valid_col) {
+        for (uint c = 0u; c < 16u; ++c) s_w[wn][dst_c0 + c] = 0.0;
+        return;
     }
-    memoryBarrierShared();
-    barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            for (uint m = 0u; m < cnt; ++m) {
-                s_red[m][tid] += s_red[m][tid + s];
-            }
-        }
-        memoryBarrierShared();
-        barrier();
-    }
-    if (tid == 0u) {
-        for (uint m = 0u; m < cnt; ++m) {
-            acc[m] = s_red[m][0];
-        }
-    }
-    barrier();
-}
-
-void dot_row_tile(uint weight_row_idx, uint out_col, uint r0, uint cnt, uint tid, out float acc[8]) {
-    for (uint m = 0u; m < 8u; ++m) {
-        acc[m] = 0.0;
-    }
-    const uint h_blks = max(1u, pc.has_bias >> 8u);
-    const uint x_stride = pc.in_features * h_blks;
-    const uint x_col_off = (h_blks > 1u) ? ((out_col / (pc.out_features / h_blks)) * pc.in_features) : 0u;
-
+    const uint j_base = k0 + dst_c0;
     if (pc.weight_dtype == 5u) {
-        // IQ4_XS: 256 elements = 136 B = 34 uint32s per superblock
+        // IQ4_XS: 256 elements = 34 uint32s per superblock
         const uint num_blocks = pc.in_features >> 8u;
-        const uint ib32 = tid & 7u;
-        const uint blk_step = tid >> 3u;
-        const uint row_u32_base = weight_row_idx * num_blocks * 34u;
-
-        for (uint b = blk_step; b < num_blocks; b += 8u) {
-            const uint blk_u32 = row_u32_base + b * 34u;
-            const uint w0 = w_u32[blk_u32 + 0u];
-            const uint w1 = w_u32[blk_u32 + 1u];
-            const float d = unpackHalf2x16(w0).x;
-            const uint scales_h = w0 >> 16u;
-            const uint sl = (w1 >> (4u * ib32)) & 0xFu;
-            const uint sh = (scales_h >> (2u * ib32)) & 0x3u;
-            const float dl = d * float(int(sl | (sh << 4u)) - 32);
-
-            const uint q_u32_base = blk_u32 + 2u + ib32 * 4u;
-            const uint col_base = b * 256u + ib32 * 32u;
-            float sub_sum[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-
-            for (uint l = 0u; l < 4u; ++l) {
-                const uint qw = w_u32[q_u32_base + l];
-                const uint j0 = col_base + l * 4u;
-                const float v0  = iq4nl_val((qw >>  0u) & 0xFu);
-                const float v1  = iq4nl_val((qw >>  8u) & 0xFu);
-                const float v2  = iq4nl_val((qw >> 16u) & 0xFu);
-                const float v3  = iq4nl_val((qw >> 24u) & 0xFu);
-                const float v16 = iq4nl_val((qw >>  4u) & 0xFu);
-                const float v17 = iq4nl_val((qw >> 12u) & 0xFu);
-                const float v18 = iq4nl_val((qw >> 20u) & 0xFu);
-                const float v19 = iq4nl_val((qw >> 28u) & 0xFu);
-                for (uint m = 0u; m < cnt; ++m) {
-                    const uint xb = (r0 + m) * x_stride + x_col_off + j0;
-                    sub_sum[m] += x_in[xb + 0u]  * v0  + x_in[xb + 1u]  * v1  +
-                                  x_in[xb + 2u]  * v2  + x_in[xb + 3u]  * v3  +
-                                  x_in[xb + 16u] * v16 + x_in[xb + 17u] * v17 +
-                                  x_in[xb + 18u] * v18 + x_in[xb + 19u] * v19;
-                }
-            }
-            for (uint m = 0u; m < cnt; ++m) {
-                acc[m] = fma(dl, sub_sum[m], acc[m]);
-            }
+        const uint b = j_base >> 8u;
+        const uint ib32 = (j_base & 255u) >> 5u;
+        const uint shift = ((sub & 1u) != 0u) ? 4u : 0u;
+        const uint blk_u32 = (weight_row_idx * num_blocks + b) * 34u;
+        const uint w0 = w_u32[blk_u32 + 0u];
+        const uint w1 = w_u32[blk_u32 + 1u];
+        const float d = unpackHalf2x16(w0).x;
+        const uint sl = (w1 >> (4u * ib32)) & 0xFu;
+        const uint sh = ((w0 >> 16u) >> (2u * ib32)) & 0x3u;
+        const float dl = d * float(int(sl | (sh << 4u)) - 32);
+        const uint q_u32 = blk_u32 + 2u + ib32 * 4u;
+        for (uint l = 0u; l < 4u; ++l) {
+            const uint qw = w_u32[q_u32 + l] >> shift;
+            s_w[wn][dst_c0 + l * 4u + 0u] = dl * iq4nl_val((qw >>  0u) & 0xFu);
+            s_w[wn][dst_c0 + l * 4u + 1u] = dl * iq4nl_val((qw >>  8u) & 0xFu);
+            s_w[wn][dst_c0 + l * 4u + 2u] = dl * iq4nl_val((qw >> 16u) & 0xFu);
+            s_w[wn][dst_c0 + l * 4u + 3u] = dl * iq4nl_val((qw >> 24u) & 0xFu);
         }
     } else if (pc.weight_dtype == 0u) {
-        // F32: 1 uint32 per element
-        const uint row_base = weight_row_idx * pc.in_features;
-        for (uint j = tid; j < pc.in_features; j += 64u) {
-            const float wv = uintBitsToFloat(w_u32[row_base + j]);
-            for (uint m = 0u; m < cnt; ++m) {
-                acc[m] = fma(x_in[(r0 + m) * x_stride + x_col_off + j], wv, acc[m]);
-            }
+        const uint row_base = weight_row_idx * pc.in_features + j_base;
+        for (uint c = 0u; c < 16u; ++c) {
+            s_w[wn][dst_c0 + c] = uintBitsToFloat(w_u32[row_base + c]);
         }
     } else if (pc.weight_dtype == 2u) {
-        // BF16: 2 BF16 weights per uint32
-        const uint half_k = pc.in_features >> 1u;
-        const uint row_u32_base = weight_row_idx * half_k;
-        for (uint u = tid; u < half_k; u += 64u) {
-            const uint packed = w_u32[row_u32_base + u];
-            const float w0 = uintBitsToFloat(packed << 16u);
-            const float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
-            const uint j0 = u * 2u;
-            for (uint m = 0u; m < cnt; ++m) {
-                const uint xb = (r0 + m) * x_stride + x_col_off + j0;
-                acc[m] = fma(x_in[xb], w0, fma(x_in[xb + 1u], w1, acc[m]));
-            }
+        const uint u_base = (weight_row_idx * pc.in_features + j_base) >> 1u;
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint pk = w_u32[u_base + u];
+            s_w[wn][dst_c0 + 2u * u + 0u] = uintBitsToFloat(pk << 16u);
+            s_w[wn][dst_c0 + 2u * u + 1u] = uintBitsToFloat(pk & 0xFFFF0000u);
         }
-    } else if (pc.weight_dtype == 4u) {
+    } else {
         // Q8_0: 32 elements = 34 B per block
         const uint nblk32 = pc.in_features >> 5u;
-        const uint row_byte_base = weight_row_idx * nblk32 * 34u;
-        for (uint b = tid; b < nblk32; b += 64u) {
-            const uint blk_byte = row_byte_base + b * 34u;
-            const uint d_word = w_u32[blk_byte >> 2u];
-            const uint d_u16 = ((blk_byte & 2u) != 0u) ? (d_word >> 16u) : (d_word & 0xFFFFu);
-            const float d = unpackHalf2x16(d_u16).x;
-            float sub_sum[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            const uint q_byte0 = blk_byte + 2u;
-            for (uint j = 0u; j < 32u; ++j) {
-                const uint qb = q_byte0 + j;
-                const int qi = bitfieldExtract(int(w_u32[qb >> 2u]), int((qb & 3u) << 3u), 8);
-                const float qf = float(qi);
-                for (uint m = 0u; m < cnt; ++m) {
-                    sub_sum[m] += x_in[(r0 + m) * x_stride + x_col_off + b * 32u + j] * qf;
-                }
-            }
-            for (uint m = 0u; m < cnt; ++m) {
-                acc[m] = fma(d, sub_sum[m], acc[m]);
-            }
+        const uint b32 = j_base >> 5u;
+        const uint blk_byte = (weight_row_idx * nblk32 + b32) * 34u;
+        const uint d_word = w_u32[blk_byte >> 2u];
+        const uint d_u16 = ((blk_byte & 2u) != 0u) ? (d_word >> 16u) : (d_word & 0xFFFFu);
+        const float d = unpackHalf2x16(d_u16).x;
+        const uint q_byte0 = blk_byte + 2u + (sub & 1u) * 16u;
+        for (uint c = 0u; c < 16u; ++c) {
+            const uint qb = q_byte0 + c;
+            const int qi = bitfieldExtract(int(w_u32[qb >> 2u]), int((qb & 3u) << 3u), 8);
+            s_w[wn][dst_c0 + c] = d * float(qi);
         }
     }
-
-    wg_reduce_tile(tid, cnt, acc);
 }
 
-void emit_tile(uint r0, uint cnt, uint mod_id, uint out_col, uint tid) {
+void run_segment(
+    uint sr0, uint sr1,
+    uint sc0, uint sc1,
+    uint mod_id, uint x_col_off, uint x_stride,
+    uint tid
+) {
+    const uint tm = tid & 7u;       // 0..7 -> 4 rows [tm*4 .. tm*4+3]
+    const uint tn = tid >> 3u;      // 0..7 -> 2 cols [tn*2, tn*2+1] (or [tn, 8+tn] in SwiGLU7)
+    const uint wn = tid >> 2u;      // 0..15 weight row slot
+    const uint sub = tid & 3u;      // 0..3 -> 16 K-elements
+    const uint xr_local = tid >> 1u;// 0..31 row in s_x
+    const uint xc_base = (tid & 1u) * 32u;
+
+    const uint seg_rows = sr1 - sr0;
     const uint mod_row_base = mod_id * pc.out_features;
+    const uint half_out = pc.out_features >> 1u;
+
+    bool w_valid = false;
+    uint w_row_idx = 0u;
     if (pc.op_mode == 0u) {
-        float vals[8];
-        dot_row_tile(mod_row_base + out_col, out_col, r0, cnt, tid, vals);
-        if (tid == 0u) {
-            const float b = ((pc.has_bias & 0xFFu) != 0u) ? aux_a[out_col] : 0.0;
-            for (uint m = 0u; m < cnt; ++m) {
-                float v = vals[m] + b;
-                if (pc.bf16_round != 0u) v = round_bf16(v);
-                y_out[(r0 + m) * pc.out_features + out_col] = v;
+        const uint out_c = sc0 + wn;
+        w_valid = (out_c < sc1);
+        w_row_idx = mod_row_base + out_c;
+    } else {
+        const uint base_c = sc0 + (wn & 7u);
+        w_valid = (base_c < sc1);
+        w_row_idx = mod_row_base + ((wn >= 8u) ? (half_out + base_c) : base_c);
+    }
+
+    float acc00 = 0.0, acc01 = 0.0;
+    float acc10 = 0.0, acc11 = 0.0;
+    float acc20 = 0.0, acc21 = 0.0;
+    float acc30 = 0.0, acc31 = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.in_features; k0 += 64u) {
+        if (xr_local < seg_rows) {
+            const uint xb = (sr0 + xr_local) * x_stride + x_col_off + k0 + xc_base;
+            for (uint c = 0u; c < 32u; ++c) {
+                s_x[xr_local][xc_base + c] = x_in[xb + c];
+            }
+        } else {
+            for (uint c = 0u; c < 32u; ++c) {
+                s_x[xr_local][xc_base + c] = 0.0;
+            }
+        }
+        unpack_w16(wn, sub, w_row_idx, k0, w_valid);
+        memoryBarrierShared();
+        barrier();
+
+        const uint m_base = tm * 4u;
+        const uint n0 = (pc.op_mode == 0u) ? (tn * 2u + 0u) : tn;
+        const uint n1 = (pc.op_mode == 0u) ? (tn * 2u + 1u) : (8u + tn);
+
+        for (uint k = 0u; k < 64u; ++k) {
+            const float x0 = s_x[m_base + 0u][k];
+            const float x1 = s_x[m_base + 1u][k];
+            const float x2 = s_x[m_base + 2u][k];
+            const float x3 = s_x[m_base + 3u][k];
+            const float w0 = s_w[n0][k];
+            const float w1 = s_w[n1][k];
+            acc00 = fma(x0, w0, acc00); acc01 = fma(x0, w1, acc01);
+            acc10 = fma(x1, w0, acc10); acc11 = fma(x1, w1, acc11);
+            acc20 = fma(x2, w0, acc20); acc21 = fma(x2, w1, acc21);
+            acc30 = fma(x3, w0, acc30); acc31 = fma(x3, w1, acc31);
+        }
+        barrier();
+    }
+
+    const float a0[4] = float[4](acc00, acc10, acc20, acc30);
+    const float a1[4] = float[4](acc01, acc11, acc21, acc31);
+    const bool use_bias = ((pc.has_bias & 0xFFu) != 0u);
+
+    if (pc.op_mode == 0u) {
+        const uint c0 = sc0 + tn * 2u + 0u;
+        const uint c1 = sc0 + tn * 2u + 1u;
+        const float b0 = (use_bias && c0 < sc1) ? aux_a[c0] : 0.0;
+        const float b1 = (use_bias && c1 < sc1) ? aux_a[c1] : 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = sr0 + tm * 4u + i;
+            if (r < sr1) {
+                if (c0 < sc1) {
+                    float v0 = a0[i] + b0;
+                    if (pc.bf16_round != 0u) v0 = round_bf16(v0);
+                    y_out[r * pc.out_features + c0] = v0;
+                }
+                if (c1 < sc1) {
+                    float v1 = a1[i] + b1;
+                    if (pc.bf16_round != 0u) v1 = round_bf16(v1);
+                    y_out[r * pc.out_features + c1] = v1;
+                }
             }
         }
     } else {
-        const uint half_out = pc.out_features >> 1u;
-        float gates[8];
-        float ups[8];
-        dot_row_tile(mod_row_base + out_col, out_col, r0, cnt, tid, gates);
-        dot_row_tile(mod_row_base + half_out + out_col, out_col, r0, cnt, tid, ups);
-        if (tid == 0u) {
-            for (uint m = 0u; m < cnt; ++m) {
-                const float g = min(gates[m], 7.0);
-                const float u = clamp(ups[m], -7.0, 7.0);
-                const float sig = 1.0 / (1.0 + exp(-1.702 * g));
-                float v = g * sig * (u + 1.0);
-                if (pc.bf16_round != 0u) v = round_bf16(v);
-                y_out[(r0 + m) * half_out + out_col] = v;
+        const uint c = sc0 + tn;
+        if (c < sc1) {
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint r = sr0 + tm * 4u + i;
+                if (r < sr1) {
+                    const float g = min(a0[i], 7.0);
+                    const float u = clamp(a1[i], -7.0, 7.0);
+                    const float sig = 1.0 / (1.0 + exp(-1.702 * g));
+                    float v = g * sig * (u + 1.0);
+                    if (pc.bf16_round != 0u) v = round_bf16(v);
+                    y_out[r * half_out + c] = v;
+                }
             }
         }
     }
 }
 
 void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
     if (pc.op_mode == 2u) {
         const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-        const uint idx = wg * 64u + gl_LocalInvocationID.x;
+        const uint idx = wg * 64u + tid;
         if (idx < pc.num_rows) {
             const float sm = round_bf16(aux_a[idx] + aux_b[idx]);
             y_out[idx] = round_bf16(x_in[idx] + sm);
@@ -209,27 +220,35 @@ void main() {
         return;
     }
 
-    const uint out_col = gl_WorkGroupID.x;
+    const uint tile_cols = (pc.op_mode == 1u) ? 8u : 16u;
     const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
-    if (out_col >= target_cols) {
-        return;
-    }
+    const uint col0 = gl_WorkGroupID.x * tile_cols;
+    const uint r0 = gl_WorkGroupID.y * 32u;
+    if (col0 >= target_cols || r0 >= pc.num_rows) return;
 
-    const uint r0 = gl_WorkGroupID.y * 8u;
-    if (r0 >= pc.num_rows) {
-        return;
-    }
-    const uint r_end = min(r0 + 8u, pc.num_rows);
-    const uint tid = gl_LocalInvocationID.x;
-    const uint m0 = (pc.num_modality > 1u) ? uint(mod_sorted[r0]) : 0u;
-    const uint m_last = (pc.num_modality > 1u) ? uint(mod_sorted[r_end - 1u]) : 0u;
+    const uint col_end = min(col0 + tile_cols, target_cols);
+    const uint r_end = min(r0 + 32u, pc.num_rows);
+    const uint h_blks = max(1u, pc.has_bias >> 8u);
+    const uint x_stride = pc.in_features * h_blks;
+    const uint cols_per_blk = (h_blks > 1u) ? (target_cols / h_blks) : target_cols;
 
-    if (m0 == m_last) {
-        emit_tile(r0, r_end - r0, m0, out_col, tid);
-    } else {
-        for (uint r = r0; r < r_end; ++r) {
-            const uint mr = uint(mod_sorted[r]);
-            emit_tile(r, 1u, mr, out_col, tid);
+    uint sr0 = r0;
+    while (sr0 < r_end) {
+        const uint mod_id = (pc.num_modality > 1u) ? uint(mod_sorted[sr0]) : 0u;
+        uint sr1 = sr0 + 1u;
+        if (pc.num_modality <= 1u) {
+            sr1 = r_end;
+        } else {
+            while (sr1 < r_end && uint(mod_sorted[sr1]) == mod_id) ++sr1;
         }
+
+        uint sc0 = col0;
+        while (sc0 < col_end) {
+            const uint hb = (h_blks > 1u) ? (sc0 / cols_per_blk) : 0u;
+            uint sc1 = (h_blks > 1u) ? min(col_end, (hb + 1u) * cols_per_blk) : col_end;
+            run_segment(sr0, sr1, sc0, sc1, mod_id, hb * pc.in_features, x_stride, tid);
+            sc0 = sc1;
+        }
+        sr0 = sr1;
     }
 }

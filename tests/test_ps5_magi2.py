@@ -907,7 +907,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     add_t(tl, f"{pfx}mlp.split_linear.weight", (512, C), rmat(512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
                     add_t(tl, f"{pfx}mlp.merge_linear.weight", (C, 512), rmat(C, 512, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
                     add_t(tl, f"{pfx}mlp.moe_mlp.router.weight", (6, 256), rmat(6, 256, 0.1), converter.MAGI2_DTYPE_F32)
-                    add_t(tl, f"{pfx}mlp.moe_mlp.router.expert_bias", (6,), [0.25 * (i % 3) for i in range(6)], converter.MAGI2_DTYPE_F32)
+                    add_t(tl, f"{pfx}mlp.moe_mlp.router.expert_bias", (6,), [0.60 * (i % 3) for i in range(6)], converter.MAGI2_DTYPE_F32)
                     add_t(tl, f"{pfx}mlp.shared_gate_up_proj.weight", (512, C), rmat(512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
                     add_t(tl, f"{pfx}mlp.shared_down_proj.weight", (C, 256), rmat(C, 256, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
                     add_t(tl, f"{pfx}mlp.modality_gate_up_proj.weight", (3 * 512, C), rmat(3 * 512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
@@ -952,9 +952,9 @@ class TestPS5Magi2Suite(unittest.TestCase):
             converter.pack_trunk_file(head_dir / "magi2-head.mg2trk", role=converter.MAGI2_ROLE_HEAD, cfg=cfg, layer_start=0, layer_end_inc=1, tensors=head_t, dmd2_fused=True)
             converter.pack_trunk_file(tail_dir / "magi2-tail.mg2trk", role=converter.MAGI2_ROLE_TAIL, cfg=cfg, layer_start=2, layer_end_inc=3, tensors=tail_t, dmd2_fused=True)
 
-            # Use 19 tokens (> 8 so BM=8 multi-tile & modality boundary tiles are exercised!)
-            total, valid = 19, 17
-            mod_seq = [0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 0, 1, 0, 0, 1, 2, 2, 2]
+            # Use 37 tokens (> 32 so BM=32 multi-tile + partial-tile + modality boundary tiles are exercised!)
+            total, valid = 37, 35
+            mod_seq = [0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 0, 1, 0, 0, 1, 2, 0, 1] + [0, 2, 1, 0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 1, 0, 2, 2]
             n_txt = sum(1 for m in mod_seq if m == 2)
             x_seq = [rvec(64, 0.5) for _ in range(total)]
             text_rows = [rvec(256, 0.5) for _ in range(n_txt)]
