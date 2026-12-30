@@ -24,7 +24,7 @@ layout(push_constant) uniform Push {
     uint bf16_round;     // 1 = round output to BF16 grid
 } pc;
 
-shared float s_x[32][65];
+shared float s_x[64][65];
 shared float s_w[16][65];
 
 float round_bf16(float f) {
@@ -103,12 +103,12 @@ void run_segment(
     uint mod_id, uint x_col_off, uint x_stride,
     uint tid
 ) {
-    const uint tm = tid & 7u;       // 0..7 -> 4 rows [tm*4 .. tm*4+3]
-    const uint tn = tid >> 3u;      // 0..7 -> 2 cols [tn*2, tn*2+1] (or [tn, 8+tn] in SwiGLU7)
-    const uint wn = tid >> 2u;      // 0..15 weight row slot
-    const uint sub = tid & 3u;      // 0..3 -> 16 K-elements
-    const uint xr_local = tid >> 1u;// 0..31 row in s_x
-    const uint xc_base = (tid & 1u) * 32u;
+    const uint tm = tid & 7u;        // 0..7 -> 8 rows [tm*8 .. tm*8+7]
+    const uint tn = tid >> 3u;       // 0..7 -> 2 cols [tn*2, tn*2+1] (or [tn, 8+tn] in SwiGLU7)
+    const uint wn = tid >> 2u;       // 0..15 weight row slot
+    const uint sub = tid & 3u;       // 0..3 -> 16 K-elements
+    const uint x_col = (tid & 15u) * 4u; // 16 lanes read 64 contiguous floats (256B coalesced burst!)
+    const uint x_row0 = tid >> 4u;       // 0..3
 
     const uint seg_rows = sr1 - sr0;
     const uint mod_row_base = mod_id * pc.out_features;
@@ -126,47 +126,42 @@ void run_segment(
         w_row_idx = mod_row_base + ((wn >= 8u) ? (half_out + base_c) : base_c);
     }
 
-    float acc00 = 0.0, acc01 = 0.0;
-    float acc10 = 0.0, acc11 = 0.0;
-    float acc20 = 0.0, acc21 = 0.0;
-    float acc30 = 0.0, acc31 = 0.0;
+    vec2 acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = vec2(0.0);
 
     for (uint k0 = 0u; k0 < pc.in_features; k0 += 64u) {
-        if (xr_local < seg_rows) {
-            const uint xb = (sr0 + xr_local) * x_stride + x_col_off + k0 + xc_base;
-            for (uint c = 0u; c < 32u; ++c) {
-                s_x[xr_local][xc_base + c] = x_in[xb + c];
-            }
-        } else {
-            for (uint c = 0u; c < 32u; ++c) {
-                s_x[xr_local][xc_base + c] = 0.0;
+        for (uint rs = 0u; rs < 64u; rs += 4u) {
+            const uint r_loc = rs + x_row0;
+            if (r_loc < seg_rows) {
+                const uint xb = (sr0 + r_loc) * x_stride + x_col_off + k0 + x_col;
+                s_x[r_loc][x_col + 0u] = x_in[xb + 0u];
+                s_x[r_loc][x_col + 1u] = x_in[xb + 1u];
+                s_x[r_loc][x_col + 2u] = x_in[xb + 2u];
+                s_x[r_loc][x_col + 3u] = x_in[xb + 3u];
+            } else {
+                s_x[r_loc][x_col + 0u] = 0.0;
+                s_x[r_loc][x_col + 1u] = 0.0;
+                s_x[r_loc][x_col + 2u] = 0.0;
+                s_x[r_loc][x_col + 3u] = 0.0;
             }
         }
         unpack_w16(wn, sub, w_row_idx, k0, w_valid);
         memoryBarrierShared();
         barrier();
 
-        const uint m_base = tm * 4u;
+        const uint m_base = tm * 8u;
         const uint n0 = (pc.op_mode == 0u) ? (tn * 2u + 0u) : tn;
         const uint n1 = (pc.op_mode == 0u) ? (tn * 2u + 1u) : (8u + tn);
 
         for (uint k = 0u; k < 64u; ++k) {
-            const float x0 = s_x[m_base + 0u][k];
-            const float x1 = s_x[m_base + 1u][k];
-            const float x2 = s_x[m_base + 2u][k];
-            const float x3 = s_x[m_base + 3u][k];
-            const float w0 = s_w[n0][k];
-            const float w1 = s_w[n1][k];
-            acc00 = fma(x0, w0, acc00); acc01 = fma(x0, w1, acc01);
-            acc10 = fma(x1, w0, acc10); acc11 = fma(x1, w1, acc11);
-            acc20 = fma(x2, w0, acc20); acc21 = fma(x2, w1, acc21);
-            acc30 = fma(x3, w0, acc30); acc31 = fma(x3, w1, acc31);
+            const vec2 w01 = vec2(s_w[n0][k], s_w[n1][k]);
+            for (uint i = 0u; i < 8u; ++i) {
+                acc[i] = fma(vec2(s_x[m_base + i][k]), w01, acc[i]);
+            }
         }
         barrier();
     }
 
-    const float a0[4] = float[4](acc00, acc10, acc20, acc30);
-    const float a1[4] = float[4](acc01, acc11, acc21, acc31);
     const bool use_bias = ((pc.has_bias & 0xFFu) != 0u);
 
     if (pc.op_mode == 0u) {
@@ -174,16 +169,16 @@ void run_segment(
         const uint c1 = sc0 + tn * 2u + 1u;
         const float b0 = (use_bias && c0 < sc1) ? aux_a[c0] : 0.0;
         const float b1 = (use_bias && c1 < sc1) ? aux_a[c1] : 0.0;
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint r = sr0 + tm * 4u + i;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = sr0 + tm * 8u + i;
             if (r < sr1) {
                 if (c0 < sc1) {
-                    float v0 = a0[i] + b0;
+                    float v0 = acc[i].x + b0;
                     if (pc.bf16_round != 0u) v0 = round_bf16(v0);
                     y_out[r * pc.out_features + c0] = v0;
                 }
                 if (c1 < sc1) {
-                    float v1 = a1[i] + b1;
+                    float v1 = acc[i].y + b1;
                     if (pc.bf16_round != 0u) v1 = round_bf16(v1);
                     y_out[r * pc.out_features + c1] = v1;
                 }
@@ -192,11 +187,11 @@ void run_segment(
     } else {
         const uint c = sc0 + tn;
         if (c < sc1) {
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint r = sr0 + tm * 4u + i;
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint r = sr0 + tm * 8u + i;
                 if (r < sr1) {
-                    const float g = min(a0[i], 7.0);
-                    const float u = clamp(a1[i], -7.0, 7.0);
+                    const float g = min(acc[i].x, 7.0);
+                    const float u = clamp(acc[i].y, -7.0, 7.0);
                     const float sig = 1.0 / (1.0 + exp(-1.702 * g));
                     float v = g * sig * (u + 1.0);
                     if (pc.bf16_round != 0u) v = round_bf16(v);
@@ -223,11 +218,11 @@ void main() {
     const uint tile_cols = (pc.op_mode == 1u) ? 8u : 16u;
     const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
     const uint col0 = gl_WorkGroupID.x * tile_cols;
-    const uint r0 = gl_WorkGroupID.y * 32u;
+    const uint r0 = gl_WorkGroupID.y * 64u;
     if (col0 >= target_cols || r0 >= pc.num_rows) return;
 
     const uint col_end = min(col0 + tile_cols, target_cols);
-    const uint r_end = min(r0 + 32u, pc.num_rows);
+    const uint r_end = min(r0 + 64u, pc.num_rows);
     const uint h_blks = max(1u, pc.has_bias >> 8u);
     const uint x_stride = pc.in_features * h_blks;
     const uint cols_per_blk = (h_blks > 1u) ? (target_cols / h_blks) : target_cols;

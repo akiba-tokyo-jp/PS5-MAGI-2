@@ -849,7 +849,7 @@ private:
         pc.has_bias     = ((bias != nullptr) ? 1u : 0u) | (head_blocks << 8u);
         pc.bf16_round   = bf16_round ? 1u : 0u;
         const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 7u) >> 3u) : ((out_features + 15u) >> 4u);
-        const std::uint32_t gy = (T + 31u) >> 5u;
+        const std::uint32_t gy = (T + 63u) >> 6u;
         return vk_ctx_.record_dispatch(kPipeLinear, spans, 6u, &pc, sizeof(pc), gx, gy, 1u, barrier_before);
     }
 
@@ -942,18 +942,18 @@ private:
         pca.softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
         if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), T, Hq + 2u * Hkv, 1u, true)) return false;
 
-        // Sub-batch GQA-8 Shared-KV Attention Pass 1 (Workgroup Y = Hkv) in slices of <= 512 query rows
+        // Sub-batch GQA-8 Shared-KV Attention Pass 1 (BM_Q=2 query rows/wg, Workgroup Y = Hkv) in slices of <= 512 query rows
         static constexpr std::uint32_t kAttnRowChunk = 512u;
         if (T <= kAttnRowChunk) {
             pca.pass_mode = 1u;
-            if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), T, Hkv, 1u, true)) return false;
+            if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), (T + 1u) >> 1u, Hkv, 1u, true)) return false;
         } else {
             if (!vk_ctx_.submit_and_wait()) return false;
             for (std::uint32_t r0 = 0u; r0 < T; r0 += kAttnRowChunk) {
                 const std::uint32_t r_cnt = std::min(kAttnRowChunk, T - r0);
                 if (!vk_ctx_.begin_batch()) return false;
                 pca.pass_mode = 1u | (r0 << 8u);
-                if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), r_cnt, Hkv, 1u, false)) return false;
+                if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), (r_cnt + 1u) >> 1u, Hkv, 1u, false)) return false;
                 if (!vk_ctx_.submit_and_wait()) return false;
             }
             if (!vk_ctx_.begin_batch()) return false;
@@ -1137,10 +1137,10 @@ private:
                         hp.tok_slots[static_cast<std::size_t>(asg.tok) * K + tok_fill[asg.tok]++] = flat_idx;
                     }
                     const std::uint32_t rel_e = e - hp.e_min;
-                    for (std::uint32_t off = 0u; off < exp_cnt; off += 32u) {
+                    for (std::uint32_t off = 0u; off < exp_cnt; off += 64u) {
                         hp.tiles.push_back(rel_e);
                         hp.tiles.push_back(exp_a0 + off);
-                        hp.tiles.push_back(std::min(32u, exp_cnt - off));
+                        hp.tiles.push_back(std::min(64u, exp_cnt - off));
                         hp.tiles.push_back(0u);
                     }
                 }

@@ -33,9 +33,9 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared float s_sum[64];
-shared float s_q[8][129];
+shared float s_q[16][129];
 shared float s_kv[16][129];
-shared float s_scores[8][16];
+shared float s_scores[16][16];
 
 float round_bf16(float f) {
     uint b = floatBitsToUint(f);
@@ -106,48 +106,54 @@ void main() {
             v_seq[dst + 64u + tid] = x2;
         }
     } else {
-        // pass == 1: Workgroup X = query seq_row, Workgroup Y = kv_head (processes all G = Hq/Hkv <= 8 Q heads together!)
-        const uint seq_row = row_off + gl_WorkGroupID.x;
+        // pass == 1: Workgroup X = 2 query seq_rows (BM_Q=2), Workgroup Y = kv_head (processes up to 16 Q rows together!)
+        const uint seq_row0 = row_off + gl_WorkGroupID.x * 2u;
         const uint kv_head = gl_WorkGroupID.y;
         const uint gqa_ratio = pc.num_heads_q / pc.num_heads_kv;
-        if (seq_row >= pc.seq_total || kv_head >= pc.num_heads_kv) return;
+        if (seq_row0 >= pc.seq_total || kv_head >= pc.num_heads_kv) return;
 
-        const uint sorted_row = uint(inv_perm[seq_row]);
         const uint qh0 = kv_head * gqa_ratio;
-
-        if (seq_row >= pc.seq_valid || pc.seq_valid == 0u) {
-            for (uint g = 0u; g < gqa_ratio; ++g) {
-                const uint ob = (sorted_row * pc.num_heads_q + qh0 + g) * 128u;
-                out_sorted[ob + tid]       = 0.0;
-                out_sorted[ob + 64u + tid] = 0.0;
+        uint q_cnt = 0u;
+        for (uint ql = 0u; ql < 2u; ++ql) {
+            const uint sr = seq_row0 + ql;
+            if (sr >= pc.seq_total) break;
+            if (sr >= pc.seq_valid || pc.seq_valid == 0u) {
+                const uint sorted_r = uint(inv_perm[sr]);
+                for (uint g = 0u; g < gqa_ratio; ++g) {
+                    const uint ob = (sorted_r * pc.num_heads_q + qh0 + g) * 128u;
+                    out_sorted[ob + tid]       = 0.0;
+                    out_sorted[ob + 64u + tid] = 0.0;
+                }
+            } else {
+                q_cnt = ql + 1u;
+                for (uint g = 0u; g < gqa_ratio; ++g) {
+                    const uint qb = (sr * pc.num_heads_q + qh0 + g) * 128u;
+                    s_q[ql * 8u + g][tid]       = q_seq[qb + tid];
+                    s_q[ql * 8u + g][64u + tid] = q_seq[qb + 64u + tid];
+                }
             }
-            return;
         }
-
-        for (uint g = 0u; g < gqa_ratio; ++g) {
-            const uint qb = (seq_row * pc.num_heads_q + qh0 + g) * 128u;
-            s_q[g][tid]       = q_seq[qb + tid];
-            s_q[g][64u + tid] = q_seq[qb + 64u + tid];
-        }
+        if (q_cnt == 0u) return;
         memoryBarrierShared();
         barrier();
 
-        float m_i[8];
-        float l_i[8];
-        float acc0[8];
-        float acc1[8];
-        for (uint g = 0u; g < 8u; ++g) {
-            m_i[g]  = -1.0e30;
-            l_i[g]  = 0.0;
-            acc0[g] = 0.0;
-            acc1[g] = 0.0;
+        float m_i[16];
+        float l_i[16];
+        float acc0[16];
+        float acc1[16];
+        for (uint i = 0u; i < 16u; ++i) {
+            m_i[i]  = -1.0e30;
+            l_i[i]  = 0.0;
+            acc0[i] = 0.0;
+            acc1[i] = 0.0;
         }
 
+        const uint pairs_per_q = gqa_ratio * 16u;
         for (uint kv0 = 0u; kv0 < pc.seq_valid; kv0 += 16u) {
             const uint cnt = min(16u, pc.seq_valid - kv0);
             const uint lim = cnt * 128u;
 
-            // 1. Load 16 K vectors (128 floats each) ONCE into LDS for all G Q-heads
+            // 1. Load 16 K vectors (128 floats each) ONCE into LDS for 2 x G Q-heads
             for (uint idx = tid; idx < lim; idx += 64u) {
                 const uint j = idx >> 7u;
                 const uint d = idx & 127u;
@@ -156,28 +162,30 @@ void main() {
             memoryBarrierShared();
             barrier();
 
-            // 2. Compute G x 16 full 128D Q.K dot products across the 64 lanes
-            const uint pairs = gqa_ratio * 16u;
-            for (uint p = tid; p < pairs; p += 64u) {
-                const uint g = p >> 4u;
-                const uint j = p & 15u;
-                float sc = -1.0e30;
-                if (j < cnt) {
-                    float dot_acc = 0.0;
-                    for (uint d = 0u; d < 128u; d += 4u) {
-                        dot_acc = fma(s_q[g][d + 0u], s_kv[j][d + 0u], dot_acc);
-                        dot_acc = fma(s_q[g][d + 1u], s_kv[j][d + 1u], dot_acc);
-                        dot_acc = fma(s_q[g][d + 2u], s_kv[j][d + 2u], dot_acc);
-                        dot_acc = fma(s_q[g][d + 3u], s_kv[j][d + 3u], dot_acc);
+            // 2. Compute (q_cnt * G) x 16 full 128D Q.K dot products across the 64 lanes
+            for (uint ql = 0u; ql < q_cnt; ++ql) {
+                for (uint p = tid; p < pairs_per_q; p += 64u) {
+                    const uint g = p >> 4u;
+                    const uint j = p & 15u;
+                    const uint qi = ql * 8u + g;
+                    float sc = -1.0e30;
+                    if (j < cnt) {
+                        float dot_acc = 0.0;
+                        for (uint d = 0u; d < 128u; d += 4u) {
+                            dot_acc = fma(s_q[qi][d + 0u], s_kv[j][d + 0u], dot_acc);
+                            dot_acc = fma(s_q[qi][d + 1u], s_kv[j][d + 1u], dot_acc);
+                            dot_acc = fma(s_q[qi][d + 2u], s_kv[j][d + 2u], dot_acc);
+                            dot_acc = fma(s_q[qi][d + 3u], s_kv[j][d + 3u], dot_acc);
+                        }
+                        sc = dot_acc * pc.softmax_scale;
                     }
-                    sc = dot_acc * pc.softmax_scale;
+                    s_scores[qi][j] = sc;
                 }
-                s_scores[g][j] = sc;
             }
             memoryBarrierShared();
             barrier();
 
-            // 3. Load 16 V vectors ONCE into LDS for all G Q-heads
+            // 3. Load 16 V vectors ONCE into LDS for 2 x G Q-heads
             for (uint idx = tid; idx < lim; idx += 64u) {
                 const uint j = idx >> 7u;
                 const uint d = idx & 127u;
@@ -186,35 +194,49 @@ void main() {
             memoryBarrierShared();
             barrier();
 
-            // 4. Online softmax update across all G Q-heads reusing (v0, v1) from LDS!
+            // 4. Lazy-rescale online softmax update (skips alpha exp() & 3 multiplies on 99.9% of keys!)
             for (uint j = 0u; j < cnt; ++j) {
                 const float v0 = s_kv[j][tid];
                 const float v1 = s_kv[j][64u + tid];
-                for (uint g = 0u; g < gqa_ratio; ++g) {
-                    const float score = s_scores[g][j];
-                    const float m_new = max(m_i[g], score);
-                    const float alpha = exp(m_i[g] - m_new);
-                    const float p = exp(score - m_new);
-                    l_i[g]  = l_i[g] * alpha + p;
-                    acc0[g] = fma(p, v0, acc0[g] * alpha);
-                    acc1[g] = fma(p, v1, acc1[g] * alpha);
-                    m_i[g]  = m_new;
+                for (uint ql = 0u; ql < q_cnt; ++ql) {
+                    for (uint g = 0u; g < gqa_ratio; ++g) {
+                        const uint qi = ql * 8u + g;
+                        const float score = s_scores[qi][j];
+                        float p;
+                        if (score > m_i[qi]) {
+                            const float alpha = exp(m_i[qi] - score);
+                            l_i[qi]  *= alpha;
+                            acc0[qi] *= alpha;
+                            acc1[qi] *= alpha;
+                            m_i[qi]   = score;
+                            p = 1.0;
+                        } else {
+                            p = exp(score - m_i[qi]);
+                        }
+                        l_i[qi]  += p;
+                        acc0[qi]  = fma(p, v0, acc0[qi]);
+                        acc1[qi]  = fma(p, v1, acc1[qi]);
+                    }
                 }
             }
             barrier();
         }
 
-        for (uint g = 0u; g < gqa_ratio; ++g) {
-            const uint q_head = qh0 + g;
-            const float inv_l = (l_i[g] > 0.0) ? (1.0 / l_i[g]) : 0.0;
-            const float lse = m_i[g] + log(max(l_i[g], 1.0e-30));
-            const float sink_weight = 1.0 / (1.0 + exp(-(lse - sinks[q_head])));
-            const float g_val = gate_sorted[sorted_row * pc.num_heads_q + q_head];
-            const float gate_sig = 1.0 / (1.0 + exp(-g_val));
-            const float pre_gate = inv_l * sink_weight;
-            const uint ob = (sorted_row * pc.num_heads_q + q_head) * 128u;
-            out_sorted[ob + tid]       = round_bf16(round_bf16(acc0[g] * pre_gate) * gate_sig);
-            out_sorted[ob + 64u + tid] = round_bf16(round_bf16(acc1[g] * pre_gate) * gate_sig);
+        for (uint ql = 0u; ql < q_cnt; ++ql) {
+            const uint sorted_row = uint(inv_perm[seq_row0 + ql]);
+            for (uint g = 0u; g < gqa_ratio; ++g) {
+                const uint qi = ql * 8u + g;
+                const uint q_head = qh0 + g;
+                const float inv_l = (l_i[qi] > 0.0) ? (1.0 / l_i[qi]) : 0.0;
+                const float lse = m_i[qi] + log(max(l_i[qi], 1.0e-30));
+                const float sink_weight = 1.0 / (1.0 + exp(-(lse - sinks[q_head])));
+                const float g_val = gate_sorted[sorted_row * pc.num_heads_q + q_head];
+                const float gate_sig = 1.0 / (1.0 + exp(-g_val));
+                const float pre_gate = inv_l * sink_weight;
+                const uint ob = (sorted_row * pc.num_heads_q + q_head) * 128u;
+                out_sorted[ob + tid]       = round_bf16(round_bf16(acc0[qi] * pre_gate) * gate_sig);
+                out_sorted[ob + 64u + tid] = round_bf16(round_bf16(acc1[qi] * pre_gate) * gate_sig);
+            }
         }
     }
 }

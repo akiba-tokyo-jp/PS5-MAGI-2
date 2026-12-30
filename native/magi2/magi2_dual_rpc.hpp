@@ -8,6 +8,7 @@
 #include "magi2_quants.h"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -61,6 +63,90 @@ inline void enable_tcp_nodelay(int fd) noexcept {
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 }
 
+inline std::size_t wire_row_bytes(int wire_dtype, std::uint32_t wide_hidden) noexcept {
+    if (wire_dtype == MAGI2_DTYPE_Q4_0 && (wide_hidden % 32u) == 0u) {
+        return static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q4_0);
+    }
+    if (wire_dtype == MAGI2_DTYPE_Q8_0 && (wide_hidden % 32u) == 0u) {
+        return static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q8_0);
+    }
+    return static_cast<std::size_t>(wide_hidden) * sizeof(float);
+}
+
+inline void encode_wire_rows_into(
+    int            wire_dtype,
+    const float *  src,
+    std::uint32_t  num_rows,
+    std::uint32_t  wide_hidden,
+    std::uint8_t * dst
+) noexcept {
+    if (num_rows == 0u) return;
+    const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
+    if (wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0) {
+        std::memcpy(dst, src, static_cast<std::size_t>(num_rows) * row_b);
+        return;
+    }
+    if ((wide_hidden % 32u) != 0u) {
+        std::memcpy(dst, src, static_cast<std::size_t>(num_rows) * row_b);
+        return;
+    }
+    auto worker = [&](std::uint32_t r0, std::uint32_t r1) {
+        for (std::uint32_t r = r0; r < r1; ++r) {
+            const float * sr = src + static_cast<std::size_t>(r) * wide_hidden;
+            std::uint8_t * dr = dst + static_cast<std::size_t>(r) * row_b;
+            if (wire_dtype == MAGI2_DTYPE_Q4_0) {
+                magi2_quantize_row_q4_0(sr, reinterpret_cast<magi2_block_q4_0 *>(dr), wide_hidden);
+            } else {
+                magi2_quantize_row_q8_0(sr, reinterpret_cast<magi2_block_q8_0 *>(dr), wide_hidden);
+            }
+        }
+    };
+    if (num_rows >= 16u && wide_hidden >= 1024u) {
+        std::thread thrs[4];
+        for (std::uint32_t t = 0; t < 4u; ++t) {
+            thrs[t] = std::thread(worker, (num_rows * t) / 4u, (num_rows * (t + 1u)) / 4u);
+        }
+        for (std::uint32_t t = 0; t < 4u; ++t) thrs[t].join();
+    } else {
+        worker(0u, num_rows);
+    }
+}
+
+inline void decode_wire_rows_into(
+    int                  wire_dtype,
+    const std::uint8_t * src,
+    std::uint32_t        num_rows,
+    std::uint32_t        wide_hidden,
+    float *              dst
+) noexcept {
+    if (num_rows == 0u) return;
+    const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
+    if ((wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0) || (wide_hidden % 32u) != 0u) {
+        std::memcpy(dst, src, static_cast<std::size_t>(num_rows) * row_b);
+        return;
+    }
+    auto worker = [&](std::uint32_t r0, std::uint32_t r1) {
+        for (std::uint32_t r = r0; r < r1; ++r) {
+            const std::uint8_t * sr = src + static_cast<std::size_t>(r) * row_b;
+            float * dr = dst + static_cast<std::size_t>(r) * wide_hidden;
+            if (wire_dtype == MAGI2_DTYPE_Q4_0) {
+                magi2_dequantize_row_q4_0(reinterpret_cast<const magi2_block_q4_0 *>(sr), dr, wide_hidden);
+            } else {
+                magi2_dequantize_row_q8_0(reinterpret_cast<const magi2_block_q8_0 *>(sr), dr, wide_hidden);
+            }
+        }
+    };
+    if (num_rows >= 16u && wide_hidden >= 1024u) {
+        std::thread thrs[4];
+        for (std::uint32_t t = 0; t < 4u; ++t) {
+            thrs[t] = std::thread(worker, (num_rows * t) / 4u, (num_rows * (t + 1u)) / 4u);
+        }
+        for (std::uint32_t t = 0; t < 4u; ++t) thrs[t].join();
+    } else {
+        worker(0u, num_rows);
+    }
+}
+
 // Quantize [seq_total, wide_hidden] 4-stream residual for Head->Tail 1GbE LAN wire transfer
 inline void encode_wire_residual(
     int                        wire_dtype,
@@ -69,29 +155,9 @@ inline void encode_wire_residual(
     std::uint32_t              wide_hidden,
     std::vector<std::uint8_t> & out_payload
 ) {
-    if (wire_dtype == MAGI2_DTYPE_Q4_0 && (wide_hidden % 32u) == 0u) {
-        const std::size_t row_b = static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q4_0);
-        out_payload.resize(static_cast<std::size_t>(seq_total) * row_b);
-        for (std::uint32_t r = 0; r < seq_total; ++r) {
-            magi2_quantize_row_q4_0(
-                src + static_cast<std::size_t>(r) * wide_hidden,
-                reinterpret_cast<magi2_block_q4_0 *>(out_payload.data() + static_cast<std::size_t>(r) * row_b),
-                wide_hidden);
-        }
-    } else if (wire_dtype == MAGI2_DTYPE_Q8_0 && (wide_hidden % 32u) == 0u) {
-        const std::size_t row_b = static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q8_0);
-        out_payload.resize(static_cast<std::size_t>(seq_total) * row_b);
-        for (std::uint32_t r = 0; r < seq_total; ++r) {
-            magi2_quantize_row_q8_0(
-                src + static_cast<std::size_t>(r) * wide_hidden,
-                reinterpret_cast<magi2_block_q8_0 *>(out_payload.data() + static_cast<std::size_t>(r) * row_b),
-                wide_hidden);
-        }
-    } else {
-        const std::size_t nbytes = static_cast<std::size_t>(seq_total) * wide_hidden * sizeof(float);
-        out_payload.resize(nbytes);
-        std::memcpy(out_payload.data(), src, nbytes);
-    }
+    const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
+    out_payload.resize(static_cast<std::size_t>(seq_total) * row_b);
+    encode_wire_rows_into(wire_dtype, src, seq_total, wide_hidden, out_payload.data());
 }
 
 inline bool decode_wire_residual_ptr(
@@ -103,31 +169,9 @@ inline bool decode_wire_residual_ptr(
     float *              out_hidden_ptr
 ) {
     if (!out_hidden_ptr) return false;
-    if (wire_dtype == MAGI2_DTYPE_Q4_0 && (wide_hidden % 32u) == 0u) {
-        const std::size_t row_b = static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q4_0);
-        if (payload_bytes != static_cast<std::size_t>(seq_total) * row_b) return false;
-        for (std::uint32_t r = 0; r < seq_total; ++r) {
-            magi2_dequantize_row_q4_0(
-                reinterpret_cast<const magi2_block_q4_0 *>(payload + static_cast<std::size_t>(r) * row_b),
-                out_hidden_ptr + static_cast<std::size_t>(r) * wide_hidden,
-                wide_hidden);
-        }
-        return true;
-    }
-    if (wire_dtype == MAGI2_DTYPE_Q8_0 && (wide_hidden % 32u) == 0u) {
-        const std::size_t row_b = static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q8_0);
-        if (payload_bytes != static_cast<std::size_t>(seq_total) * row_b) return false;
-        for (std::uint32_t r = 0; r < seq_total; ++r) {
-            magi2_dequantize_row_q8_0(
-                reinterpret_cast<const magi2_block_q8_0 *>(payload + static_cast<std::size_t>(r) * row_b),
-                out_hidden_ptr + static_cast<std::size_t>(r) * wide_hidden,
-                wide_hidden);
-        }
-        return true;
-    }
-    const std::size_t expected = static_cast<std::size_t>(seq_total) * wide_hidden * sizeof(float);
-    if (payload_bytes != expected) return false;
-    std::memcpy(out_hidden_ptr, payload, expected);
+    const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
+    if (payload_bytes != static_cast<std::size_t>(seq_total) * row_b) return false;
+    decode_wire_rows_into(wire_dtype, payload, seq_total, wide_hidden, out_hidden_ptr);
     return true;
 }
 
@@ -249,7 +293,11 @@ public:
         if ((eff_dtype == MAGI2_DTYPE_Q4_0 || eff_dtype == MAGI2_DTYPE_Q8_0) && (wide_hidden % 32u) != 0u) {
             eff_dtype = MAGI2_DTYPE_F32;
         }
-        encode_wire_residual(eff_dtype, hidden_sorted_ptr, seq_total, wide_hidden, wire_buf_);
+        static constexpr std::uint32_t kWireChunkRows = 64u;
+        const std::size_t row_b = wire_row_bytes(eff_dtype, wide_hidden);
+        const std::size_t total_wire_bytes = static_cast<std::size_t>(seq_total) * row_b;
+        const std::uint32_t chunk_rows = std::min(seq_total, kWireChunkRows);
+        wire_buf_.resize(static_cast<std::size_t>(chunk_rows) * row_b);
 
         Magi2RpcReqHeader req{};
         req.magic = MAGI2_RPC_REQ_MAGIC;
@@ -260,11 +308,23 @@ public:
         req.seq_total = seq_total;
         req.seq_valid = seq_valid;
         req.wide_hidden = wide_hidden;
-        req.payload_bytes = static_cast<std::uint32_t>(wire_buf_.size());
+        req.payload_bytes = static_cast<std::uint32_t>(total_wire_bytes);
 
-        if (!socket_write_all(fd_, &req, sizeof(req)) ||
-            !socket_write_all(fd_, wire_buf_.data(), wire_buf_.size())) {
+        if (!socket_write_all(fd_, &req, sizeof(req))) {
             return false;
+        }
+        // Stream 64-row chunks (~1.67 MiB) so PS5 Flexible-RAM usage stays near zero even at 20,000+ tokens!
+        for (std::uint32_t r0 = 0u; r0 < seq_total; r0 += kWireChunkRows) {
+            const std::uint32_t cnt = std::min(kWireChunkRows, seq_total - r0);
+            encode_wire_rows_into(
+                eff_dtype,
+                hidden_sorted_ptr + static_cast<std::size_t>(r0) * wide_hidden,
+                cnt,
+                wide_hidden,
+                wire_buf_.data());
+            if (!socket_write_all(fd_, wire_buf_.data(), static_cast<std::size_t>(cnt) * row_b)) {
+                return false;
+            }
         }
         Magi2RpcRespHeader resp{};
         if (!socket_read_all(fd_, &resp, sizeof(resp)) ||
@@ -306,11 +366,17 @@ private:
 };
 
 // Tail PS5 (:8091) Worker Server handling persistent Head connection(s)
-inline bool serve_tail_rpc_connection(int client_fd, Magi2Engine & tail_engine) noexcept {
+inline bool serve_tail_rpc_connection(
+    int                          client_fd,
+    Magi2Engine &                tail_engine,
+    std::atomic<std::uint32_t> * out_tail_us = nullptr,
+    std::atomic<std::uint32_t> * out_steps_done = nullptr
+) noexcept {
     enable_tcp_nodelay(client_fd);
     std::uint32_t active_session = 0;
     ForwardContext cached_ctx{};
     std::vector<std::uint8_t> payload;
+    std::vector<std::uint8_t> wire_chunk;
     std::vector<float> hidden_sorted;
     std::vector<float> velocity;
 
@@ -322,9 +388,11 @@ inline bool serve_tail_rpc_connection(int client_fd, Magi2Engine & tail_engine) 
         if (req.magic != MAGI2_RPC_REQ_MAGIC) {
             return false;
         }
-        payload.resize(req.payload_bytes);
-        if (req.payload_bytes > 0 && !socket_read_all(client_fd, payload.data(), req.payload_bytes)) {
-            return false;
+        if (req.cmd != MAGI2_RPC_FORWARD_TAIL) {
+            payload.resize(req.payload_bytes);
+            if (req.payload_bytes > 0 && !socket_read_all(client_fd, payload.data(), req.payload_bytes)) {
+                return false;
+            }
         }
 
         Magi2RpcRespHeader resp{};
@@ -359,22 +427,53 @@ inline bool serve_tail_rpc_connection(int client_fd, Magi2Engine & tail_engine) 
             std::memcpy(cached_ctx.inv_perm.data(), payload.data() + pos, i32_b);            pos += i32_b;
             std::memcpy(cached_ctx.mod_sorted.data(), payload.data() + pos, i32_b);          pos += i32_b;
             std::memcpy(cached_ctx.rope_seq.data(), payload.data() + pos, rope_b);           pos += rope_b;
+            if (out_steps_done) out_steps_done->store(0u);
 
             resp.status = 0u;
             if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
         } else if (req.cmd == MAGI2_RPC_FORWARD_TAIL) {
             const auto t0 = std::chrono::steady_clock::now();
-            bool ok = (req.session_id == active_session && cached_ctx.total == req.seq_total);
+            static constexpr std::uint32_t kWireChunkRows = 64u;
+            const std::size_t row_b = wire_row_bytes(req.wire_dtype, req.wide_hidden);
+            const std::size_t expected_bytes = static_cast<std::size_t>(req.seq_total) * row_b;
+            bool ok = (req.session_id == active_session &&
+                       cached_ctx.total == req.seq_total &&
+                       req.payload_bytes == expected_bytes);
             float * streams_ptr = ok ? tail_engine.acquire_streams_ptr(req.seq_total, hidden_sorted) : nullptr;
             if (ok && !streams_ptr) ok = false;
+
             if (ok) {
-                ok = decode_wire_residual_ptr(
-                    req.wire_dtype, payload.data(), payload.size(), req.seq_total, req.wide_hidden, streams_ptr);
+                const std::uint32_t chunk_rows = std::min(req.seq_total, kWireChunkRows);
+                wire_chunk.resize(static_cast<std::size_t>(chunk_rows) * row_b);
+                for (std::uint32_t r0 = 0u; r0 < req.seq_total; r0 += kWireChunkRows) {
+                    const std::uint32_t cnt = std::min(kWireChunkRows, req.seq_total - r0);
+                    const std::size_t cb = static_cast<std::size_t>(cnt) * row_b;
+                    if (!socket_read_all(client_fd, wire_chunk.data(), cb)) {
+                        return false;
+                    }
+                    decode_wire_rows_into(
+                        req.wire_dtype,
+                        wire_chunk.data(),
+                        cnt,
+                        req.wide_hidden,
+                        streams_ptr + static_cast<std::size_t>(r0) * req.wide_hidden);
+                }
+            } else {
+                wire_chunk.resize(65536u);
+                std::size_t rem = req.payload_bytes;
+                while (rem > 0u) {
+                    const std::size_t step_b = std::min<std::size_t>(rem, wire_chunk.size());
+                    if (!socket_read_all(client_fd, wire_chunk.data(), step_b)) return false;
+                    rem -= step_b;
+                }
             }
+
             if (ok) ok = tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr);
             if (ok) ok = tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, nullptr, velocity);
             const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count();
+            if (out_tail_us) out_tail_us->store(static_cast<std::uint32_t>(dt_us));
+            if (ok && out_steps_done) out_steps_done->store(req.step_index + 1u);
 
             resp.status = ok ? 0u : 3u;
             resp.wire_dtype = MAGI2_DTYPE_F32;

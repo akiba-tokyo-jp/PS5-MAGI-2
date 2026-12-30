@@ -22,7 +22,9 @@
 
 namespace {
 
-std::atomic<bool> g_shutdown_requested{false};
+std::atomic<bool>          g_shutdown_requested{false};
+std::atomic<std::uint32_t> g_tail_last_compute_us{0u};
+std::atomic<std::uint32_t> g_tail_steps_completed{0u};
 
 struct ServerConfig {
     std::string role        = "auto"; // "head", "tail", "standalone", or "auto"
@@ -304,6 +306,7 @@ void handle_http_client(
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
             "  \"tail_last_compute_us\": %u,\n"
+            "  \"tail_steps_completed\": %u,\n"
             "  \"last_error\": \"%s\"\n"
             "}\n",
             engine.is_loaded() ? "ok" : "error",
@@ -319,7 +322,8 @@ void handle_http_client(
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
-            tail_rpc.last_tail_us(),
+            (cfg.role == "tail") ? g_tail_last_compute_us.load() : tail_rpc.last_tail_us(),
+            g_tail_steps_completed.load(),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
@@ -570,7 +574,8 @@ int main(int argc, char ** argv) {
                     if (g_shutdown_requested.load()) break;
                     continue;
                 }
-                (void)magi2::serve_tail_rpc_connection(cfd, engine);
+                (void)magi2::serve_tail_rpc_connection(
+                    cfd, engine, &g_tail_last_compute_us, &g_tail_steps_completed);
                 ::close(cfd);
             }
         });

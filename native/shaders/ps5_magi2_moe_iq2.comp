@@ -30,7 +30,7 @@ layout(push_constant) uniform Push {
 
 shared vec2 s_qtip_lut[1024];
 shared uint s_grid[256];
-shared float s_x[32][65];
+shared float s_x[64][65];
 shared float s_w[16][65];
 
 float round_bf16(float f) {
@@ -42,12 +42,12 @@ float round_bf16(float f) {
 }
 
 float fp8_e4m3_to_f32(uint b) {
-    const float sign = ((b & 0x80u) != 0u) ? -1.0 : 1.0;
     const uint e = (b >> 3u) & 0xFu;
     const uint m = b & 0x7u;
-    return (e == 0u)
-        ? (sign * float(m) * (1.0 / 512.0))
-        : (sign * float(8u + m) * exp2(float(int(e) - 10)));
+    if (e == 0u) {
+        return (((b & 0x80u) != 0u) ? -1.0 : 1.0) * float(m) * (1.0 / 512.0);
+    }
+    return (e == 15u && m == 7u) ? 0.0 : uintBitsToFloat(((b & 0x80u) << 24u) | ((e + 120u) << 23u) | (m << 20u));
 }
 
 uint load_u16_at_byte(uint byte_addr) {
@@ -223,8 +223,8 @@ void main() {
     const uint tn = tid >> 3u;
     const uint wn = tid >> 2u;
     const uint sub = tid & 3u;
-    const uint xr_local = tid >> 1u;
-    const uint xc_base = (tid & 1u) * 32u;
+    const uint x_col = (tid & 15u) * 4u;
+    const uint x_row0 = tid >> 4u;
 
     bool w_valid = false;
     uint w_row_idx = 0u;
@@ -238,32 +238,35 @@ void main() {
         w_row_idx = c;
     }
 
-    const uint xb_row = (xr_local < cnt)
-        ? (is_gu
-            ? ((idx_u32[pc.tok_ids_u32_off + a0 + xr_local] * pc.num_heads + pc.head_idx) * pc.d_head)
-            : ((a0 + xr_local) * pc.expert_interm))
-        : 0u;
-
-    vec2 acc[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+    vec2 acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = vec2(0.0);
 
     for (uint k0 = 0u; k0 < cols; k0 += 64u) {
-        for (uint c = 0u; c < 32u; ++c) {
-            s_x[xr_local][xc_base + c] = (xr_local < cnt) ? x_in[xb_row + k0 + xc_base + c] : 0.0;
+        for (uint rs = 0u; rs < 64u; rs += 4u) {
+            const uint r_loc = rs + x_row0;
+            const bool vr = (r_loc < cnt);
+            const uint xb = vr
+                ? ((is_gu
+                    ? ((idx_u32[pc.tok_ids_u32_off + a0 + r_loc] * pc.num_heads + pc.head_idx) * pc.d_head)
+                    : ((a0 + r_loc) * pc.expert_interm)) + k0 + x_col)
+                : 0u;
+            for (uint u = 0u; u < 4u; ++u) {
+                s_x[r_loc][x_col + u] = vr ? x_in[xb + u] : 0.0;
+            }
         }
         unpack_expert_w16(wn, sub, w_row_idx, k0, expert_byte_off, cols, total_rows, is_qtip, w_valid);
         memoryBarrierShared();
         barrier();
 
-        const uint m_base = tm * 4u;
+        const uint m_base = tm * 8u;
         const uint n0 = is_gu ? tn : (tn * 2u + 0u);
         const uint n1 = is_gu ? (8u + tn) : (tn * 2u + 1u);
 
         for (uint k = 0u; k < 64u; ++k) {
             const vec2 w01 = vec2(s_w[n0][k], s_w[n1][k]);
-            acc[0] = fma(vec2(s_x[m_base + 0u][k]), w01, acc[0]);
-            acc[1] = fma(vec2(s_x[m_base + 1u][k]), w01, acc[1]);
-            acc[2] = fma(vec2(s_x[m_base + 2u][k]), w01, acc[2]);
-            acc[3] = fma(vec2(s_x[m_base + 3u][k]), w01, acc[3]);
+            for (uint i = 0u; i < 8u; ++i) {
+                acc[i] = fma(vec2(s_x[m_base + i][k]), w01, acc[i]);
+            }
         }
         barrier();
     }
@@ -271,8 +274,8 @@ void main() {
     if (is_gu) {
         const uint c = col0 + tn;
         if (c < target_cols) {
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint m = tm * 4u + i;
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint m = tm * 8u + i;
                 if (m < cnt) {
                     const float g = min(acc[i].x, 7.0);
                     const float u = clamp(acc[i].y, -7.0, 7.0);
@@ -281,8 +284,8 @@ void main() {
             }
         }
     } else {
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint m = tm * 4u + i;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint m = tm * 8u + i;
             if (m < cnt) {
                 const float pr = probs[a0 + m];
                 for (uint q = 0u; q < 2u; ++q) {

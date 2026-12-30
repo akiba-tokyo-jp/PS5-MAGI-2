@@ -952,9 +952,10 @@ class TestPS5Magi2Suite(unittest.TestCase):
             converter.pack_trunk_file(head_dir / "magi2-head.mg2trk", role=converter.MAGI2_ROLE_HEAD, cfg=cfg, layer_start=0, layer_end_inc=1, tensors=head_t, dmd2_fused=True)
             converter.pack_trunk_file(tail_dir / "magi2-tail.mg2trk", role=converter.MAGI2_ROLE_TAIL, cfg=cfg, layer_start=2, layer_end_inc=3, tensors=tail_t, dmd2_fused=True)
 
-            # Use 37 tokens (> 32 so BM=32 multi-tile + partial-tile + modality boundary tiles are exercised!)
-            total, valid = 37, 35
-            mod_seq = [0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 0, 1, 0, 0, 1, 2, 0, 1] + [0, 2, 1, 0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 1, 0, 2, 2]
+            # Use 71 tokens (> 64 so BM=64 multi-tile + partial-tile + 64-row streaming RPC + BM_Q=2 are all exercised!)
+            total, valid = 71, 68
+            base19 = [0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 0, 1, 0, 0, 1, 2, 0, 1]
+            mod_seq = (base19 * 4)[:68] + [2, 2, 2]
             n_txt = sum(1 for m in mod_seq if m == 2)
             x_seq = [rvec(64, 0.5) for _ in range(total)]
             text_rows = [rvec(256, 0.5) for _ in range(n_txt)]
