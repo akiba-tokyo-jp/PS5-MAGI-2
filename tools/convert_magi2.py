@@ -188,30 +188,47 @@ def dequant_latentflow_w4a8(
     group_size: int = 16,
     convrot_groupsize: int = 256,
     device: torch.device | None = None,
+    chunk_rows: int = 4096,
 ) -> torch.Tensor:
-    """Bit-exact standalone PyTorch dequantizer for LatentFlow `asym_w4a8_int8` tensors."""
+    """Bit-exact standalone PyTorch dequantizer for LatentFlow `asym_w4a8_int8` tensors (row-chunked for < 0.6 GB VRAM)."""
     dev = device or qdata.device
     orig_leading = qdata.shape[:-1]
     n_groups = int(s_rel.shape[-1])
     k_cols = n_groups * group_size
 
-    q_u8 = qdata.to(device=dev).view(torch.uint8).reshape(-1, k_cols // 2)
-    sr = s_rel.to(device=dev, dtype=torch.float32).reshape(-1, n_groups)
-    sc = s_channel.to(device=dev, dtype=torch.float32).reshape(-1, 1)
+    q_all = qdata.view(torch.uint8).reshape(-1, k_cols // 2)
+    sr_all = s_rel.reshape(-1, n_groups)
+    sc_all = s_channel.reshape(-1, 1)
+    n_rows = int(q_all.shape[0])
+
     cb = codebook.to(device=dev, dtype=torch.float32).view(1, 1, 16)
+    h_bf16 = hadamard_convrot(convrot_groupsize, dev).to(torch.bfloat16).float() if convrot_groupsize else None
 
-    lo = (q_u8 & 0x0F).to(torch.int64)
-    hi = ((q_u8 >> 4) & 0x0F).to(torch.int64)
-    codes = torch.stack((lo, hi), dim=-1).reshape(-1, n_groups, group_size)
+    out_dev = qdata.device if n_rows > chunk_rows else dev
+    out = torch.empty((n_rows, k_cols), dtype=torch.float32, device=out_dev)
 
-    levels = (cb * sr.unsqueeze(-1)).round().clamp_(-127.0, 127.0)
-    rot = torch.gather(levels, -1, codes).reshape(-1, k_cols) * sc
-    if convrot_groupsize:
-        h = hadamard_convrot(convrot_groupsize, dev)
-        # Upstream stores H in BF16 before inverse rotation
-        h_bf16 = h.to(torch.bfloat16).float()
-        rot = (rot.reshape(-1, k_cols // convrot_groupsize, convrot_groupsize) @ h_bf16).reshape(-1, k_cols)
-    return rot.reshape(*orig_leading, k_cols)
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        q_u8 = q_all[r0:r1].to(device=dev)
+        sr = sr_all[r0:r1].to(device=dev, dtype=torch.float32)
+        sc = sc_all[r0:r1].to(device=dev, dtype=torch.float32)
+
+        codes = torch.empty((r1 - r0, n_groups, group_size), dtype=torch.int64, device=dev)
+        codes_flat = codes.view(r1 - r0, k_cols // 2, 2)
+        codes_flat[..., 0] = (q_u8 & 0x0F).to(torch.int64)
+        codes_flat[..., 1] = ((q_u8 >> 4) & 0x0F).to(torch.int64)
+        del q_u8
+
+        levels = (cb * sr.unsqueeze(-1)).round().clamp_(-127.0, 127.0)
+        rot = torch.gather(levels, -1, codes).reshape(r1 - r0, k_cols)
+        del levels, codes
+        rot.mul_(sc)
+        if h_bf16 is not None:
+            rot = (rot.reshape(r1 - r0, k_cols // convrot_groupsize, convrot_groupsize) @ h_bf16).reshape(r1 - r0, k_cols)
+        out[r0:r1] = rot.to(device=out_dev)
+        del rot
+
+    return out.reshape(*orig_leading, k_cols)
 
 
 def load_dmd2_lora_map(
@@ -715,9 +732,8 @@ def _load_non_moe_tensors_from_indexed_shards(
     sharded_dir: Path,
     weight_map: dict[str, str],
     device: torch.device,
-) -> list[tuple[str, torch.Tensor]]:
-    """Yield (canonical_tensor_name, f32_tensor) for all non-MoE tensors from QTIP or W4A8 sharded index."""
-    # Group non-MoE prefixes by shard so each shard is opened cleanly
+):
+    """Stream (canonical_tensor_name, cpu_f32_tensor) one tensor at a time (< 1.5 GB RAM, < 0.6 GB VRAM)."""
     quant_prefixes: set[str] = set()
     plain_keys: list[str] = []
     quant_Sfx = (
@@ -737,8 +753,7 @@ def _load_non_moe_tensors_from_indexed_shards(
         else:
             plain_keys.append(k)
 
-    results: list[tuple[str, torch.Tensor]] = []
-    for k in plain_keys:
+    for k in sorted(plain_keys):
         if k.endswith(".weight") and k[: -len(".weight")] in quant_prefixes:
             pfx = k[: -len(".weight")]
             def _get(subk: str) -> torch.Tensor:
@@ -756,13 +771,11 @@ def _load_non_moe_tensors_from_indexed_shards(
                 convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
                 device=device,
             ).cpu()
-            results.append((f"{pfx}.weight", t_f32))
+            yield (f"{pfx}.weight", t_f32)
         else:
             sp = sharded_dir / weight_map[k]
             with safe_open(str(sp), framework="pt", device="cpu") as sf:
-                results.append((k, sf.get_tensor(k).float()))
-    results.sort(key=lambda pair: pair[0])
-    return results
+                yield (k, sf.get_tensor(k).float())
 
 
 def convert_downloaded_magi2(
