@@ -19,7 +19,8 @@ PS5-MAGI-2 Third-Party and Model License Notices
 3. Companion Encoders / Decoders
    - `Qwen/Qwen3.5-27B` text encoder: Apache License 2.0.
    - `Wan2.2_VAE.pth` reference-frame video encoder: Apache License 2.0.
-   - `EAR_VAE` 44.1 kHz stereo audio VAE: governed by its upstream license.
+   - `tools/turbo_vaed_standalone.py` (derived from `Turbo-VAED` / `diffusers` / SandAI): Apache License 2.0.
+   - `tools/ear_vae_standalone.py` (derived from `EAR_VAE` / `stable-audio-tools` / `BigVGAN` / `DAC` / SandAI): Apache License 2.0 / MIT.
 
 4. PS5 Vulkan / RADV Toolchain Lineage
    - `PS5-Vulkan-Inference` / `PS5_Vulkan` / Mesa RADV (`gfx1013`) integration

@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 Compute Shader: Modality-Aware QK-RMSNorm + 4-Axis FourierRoPE +
+// GQA (64Q / 8KV, head_dim=128) Online FlashAttention with Attention Sinks & Sigmoid Gate.
+// Each Wave64 workgroup owns 1 (row, head) pair; lane l in [0..63] holds features (l, l + 64)
+// so 128D RoPE rotation is 100% lane-local with zero cross-lane shuffles (< 32 KiB SQC I-cache).
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQkv { float qkv_sorted[]; };    // [T, (Hq + 2*Hkv)*128] in perm order
+layout(set = 0, binding = 1) readonly buffer BufQNorm { float q_norm_w[]; };    // [G_mod * 128]
+layout(set = 0, binding = 2) readonly buffer BufKNorm { float k_norm_w[]; };    // [G_mod * 128]
+layout(set = 0, binding = 3) readonly buffer BufRope { float rope_seq[]; };     // [T, 128] ([sin64 | cos64]) in seq order
+layout(set = 0, binding = 4) readonly buffer BufSinks { float sinks[]; };       // [Hq]
+layout(set = 0, binding = 5) readonly buffer BufGate { float gate_sorted[]; };  // [T, Hq] in perm order
+layout(set = 0, binding = 6) readonly buffer BufPerm { int perm[]; };           // [T] seq_idx = perm[sorted_idx]
+layout(set = 0, binding = 7) readonly buffer BufInvPerm { int inv_perm[]; };    // [T] sorted_idx = inv_perm[seq_idx]
+layout(set = 0, binding = 8) readonly buffer BufMod { int mod_sorted[]; };      // [T] modality in perm order
+layout(set = 0, binding = 9) buffer BufQSeq { float q_seq[]; };                 // [T, Hq * 128] in seq order
+layout(set = 0, binding = 10) buffer BufKSeq { float k_seq[]; };                // [T, Hkv * 128] in seq order
+layout(set = 0, binding = 11) buffer BufVSeq { float v_seq[]; };                // [T, Hkv * 128] in seq order
+layout(set = 0, binding = 12) buffer BufOutSorted { float out_sorted[]; };      // [T, Hq * 128] gated output in perm order
+
+layout(push_constant) uniform Push {
+    uint seq_total;      // T
+    uint seq_valid;      // valid active tokens
+    uint num_heads_q;    // 64
+    uint num_heads_kv;   // 8
+    uint num_modality;   // 1 or 3
+    uint pass_mode;      // 0 = QK-Norm + Unsort + FourierRoPE prep, 1 = Online GQA Sink-Attention + Sigmoid Gate + Resort
+    float rms_eps;       // 1e-6
+    float softmax_scale; // 1.0 / sqrt(128.0) = 0.08838834764831845
+} pc;
+
+shared float s_sum[64];
+
+float wg_sum64(uint tid, float v) {
+    s_sum[tid] = v;
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    return s_sum[0];
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x; // 0..63 -> features (tid, tid + 64)
+    const uint qkv_stride = (pc.num_heads_q + 2u * pc.num_heads_kv) * 128u;
+    const uint q_size = pc.num_heads_q * 128u;
+    const uint kv_size = pc.num_heads_kv * 128u;
+
+    if (pc.pass_mode == 0u) {
+        // Workgroup X = sorted_row in [0..T), Workgroup Y = head_slot in [0 .. Hq + 2*Hkv)
+        const uint sorted_row = gl_WorkGroupID.x;
+        const uint slot = gl_WorkGroupID.y;
+        if (sorted_row >= pc.seq_total) {
+            return;
+        }
+        const uint seq_row = uint(perm[sorted_row]);
+        const uint mod_id = (pc.num_modality > 1u) ? uint(mod_sorted[sorted_row]) : 0u;
+        const uint src_base = sorted_row * qkv_stride + slot * 128u;
+        float x1 = qkv_sorted[src_base + tid];
+        float x2 = qkv_sorted[src_base + 64u + tid];
+
+        if (slot < pc.num_heads_q) {
+            // Q head: modality RMSNorm(128) + 4-axis FourierRoPE into seq_row
+            const float inv_rms = inversesqrt(wg_sum64(tid, x1 * x1 + x2 * x2) * (1.0 / 128.0) + pc.rms_eps);
+            const uint wb = mod_id * 128u;
+            x1 = x1 * inv_rms * q_norm_w[wb + tid];
+            x2 = x2 * inv_rms * q_norm_w[wb + 64u + tid];
+            const float sn = rope_seq[seq_row * 128u + tid];
+            const float cs = rope_seq[seq_row * 128u + 64u + tid];
+            const uint dst = (seq_row * pc.num_heads_q + slot) * 128u;
+            q_seq[dst + tid]       = x1 * cs - x2 * sn;
+            q_seq[dst + 64u + tid] = x2 * cs + x1 * sn;
+        } else if (slot < pc.num_heads_q + pc.num_heads_kv) {
+            // K head: modality RMSNorm(128) + 4-axis FourierRoPE into seq_row
+            const uint k_head = slot - pc.num_heads_q;
+            const float inv_rms = inversesqrt(wg_sum64(tid, x1 * x1 + x2 * x2) * (1.0 / 128.0) + pc.rms_eps);
+            const uint wb = mod_id * 128u;
+            x1 = x1 * inv_rms * k_norm_w[wb + tid];
+            x2 = x2 * inv_rms * k_norm_w[wb + 64u + tid];
+            const float sn = rope_seq[seq_row * 128u + tid];
+            const float cs = rope_seq[seq_row * 128u + 64u + tid];
+            const uint dst = (seq_row * pc.num_heads_kv + k_head) * 128u;
+            k_seq[dst + tid]       = x1 * cs - x2 * sn;
+            k_seq[dst + 64u + tid] = x2 * cs + x1 * sn;
+        } else {
+            // V head: unsort directly into seq_row
+            const uint v_head = slot - (pc.num_heads_q + pc.num_heads_kv);
+            const uint dst = (seq_row * pc.num_heads_kv + v_head) * 128u;
+            v_seq[dst + tid]       = x1;
+            v_seq[dst + 64u + tid] = x2;
+        }
+    } else {
+        // pass_mode == 1: Online GQA FlashAttention with Attention Sinks + Sigmoid Gate + Resort
+        // Workgroup X = seq_row in [0..T), Workgroup Y = q_head in [0..Hq)
+        const uint seq_row = gl_WorkGroupID.x;
+        const uint q_head = gl_WorkGroupID.y;
+        if (seq_row >= pc.seq_total || q_head >= pc.num_heads_q) {
+            return;
+        }
+        const uint sorted_row = uint(inv_perm[seq_row]);
+        const uint out_base = (sorted_row * pc.num_heads_q + q_head) * 128u;
+
+        if (seq_row >= pc.seq_valid || pc.seq_valid == 0u) {
+            out_sorted[out_base + tid]       = 0.0;
+            out_sorted[out_base + 64u + tid] = 0.0;
+            return;
+        }
+
+        const uint gqa_ratio = pc.num_heads_q / pc.num_heads_kv;
+        const uint kv_head = q_head / gqa_ratio;
+        const uint q_base = (seq_row * pc.num_heads_q + q_head) * 128u;
+        const float q1 = q_seq[q_base + tid];
+        const float q2 = q_seq[q_base + 64u + tid];
+
+        float m_i = -1.0e30;
+        float l_i = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+
+        for (uint kv_row = 0u; kv_row < pc.seq_valid; ++kv_row) {
+            const uint kv_base = (kv_row * pc.num_heads_kv + kv_head) * 128u;
+            const float k1 = k_seq[kv_base + tid];
+            const float k2 = k_seq[kv_base + 64u + tid];
+            const float score = wg_sum64(tid, fma(q1, k1, q2 * k2)) * pc.softmax_scale;
+
+            const float m_new = max(m_i, score);
+            const float alpha = exp(m_i - m_new);
+            const float p = exp(score - m_new);
+            l_i = l_i * alpha + p;
+            acc1 = acc1 * alpha + p * v_seq[kv_base + tid];
+            acc2 = acc2 * alpha + p * v_seq[kv_base + 64u + tid];
+            m_i = m_new;
+        }
+
+        // Exact LSE = m_i + log(l_i), sink mass = sigmoid(lse - sinks[q_head])
+        const float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+        const float lse = m_i + log(max(l_i, 1.0e-30));
+        const float sink_weight = 1.0 / (1.0 + exp(-(lse - sinks[q_head])));
+        const float g_val = gate_sorted[sorted_row * pc.num_heads_q + q_head];
+        const float gate_sig = 1.0 / (1.0 + exp(-g_val));
+        const float scale = inv_l * sink_weight * gate_sig;
+
+        out_sorted[out_base + tid]       = acc1 * scale;
+        out_sorted[out_base + 64u + tid] = acc2 * scale;
+    }
+}

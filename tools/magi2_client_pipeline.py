@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Phase 1 End-to-End Host Bridge & Dual-PS5 Client Pipeline for PS5-MAGI-2 (Title PPSA99196).
+
+Runs 100% of the 482B 40-layer MAGI-2 Diffusion Transformer denoising loop natively on the
+Dual-PS5 cluster (`http://<head-ps5>:8090/v1/magi2/denoise_loop` <-> Tail PS5 `:8091` RPC),
+while executing the brief entry/exit steps on the host:
+  1. Prompt encoding via streaming W4A8 `Qwen3.5-27B` (`qwen3.5_27b_w4a8_int.safetensors`, < 1.5 GB RAM/VRAM)
+  2. Sequence, 4-axis multimodal RoPE coordinates, and deterministic stream noise construction
+  3. 6-step DMD2 shifted Euler denoising (`video_shift=7.0`, `audio_shift=3.0`) on Dual-PS5
+  4. Video latent decoding (`MAGI-2-TurboVAED`) + 44.1 kHz stereo audio decoding (`EAR_VAE`) + `ffmpeg` MP4 muxing
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import wave
+from typing import Any
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import convert_magi2 as cm
+
+VIDEO_MOD = 0
+AUDIO_MOD = 1
+TEXT_MOD = 2
+
+TIME_POS_FPS = 5.0
+AUDIO_SAMPLE_RATE = 44100
+AUDIO_HOP = 1024
+AUDIO_LATENT_FPS = AUDIO_SAMPLE_RATE / AUDIO_HOP
+
+
+def _snap(frames: float) -> float:
+    return round(frames) if math.isclose(frames, round(frames), rel_tol=0.0, abs_tol=1e-6) else frames
+
+
+def tail_frames(fps: float) -> int:
+    return 1 if fps == 25.0 else 0
+
+
+def latent_lengths(seconds: float, fps: float = 12.5, stride: int = 4) -> tuple[int, int]:
+    """Compute (video_latent_t, audio_latent_t) matching upstream MAGI-2 sampling.py."""
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Duration seconds must be positive and finite")
+    tail = tail_frames(fps)
+    v_t = max(1, math.ceil((_snap(seconds * fps) - 1 - tail) / stride) + 1)
+    clip_sec = (1 + stride * (v_t - 1) + tail) / fps
+    a_t = max(1, math.ceil(clip_sec * AUDIO_SAMPLE_RATE / AUDIO_HOP))
+    return v_t, a_t
+
+
+def sample_stream_noise(shape: tuple[int, ...], *, seed: int, stream: str) -> Any:
+    """Deterministic stream-seeded normal noise ('base_video' / 'base_audio') matching MAGI-2."""
+    digest = hashlib.sha256(f"{seed}:{stream}".encode("utf-8")).digest()
+    sub_seed = int.from_bytes(digest[:8], "little") & ((1 << 63) - 1)
+    gen = torch.Generator("cpu").manual_seed(sub_seed)
+    return torch.randn(shape, generator=gen, dtype=torch.float32)
+
+
+def _get_coords_3d(shape: tuple[int, int, int], ref_shape: tuple[int, int, int], time_pos: Any = None) -> Any:
+    t_len, h_len, w_len = shape
+    t = torch.arange(t_len, dtype=torch.float32) if time_pos is None else time_pos.float()
+    grid = torch.meshgrid(
+        t,
+        torch.arange(h_len, dtype=torch.float32),
+        torch.arange(w_len, dtype=torch.float32),
+        indexing="ij",
+    )
+    flat = torch.stack(grid, dim=-1).reshape(-1, 3)
+    meta = torch.tensor([t_len, h_len, w_len, *ref_shape], dtype=torch.float32).expand(flat.shape[0], -1)
+    return torch.cat([flat, meta], dim=-1)
+
+
+def _to_4axis(coords9: Any, text_pos: Any, zero_thw: bool = False) -> Any:
+    thw = torch.zeros_like(coords9[:, :3]) if zero_thw else coords9[:, :3]
+    return torch.cat([text_pos[:, None].float(), thw, coords9[:, 3:]], dim=-1)
+
+
+def build_magi2_sequence_inputs(
+    *,
+    grid: tuple[int, int, int],
+    fps: float,
+    stride: int,
+    audio_len: int,
+    text_features: Any,
+    pad_multiple: int = 1,
+) -> dict[str, Any]:
+    """Build exact 4-axis multimodal sequence coordinates, modalities, and static latent buffers."""
+    t_len, h_len, w_len = grid
+    v_tokens = t_len * h_len * w_len
+    txt_len = int(text_features.shape[0])
+
+    v_sec = (1.0 + (t_len - 1) * stride) / fps if t_len > 0 else 0.0
+    a_sec = audio_len / AUDIO_LATENT_FPS if audio_len > 0 else 0.0
+    seconds = max(v_sec, a_sec)
+
+    if t_len == 1:
+        v_pos = torch.zeros(1, dtype=torch.float32)
+    else:
+        chunk = (seconds - 1.0 / fps) / (t_len - 1)
+        idx = torch.arange(t_len - 1, dtype=torch.float32)
+        v_pos = torch.cat([torch.zeros(1, dtype=torch.float32), 1.0 / fps + chunk * (idx + 0.5)]) * TIME_POS_FPS
+
+    coords_parts = []
+    cursor = 0
+    v_c9 = _get_coords_3d((t_len, h_len, w_len), (t_len, h_len, w_len), v_pos)
+    coords_parts.append(_to_4axis(v_c9, torch.full((v_tokens,), cursor, dtype=torch.float32)))
+    cursor += 1
+
+    if audio_len > 0:
+        a_idx = torch.arange(audio_len, dtype=torch.float32)
+        a_step = seconds / audio_len
+        a_pos = (a_idx + 0.5) * a_step * TIME_POS_FPS
+        a_c9 = _get_coords_3d((audio_len, 1, 1), (audio_len, 1, 1), a_pos)
+        coords_parts.append(_to_4axis(a_c9, torch.full((audio_len,), cursor, dtype=torch.float32)))
+        cursor += 1
+
+    if txt_len > 0:
+        t_c9 = _get_coords_3d((txt_len, 1, 1), (1, 1, 1))
+        t_axis = torch.arange(cursor, cursor + txt_len, dtype=torch.float32)
+        coords_parts.append(_to_4axis(t_c9, t_axis, zero_thw=True))
+        cursor += txt_len + 1
+
+    valid = v_tokens + audio_len + txt_len
+    total = int(math.ceil(valid / pad_multiple) * pad_multiple)
+    pad = total - valid
+    if pad > 0:
+        p_c9 = _get_coords_3d((pad, 1, 1), (pad, 1, 1))
+        coords_parts.append(_to_4axis(p_c9, torch.zeros(pad, dtype=torch.float32), zero_thw=True))
+
+    coords = torch.cat(coords_parts, dim=0).contiguous()
+    modality = torch.repeat_interleave(
+        torch.tensor([VIDEO_MOD, AUDIO_MOD, TEXT_MOD, TEXT_MOD], dtype=torch.int32),
+        torch.tensor([v_tokens, audio_len, txt_len, pad], dtype=torch.int64),
+    ).to(torch.int32).contiguous()
+
+    static_x = torch.zeros((total, 64), dtype=torch.float32)
+    text_padded = torch.cat(
+        [text_features.float(), torch.zeros((pad, text_features.shape[1]), dtype=torch.float32)],
+        dim=0,
+    ).contiguous()
+
+    return {
+        "total": total,
+        "valid": valid,
+        "video_tokens": v_tokens,
+        "video_t_frames": t_len,
+        "audio_tokens": audio_len,
+        "n_text_rows": int(text_padded.shape[0]),
+        "coords": coords,
+        "modality": modality,
+        "static_x": static_x,
+        "text_rows": text_padded,
+    }
+
+
+def check_ps5_head_health(head_url: str, timeout: float = 5.0) -> dict[str, Any]:
+    url = head_url.rstrip("/") + "/health"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    if info.get("title_id") != "PPSA99196":
+        raise RuntimeError(f"Unexpected PS5 Title ID from {url}: {info.get('title_id')}")
+    return info
+
+
+def run_dual_ps5_denoise_step(
+    head_url: str,
+    *,
+    x_seq: Any,
+    text_rows: Any,
+    coords_seq: Any,
+    mod_seq: Any,
+    time_seq: Any,
+    valid: int,
+    out_channels: int = 64,
+    wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
+    session_id: int = 1,
+    step_index: int = 0,
+    timeout: float = 600.0,
+) -> Any:
+    """Invoke a single 40-layer denoising step on Head PS5 (:8090) -> Tail PS5 (:8091)."""
+    x_np = x_seq.detach().cpu().float().contiguous().numpy()
+    t_np = text_rows.detach().cpu().float().contiguous().numpy()
+    c_np = coords_seq.detach().cpu().float().contiguous().numpy()
+    m_np = mod_seq.detach().cpu().to(torch.int32).contiguous().numpy()
+    tm_np = time_seq.detach().cpu().float().contiguous().numpy()
+
+    total = int(x_np.shape[0])
+    hdr = struct.pack(
+        "<4s8I",
+        b"MG2S",
+        total,
+        int(valid),
+        int(t_np.shape[0]),
+        int(c_np.shape[1]),
+        int(tm_np.shape[1]),
+        int(wire_dtype),
+        int(session_id),
+        int(step_index),
+    )
+    payload = b"".join([hdr, x_np.tobytes(), t_np.tobytes(), c_np.tobytes(), m_np.tobytes(), tm_np.tobytes()])
+    req = urllib.request.Request(
+        head_url.rstrip("/") + "/v1/magi2/denoise_step",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_out = resp.read()
+    arr = np.frombuffer(raw_out, dtype=np.float32).copy().reshape(total, out_channels)
+    return torch.from_numpy(arr)
+
+
+def run_dual_ps5_denoise_loop(
+    head_url: str,
+    *,
+    seq_inputs: dict[str, Any],
+    video_init: Any,       # [C_v, T, H, W]
+    audio_init: Any,       # [A, C_a]
+    first_frame: Any = None,  # optional [C_v, 1, H, W]
+    steps: int = 6,
+    video_shift: float = 7.0,
+    audio_shift: float = 3.0,
+    wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
+    session_id: int = 1,
+    timeout: float = 3600.0,
+) -> tuple[Any, Any]:
+    """Execute the full N-step shifted Euler denoising loop on the Dual-PS5 cluster."""
+    c_v, t_len, h_len, w_len = video_init.shape
+    v_tok = video_init.flatten(1).transpose(0, 1).contiguous().float()  # [V, C_v]
+    a_tok = audio_init.contiguous().float()                              # [A, C_a]
+    has_ff = 1 if first_frame is not None else 0
+    ff_bytes = (
+        first_frame.flatten(1).transpose(0, 1).contiguous().float().numpy().tobytes()
+        if first_frame is not None
+        else b""
+    )
+
+    hdr = struct.pack(
+        "<4s10I2fI",
+        b"MG2L",
+        int(seq_inputs["total"]),
+        int(seq_inputs["valid"]),
+        int(seq_inputs["video_tokens"]),
+        int(seq_inputs["video_t_frames"]),
+        int(seq_inputs["audio_tokens"]),
+        int(seq_inputs["n_text_rows"]),
+        int(seq_inputs["coords"].shape[1]),
+        int(steps),
+        has_ff,
+        int(wire_dtype),
+        float(video_shift),
+        float(audio_shift),
+        int(session_id),
+    )
+    payload = b"".join(
+        [
+            hdr,
+            seq_inputs["static_x"].numpy().tobytes(),
+            v_tok.numpy().tobytes(),
+            a_tok.numpy().tobytes(),
+            ff_bytes,
+            seq_inputs["text_rows"].numpy().tobytes(),
+            seq_inputs["coords"].numpy().tobytes(),
+            seq_inputs["modality"].numpy().tobytes(),
+        ]
+    )
+    req = urllib.request.Request(
+        head_url.rstrip("/") + "/v1/magi2/denoise_loop",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_out = resp.read()
+
+    floats = np.frombuffer(raw_out, dtype=np.float32).copy()
+    v_elems = int(seq_inputs["video_tokens"]) * c_v
+    v_clean = torch.from_numpy(floats[:v_elems]).reshape(t_len, h_len, w_len, c_v).permute(3, 0, 1, 2).contiguous()
+    a_clean = torch.from_numpy(floats[v_elems:]).reshape(int(seq_inputs["audio_tokens"]), a_tok.shape[1]).contiguous()
+    return v_clean, a_clean
+
+
+def encode_prompt_qwen35_w4a8(
+    prompt: str,
+    models_dir: Path,
+    *,
+    device: str = "cpu",
+) -> Any:
+    """Stream-encode prompt through `qwen3.5_27b_w4a8_int.safetensors` (< 1.5 GB peak RAM/VRAM)."""
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoTokenizer
+
+    tok_dir = models_dir / "text_encoders/Qwen3.5-27B"
+    ckpt_path = models_dir / "text_encoders/qwen3.5_27b_w4a8_int.safetensors"
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
+    cfg = AutoConfig.from_pretrained(str(tok_dir), trust_remote_code=True)
+    text_cfg = getattr(cfg, "text_config", cfg)
+
+    cjk = "[\u1100-\u11ff\u2e80-\ua4cf\ua840-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff65-\uffdc\U00020000-\U0002ffff]"
+    ids = [
+        tid
+        for part in re.split(f"({cjk})", prompt)
+        if part
+        for tid in tokenizer(part, add_special_tokens=False)["input_ids"]
+    ]
+    if not ids:
+        raise ValueError("Prompt produced zero token IDs")
+
+    dev = torch.device(device)
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+    with torch.device("meta"):
+        full_model = Qwen3_5ForConditionalGeneration(cfg)
+    lang = full_model.model.language_model
+
+    with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
+        all_keys = set(f.keys())
+        emb_w = f.get_tensor("model.language_model.embed_tokens.weight")
+        emb_s = f.get_tensor("model.language_model.embed_tokens.weight_scale")
+        ids_t = torch.tensor([ids], dtype=torch.long)
+        hidden = (emb_w[ids_t].float() * emb_s[ids_t].float()).to(device=dev, dtype=torch.bfloat16)
+
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
+
+        rotary = Qwen3_5TextRotaryEmbedding(text_cfg).to(dev)
+        pos_ids = torch.arange(hidden.shape[1], device=dev).expand(3, 1, -1)
+        pos_emb = rotary(hidden, pos_ids)
+        attn_mask = None
+
+        n_layers = len(lang.layers)
+        target_idx = n_layers - 2  # hidden_states[-3] == output of layer (n_layers - 3), before last 2 layers
+        # Note: hidden_states tuple is [emb, out_0, out_1, ..., out_{N-1}] (length N+1), so [-3] is out_{N-3}!
+        stop_after_layer = n_layers - 3
+
+        for li in range(stop_after_layer + 1):
+            layer = lang.layers[li]
+            pstrip = f"model.language_model.layers.{li}."
+            lkeys = [k for k in all_keys if k.startswith(pstrip)]
+            lset = set(lkeys)
+            consumed = set()
+
+            for k in lkeys:
+                if not k.endswith(".comfy_quant"):
+                    continue
+                pfx = k[: -len(".comfy_quant")]
+                cq = json.loads(bytes(f.get_tensor(k).numpy().tobytes()).decode("utf-8").strip("\x00"))
+                fmt = cq.get("format", "")
+                local = pfx[len(pstrip) :]
+                sub = layer.get_submodule(local)
+                consumed.add(k)
+                b_key = f"{pfx}.bias"
+                bias = f.get_tensor(b_key).to(device=dev, dtype=torch.bfloat16) if b_key in lset else None
+                if bias is not None:
+                    consumed.add(b_key)
+
+                if fmt == "int8_tensorwise":
+                    wk, sk = f"{pfx}.weight", f"{pfx}.weight_scale"
+                    consumed.update((wk, sk))
+                    w_deq = (f.get_tensor(wk).to(dev).float() * f.get_tensor(sk).to(dev).float()).to(torch.bfloat16)
+                else:
+                    wk, srk, sck, cbk = (
+                        f"{pfx}.weight",
+                        f"{pfx}.weight_s_rel",
+                        f"{pfx}.weight_s_channel",
+                        f"{pfx}.weight_codebook",
+                    )
+                    consumed.update((wk, srk, sck, cbk))
+                    w_deq = cm.dequant_latentflow_w4a8(
+                        f.get_tensor(wk),
+                        f.get_tensor(srk),
+                        f.get_tensor(sck),
+                        f.get_tensor(cbk),
+                        group_size=int(cq.get("group_size", 16)),
+                        convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
+                        device=dev,
+                    ).to(torch.bfloat16)
+
+                sub.weight = nn.Parameter(w_deq, requires_grad=False)
+                if bias is not None:
+                    sub.bias = nn.Parameter(bias, requires_grad=False)
+
+            for k in lkeys:
+                if k in consumed:
+                    continue
+                local = k[len(pstrip) :]
+                parts = local.split(".")
+                parent = layer.get_submodule(".".join(parts[:-1])) if len(parts) > 1 else layer
+                setattr(parent, parts[-1], nn.Parameter(f.get_tensor(k).to(device=dev), requires_grad=False))
+
+            out = layer(hidden, attention_mask=attn_mask, position_ids=pos_ids[0], position_embeddings=pos_emb)
+            hidden = out[0] if isinstance(out, tuple) else out
+            # Free streamed layer parameters immediately
+            lang.layers[li] = nn.Identity()
+
+    return hidden[0].detach().to(device="cpu", dtype=torch.float32)
+
+
+def mux_video_and_audio_mp4(
+    frames_uint8: Any,   # [F, H, W, 3] uint8
+    audio_stereo: Any,   # [2, S] float32 in [-1, 1]
+    out_mp4: Path,
+    *,
+    fps: float = 12.5,
+) -> Path:
+    """Write decoded RGB video frames and 44.1 kHz stereo PCM audio into an H.264 + AAC MP4."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    f_np = frames_uint8.detach().cpu().numpy() if hasattr(frames_uint8, "detach") else np.asarray(frames_uint8)
+    a_np = audio_stereo.detach().cpu().numpy() if hasattr(audio_stereo, "detach") else np.asarray(audio_stereo)
+    n_frames, height, width, _ = f_np.shape
+
+    with tempfile.TemporaryDirectory(prefix="ps5_magi2_mux_") as tmp:
+        wav_path = Path(tmp) / "audio.wav"
+        raw_vid = Path(tmp) / "video.rgb24"
+        raw_vid.write_bytes(f_np.astype(np.uint8).tobytes())
+
+        pcm = np.clip(a_np.T, -1.0, 1.0)
+        pcm_i16 = (pcm * 32767.0).astype(np.int16)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(AUDIO_SAMPLE_RATE)
+            wf.writeframes(pcm_i16.tobytes())
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(fps),
+            "-i",
+            str(raw_vid),
+            "-i",
+            str(wav_path),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-shortest",
+            str(out_mp4),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return out_mp4
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--head-url", type=str, required=True, help="Head PS5 HTTP endpoint (e.g. http://<HEAD_IP>:8090)")
+    parser.add_argument("--models-dir", type=Path, required=True, help="Downloaded MAGI-2 encoders/decoders root")
+    parser.add_argument("--prompt", type=str, required=True, help="Text prompt for joint audio-video generation")
+    parser.add_argument("--out", type=Path, required=True, help="Output MP4 path outside Git repository")
+    parser.add_argument("--width", type=int, default=640, help="Video width (multiple of 16, default: 640)")
+    parser.add_argument("--height", type=int, default=352, help="Video height (multiple of 16, default: 352)")
+    parser.add_argument("--seconds", type=float, default=5.0, help="Clip duration in seconds (default: 5.0)")
+    parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
+    parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
+    parser.add_argument("--wire-quant", choices=("q8_0", "q4_0", "f32"), default="q8_0")
+    parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu or cuda)")
+    args = parser.parse_args()
+
+    health = check_ps5_head_health(args.head_url)
+    print(f"[PS5-MAGI-2] Connected to Head PS5: {json.dumps(health)}", flush=True)
+
+    print("[1/4] Encoding prompt on host via streaming W4A8 Qwen3.5-27B...", flush=True)
+    text_feat = encode_prompt_qwen35_w4a8(args.prompt, args.models_dir, device=args.host_device)
+
+    v_t, a_t = latent_lengths(args.seconds, fps=args.fps, stride=4)
+    h_lat, w_lat = args.height // 16, args.width // 16
+    seq_in = build_magi2_sequence_inputs(
+        grid=(v_t, h_lat, w_lat),
+        fps=args.fps,
+        stride=4,
+        audio_len=a_t,
+        text_features=text_feat,
+    )
+    v_noise = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
+    a_noise = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
+
+    wmap = {"q4_0": cm.MAGI2_DTYPE_Q4_0, "q8_0": cm.MAGI2_DTYPE_Q8_0, "f32": cm.MAGI2_DTYPE_F32}
+    print(
+        f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens) to Dual-PS5...",
+        flush=True,
+    )
+    v_lat, a_lat = run_dual_ps5_denoise_loop(
+        args.head_url,
+        seq_inputs=seq_in,
+        video_init=v_noise,
+        audio_init=a_noise,
+        steps=args.steps,
+        wire_dtype=wmap[args.wire_quant],
+    )
+
+    print("[3/4] Decoding video (MAGI-2-TurboVAED) and 44.1 kHz stereo audio (EAR_VAE)...", flush=True)
+    from ear_vae_standalone import AudioVAE
+    from turbo_vaed_standalone import get_turbo_vaed
+
+    dec_dev = torch.device(args.host_device)
+    tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=torch.float32)
+    with torch.no_grad():
+        vid_dec = tvae.decode(v_lat.unsqueeze(0).to(dec_dev)).squeeze(0).detach().cpu()  # [3, F, H_px, W_px] in [-1, 1]
+    del tvae
+    if dec_dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    n_tail = tail_frames(args.fps)
+    if n_tail > 0:
+        vid_dec = torch.cat([vid_dec, vid_dec[:, -1:].repeat(1, n_tail, 1, 1)], dim=1)
+    frames_u8 = ((vid_dec.clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+
+    avae = AudioVAE(
+        str(args.models_dir / "vae/ear_vae"),
+        str(args.models_dir / "dit/audio_latent_stats.safetensors"),
+        dec_dev,
+    )
+    wav_stereo = avae.decode(a_lat.to(dec_dev)).detach().cpu()
+    del avae
+
+    out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, args.out.resolve(), fps=args.fps)
+    print(f"[4/4] Rendered 44.1 kHz stereo joint audio-video MP4 -> {out_mp4}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

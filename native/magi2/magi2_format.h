@@ -80,7 +80,7 @@ typedef struct Magi2TrunkHeader {
     uint64_t data_section_offset; // 4096-byte aligned start of raw tensor data
     uint64_t total_file_bytes;
     uint8_t  dmd2_lora_fused;     // 1 if 4-6 step DMD2 LoRA is pre-baked
-    uint8_t  reserved[15];
+    uint8_t  reserved[7];
 } Magi2TrunkHeader;
 
 // 128-byte tensor directory entry inside MG2TRK01
@@ -90,6 +90,7 @@ typedef struct Magi2TensorEntry {
     uint32_t ndim;                // 1..3
     uint64_t shape[3];            // [d0, d1, d2], unused dims = 1
     uint32_t bank_index;          // Direct-RAM bank index (0..3), each bank <= 1.987 GiB
+    uint32_t reserved_pad;        // 8-byte alignment padding -> exact 128 B record
     uint64_t file_offset;         // 64-byte aligned absolute offset in .mg2trk
     uint64_t byte_length;         // exact payload byte length
 } Magi2TensorEntry;
@@ -115,7 +116,7 @@ typedef struct Magi2MoeBundleHeader {
     uint64_t expert_stride_bytes; // 4096-aligned stride per expert (909,312 B for full IQ2_XS)
     uint64_t experts_base_offset; // 4096 (start of expert 0)
     uint64_t total_file_bytes;    // 4096 + total_experts * expert_stride_bytes
-    uint8_t  reserved[4008];      // pad header to exact 4096 B O_DIRECT page
+    uint8_t  reserved[4016];      // pad header to exact 4096 B O_DIRECT page
 } Magi2MoeBundleHeader;
 
 // Dual-PS5 Head <-> Tail Binary RPC Commands (:8091 TCP_NODELAY)

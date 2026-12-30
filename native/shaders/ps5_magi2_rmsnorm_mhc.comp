@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 Compute Shader: 4-Stream Manifold-Constrained HyperConnection (mHC)
+// (unscaled RMSNorm over 4*hidden, Sinkhorn-20 4x4 doubly-stochastic mixing, pre/post stream mix)
+// + Modality-Sorted RMSNorm (< 32 KiB SQC I-cache).
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufStreams { float streams[]; };   // [T, 4 * C] (mHC) or [T, C] (mode 2 input)
+layout(set = 0, binding = 1) readonly buffer BufWeight { float weight[]; }; // mHC proj [G*24, 4*C] or RMSNorm weight [G*C]
+layout(set = 0, binding = 2) readonly buffer BufBias { float bias[]; };     // mHC bias [24]
+layout(set = 0, binding = 3) buffer BufBranch { float branch_buf[]; };      // mHC.pre out [T, C] / mHC.post in [T, C] / mode 2 out [T, C]
+layout(set = 0, binding = 4) buffer BufHPost { float h_post_buf[]; };       // [T, 4]
+layout(set = 0, binding = 5) buffer BufHRes { float h_res_buf[]; };         // [T, 16]
+layout(set = 0, binding = 6) readonly buffer BufMod { int modality[]; };    // [T] sorted modality IDs (0, 1, 2)
+
+layout(push_constant) uniform Push {
+    uint num_rows;
+    uint hidden_size;    // C (6144 in MAGI-2)
+    uint num_modality;   // 1 or 3
+    uint mode;           // 0 = mHC.pre, 1 = mHC.post, 2 = RMSNorm
+    float rms_eps;       // 1e-6
+    float sinkhorn_eps;  // 1e-12
+    uint has_weight;     // 1 = scaled RMSNorm, 0 = unscaled RMSNorm
+} pc;
+
+shared float s_red[64];
+shared float s_logits[24];
+shared float s_pre_sig[4];
+shared float s_post_sig2[4];
+shared float s_mat[16];
+
+float fast_sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void wg_reduce_sum64(uint tid) {
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.num_rows) {
+        return;
+    }
+
+    const uint C = pc.hidden_size;
+    const uint W = 4u * C;
+    const uint mod_id = (pc.num_modality > 1u) ? uint(modality[row]) : 0u;
+
+    if (pc.mode == 0u) {
+        // 1. Unscaled RMSNorm over flattened 4 * C streams
+        const uint s_base = row * W;
+        float sq = 0.0;
+        for (uint j = tid; j < W; j += 64u) {
+            const float v = streams[s_base + j];
+            sq = fma(v, v, sq);
+        }
+        s_red[tid] = sq;
+        wg_reduce_sum64(tid);
+        const float inv_rms = inversesqrt(s_red[0] / float(W) + pc.rms_eps);
+
+        // 2. Project 24 logits (pre[4], post[4], res[16])
+        const uint w_mod_base = mod_id * 24u * W;
+        for (uint k = 0u; k < 24u; ++k) {
+            float acc = 0.0;
+            const uint wk = w_mod_base + k * W;
+            for (uint j = tid; j < W; j += 64u) {
+                acc = fma(streams[s_base + j] * inv_rms, weight[wk + j], acc);
+            }
+            s_red[tid] = acc;
+            wg_reduce_sum64(tid);
+            if (tid == 0u) {
+                s_logits[k] = s_red[0] + bias[k];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 3. Lane 0 runs row-wise softmax + 20 Sinkhorn-Knopp iterations on 4x4 res matrix
+        if (tid == 0u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                s_pre_sig[i] = fast_sigmoid(s_logits[i]);
+                s_post_sig2[i] = 2.0 * fast_sigmoid(s_logits[4u + i]);
+                h_post_buf[row * 4u + i] = s_post_sig2[i];
+            }
+            for (uint r = 0u; r < 4u; ++r) {
+                float rmax = s_logits[8u + r * 4u];
+                for (uint c = 1u; c < 4u; ++c) {
+                    rmax = max(rmax, s_logits[8u + r * 4u + c]);
+                }
+                float rsum = 0.0;
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float e = exp(s_logits[8u + r * 4u + c] - rmax);
+                    s_mat[r * 4u + c] = e;
+                    rsum += e;
+                }
+                const float inv_rsum = 1.0 / rsum;
+                for (uint c = 0u; c < 4u; ++c) {
+                    s_mat[r * 4u + c] = s_mat[r * 4u + c] * inv_rsum + pc.sinkhorn_eps;
+                }
+            }
+            for (uint it = 0u; it < 20u; ++it) {
+                // Column normalize (dim = -2)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float csum = s_mat[0u + c] + s_mat[4u + c] + s_mat[8u + c] + s_mat[12u + c] + pc.sinkhorn_eps;
+                    const float inv_c = 1.0 / csum;
+                    s_mat[0u + c] *= inv_c;
+                    s_mat[4u + c] *= inv_c;
+                    s_mat[8u + c] *= inv_c;
+                    s_mat[12u + c] *= inv_c;
+                }
+                // Row normalize (dim = -1)
+                for (uint r = 0u; r < 4u; ++r) {
+                    const uint rb = r * 4u;
+                    const float rsum = s_mat[rb + 0u] + s_mat[rb + 1u] + s_mat[rb + 2u] + s_mat[rb + 3u] + pc.sinkhorn_eps;
+                    const float inv_r = 1.0 / rsum;
+                    s_mat[rb + 0u] *= inv_r;
+                    s_mat[rb + 1u] *= inv_r;
+                    s_mat[rb + 2u] *= inv_r;
+                    s_mat[rb + 3u] *= inv_r;
+                }
+            }
+            for (uint idx = 0u; idx < 16u; ++idx) {
+                h_res_buf[row * 16u + idx] = s_mat[idx];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 4. Mix 4 residual streams into branch input [T, C]
+        const float p0 = s_pre_sig[0];
+        const float p1 = s_pre_sig[1];
+        const float p2 = s_pre_sig[2];
+        const float p3 = s_pre_sig[3];
+        const uint b_base = row * C;
+        for (uint c = tid; c < C; c += 64u) {
+            branch_buf[b_base + c] =
+                p0 * streams[s_base + c] +
+                p1 * streams[s_base + C + c] +
+                p2 * streams[s_base + 2u * C + c] +
+                p3 * streams[s_base + 3u * C + c];
+        }
+    } else if (pc.mode == 1u) {
+        // mHC.post: s_new[i, c] = sum_j h_res[i, j] * s[j, c] + h_post[i] * branch_out[c]
+        if (tid < 4u) {
+            s_post_sig2[tid] = h_post_buf[row * 4u + tid];
+        }
+        if (tid < 16u) {
+            s_mat[tid] = h_res_buf[row * 16u + tid];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        const uint s_base = row * W;
+        const uint b_base = row * C;
+        for (uint c = tid; c < C; c += 64u) {
+            const float s0 = streams[s_base + c];
+            const float s1 = streams[s_base + C + c];
+            const float s2 = streams[s_base + 2u * C + c];
+            const float s3 = streams[s_base + 3u * C + c];
+            const float bo = branch_buf[b_base + c];
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint mb = i * 4u;
+                streams[s_base + i * C + c] =
+                    s_mat[mb + 0u] * s0 +
+                    s_mat[mb + 1u] * s1 +
+                    s_mat[mb + 2u] * s2 +
+                    s_mat[mb + 3u] * s3 +
+                    s_post_sig2[i] * bo;
+            }
+        }
+    } else {
+        // mode == 2: Standard / Modality-aware RMSNorm over width C (or W if passed in hidden_size)
+        const uint base = row * C;
+        float sq = 0.0;
+        for (uint c = tid; c < C; c += 64u) {
+            const float v = streams[base + c];
+            sq = fma(v, v, sq);
+        }
+        s_red[tid] = sq;
+        wg_reduce_sum64(tid);
+        const float inv_rms = inversesqrt(s_red[0] / float(C) + pc.rms_eps);
+        const uint w_base = mod_id * C;
+        if (pc.has_weight != 0u) {
+            for (uint c = tid; c < C; c += 64u) {
+                branch_buf[base + c] = streams[base + c] * inv_rms * weight[w_base + c];
+            }
+        } else {
+            for (uint c = tid; c < C; c += 64u) {
+                branch_buf[base + c] = streams[base + c] * inv_rms;
+            }
+        }
+    }
+}

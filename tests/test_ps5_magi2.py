@@ -1,0 +1,797 @@
+# SPDX-License-Identifier: MIT
+"""Offline Verification, Isolation, SPIR-V, & Dual-PS5 Parity Test Suite for PS5-MAGI-2.
+
+Run via:
+    python3 -B -m unittest discover -s tests -v
+Zero live PlayStation 5 network connections occur in this suite.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import build_magi2_ps5_server as builder
+import convert_magi2 as converter
+import stage_magi2_runtime as stager
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _bf16_round(v: float) -> float:
+    bits = struct.unpack("<I", struct.pack("<f", float(v)))[0]
+    if (bits & 0x7FFFFFFF) > 0x7F800000:
+        b16 = (bits >> 16) | 0x0040
+    else:
+        b16 = (bits + 0x00007FFF + ((bits >> 16) & 1)) >> 16
+    return struct.unpack("<f", struct.pack("<I", (b16 & 0xFFFF) << 16))[0]
+
+
+def _ref_rms_norm(rows: list[list[float]], weight: list[float] | None, mod_ids: list[int] | None, num_mod: int, bf16_out: bool) -> list[list[float]]:
+    out = []
+    dim = len(rows[0])
+    for r, row in enumerate(rows):
+        sq = sum(x * x for x in row) / dim
+        inv = 1.0 / math.sqrt(sq + 1e-6)
+        m = mod_ids[r] if (num_mod > 1 and mod_ids is not None) else 0
+        w_off = m * dim
+        nr = []
+        for j, x in enumerate(row):
+            val = x * inv * (weight[w_off + j] if weight is not None else 1.0)
+            nr.append(_bf16_round(val) if bf16_out else val)
+        out.append(nr)
+    return out
+
+
+def _ref_grouped_linear(rows: list[list[float]], weight: list[list[float]], mod_ids: list[int], num_mod: int, out_feat: int, bf16_out: bool) -> list[list[float]]:
+    res = []
+    for r, row in enumerate(rows):
+        m = mod_ids[r] if num_mod > 1 else 0
+        base = m * out_feat
+        yr = []
+        for o in range(out_feat):
+            wrow = weight[base + o]
+            acc = sum(x * w for x, w in zip(row, wrow))
+            yr.append(_bf16_round(acc) if bf16_out else acc)
+        res.append(yr)
+    return res
+
+
+def _ref_swiglu7(rows: list[list[float]], bf16_out: bool = True) -> list[list[float]]:
+    half = len(rows[0]) // 2
+    out = []
+    for row in rows:
+        yr = []
+        for j in range(half):
+            g = min(row[j], 7.0)
+            u = max(-7.0, min(row[half + j], 7.0))
+            sig = 1.0 / (1.0 + math.exp(-1.702 * g))
+            val = g * sig * (u + 1.0)
+            yr.append(_bf16_round(val) if bf16_out else val)
+        out.append(yr)
+    return out
+
+
+def _ref_magi2_forward(cfg: dict, weights: dict[str, list], x_seq: list[list[float]], text_rows: list[list[float]], coords_seq: list[list[float]], mod_seq: list[int], time_seq: list[list[float]], valid: int) -> list[list[float]]:
+    """Pure-Python reference implementation of upstream sand-ai/MAGI-2 Magi2Transformer.forward."""
+    total = len(x_seq)
+    C = cfg["hidden_size"]
+    N = cfg["mhc_config"]["num_stream"]
+    W = N * C
+    D = cfg["head_dim"]
+    Hq = cfg["num_heads_q"]
+    Hkv = cfg["num_heads_kv"]
+    mm_layers = set(cfg["mm_layers"])
+    moe_cfg = cfg["moe_config"]
+    moe_layers = set(moe_cfg["moe_layers"])
+
+    # 1. 4-axis FourierRoPE
+    nb = D // 8
+    bands = [1.0 / (10000.0 ** (b / nb)) for b in range(nb)]
+    rope_seq = []
+    for c in coords_seq:
+        pos = [c[0]]
+        for a in range(3):
+            thw, sz, ref = c[1 + a], c[4 + a], c[7 + a]
+            sc = 1.0 if (ref == 1.0 and sz == 1.0) else ((ref - 1.0) / (sz - 1.0))
+            cntr = 0.0 if a == 0 else ((sz - 1.0) * 0.5)
+            pos.append((thw - cntr) * sc)
+        sins, coss = [], []
+        for p in pos:
+            for b in bands:
+                sins.append(math.sin(p * b))
+                coss.append(math.cos(p * b))
+        rope_seq.append(sins + coss)
+
+    # 2. PreAdapter + time_features[:, :time_dim]
+    hidden_seq = []
+    t_cur = 0
+    for r in range(total):
+        m = mod_seq[r]
+        if m == 2:
+            inp = text_rows[t_cur]
+            t_cur += 1
+            ew, eb = weights["pre_adapter.text_embedder.weight"], weights["pre_adapter.text_embedder.bias"]
+        elif m == 1:
+            inp = x_seq[r][: cfg["audio_in_channels"]]
+            ew, eb = weights["pre_adapter.audio_embedder.weight"], weights["pre_adapter.audio_embedder.bias"]
+        else:
+            inp = x_seq[r][: cfg["video_in_channels"]]
+            ew, eb = weights["pre_adapter.video_embedder.weight"], weights["pre_adapter.video_embedder.bias"]
+        row_out = [sum(iv * wv for iv, wv in zip(inp, ew[o])) + eb[o] for o in range(W)]
+        for k, tv in enumerate(time_seq[r]):
+            row_out[k] = tv
+        hidden_seq.append([_bf16_round(v) for v in row_out])
+
+    # 3. Stable modality sort
+    perm = sorted(range(total), key=lambda idx: mod_seq[idx])
+    inv_perm = [0] * total
+    for sr, seq_r in enumerate(perm):
+        inv_perm[seq_r] = sr
+    mod_sorted = [mod_seq[seq_r] for seq_r in perm]
+    hidden = [hidden_seq[seq_r][:] for seq_r in perm]
+
+    # 4. Layers
+    for l_idx in range(cfg["num_layers"]):
+        nmod = 3 if l_idx in mm_layers else 1
+        pfx = f"block.layers.{l_idx}."
+
+        def run_mhc_pre(s_rows: list[list[float]], tag: str):
+            sn = _ref_rms_norm(s_rows, None, None, 1, False)
+            pw = weights[f"{pfx}{tag}.proj.weight"]
+            pb = weights[f"{pfx}{tag}.bias"]
+            lg_rows = _ref_grouped_linear(sn, pw, mod_sorted, nmod, 2 * N + N * N, False)
+            h_post_all, h_res_all, bx_all = [], [], []
+            for t in range(total):
+                lg = [lg_rows[t][k] + pb[k] for k in range(2 * N + N * N)]
+                pre_s = [_bf16_round(1.0 / (1.0 + math.exp(-lg[i]))) for i in range(N)]
+                post_s = [_bf16_round(2.0 / (1.0 + math.exp(-lg[N + i]))) for i in range(N)]
+                mat = []
+                for r0 in range(N):
+                    sl = lg[2 * N + r0 * N : 2 * N + (r0 + 1) * N]
+                    mx = max(sl)
+                    ex = [math.exp(v - mx) for v in sl]
+                    sm = sum(ex)
+                    mat.append([v / sm + 1e-12 for v in ex])
+                for _ in range(20):
+                    for col in range(N):
+                        cs = sum(mat[r0][col] for r0 in range(N)) + 1e-12
+                        for r0 in range(N):
+                            mat[r0][col] /= cs
+                    for r0 in range(N):
+                        rs = sum(mat[r0]) + 1e-12
+                        mat[r0] = [v / rs for v in mat[r0]]
+                mat_b = [[_bf16_round(v) for v in r0] for r0 in mat]
+                bx = []
+                for c0 in range(C):
+                    bx.append(_bf16_round(sum(pre_s[i] * s_rows[t][i * C + c0] for i in range(N))))
+                h_post_all.append(post_s)
+                h_res_all.append(mat_b)
+                bx_all.append(bx)
+            return h_post_all, h_res_all, bx_all
+
+        def run_mhc_post(s_rows, b_out, hp, hr):
+            new_s = []
+            for t in range(total):
+                row_s = []
+                for i in range(N):
+                    for c0 in range(C):
+                        acc = hp[t][i] * b_out[t][c0] + sum(hr[t][i][j] * s_rows[t][j * C + c0] for j in range(N))
+                        row_s.append(_bf16_round(acc))
+                new_s.append(row_s)
+            return new_s
+
+        # Attention branch
+        hp, hr, bx = run_mhc_pre(hidden, "mhc_attn")
+        xn = _ref_rms_norm(bx, weights[f"{pfx}attention.pre_norm.weight"], mod_sorted, nmod, True)
+        g_rows = _ref_grouped_linear(xn, weights[f"{pfx}attention.linear_g.weight"], mod_sorted, nmod, Hq, False)
+        qkv_rows = _ref_grouped_linear(xn, weights[f"{pfx}attention.linear_qkv.weight"], mod_sorted, nmod, (Hq + 2 * Hkv) * D, True)
+
+        q_seq = [[None] * Hq for _ in range(total)]
+        k_seq = [[None] * Hkv for _ in range(total)]
+        v_seq = [[None] * Hkv for _ in range(total)]
+        qnw = weights[f"{pfx}attention.q_norm.weight"]
+        knw = weights[f"{pfx}attention.k_norm.weight"]
+        hd2 = D // 2
+        for sr in range(total):
+            seq_r = perm[sr]
+            m = mod_sorted[sr] if nmod > 1 else 0
+            rp = rope_seq[seq_r]
+            for h in range(Hq):
+                qh = qkv_rows[sr][h * D : (h + 1) * D]
+                inv = 1.0 / math.sqrt(sum(v * v for v in qh) / D + 1e-6)
+                qn = [qh[d] * inv * qnw[m * D + d] for d in range(D)]
+                rot = [_bf16_round(qn[d] * rp[hd2 + d] - qn[hd2 + d] * rp[d]) for d in range(hd2)] + [
+                    _bf16_round(qn[hd2 + d] * rp[hd2 + d] + qn[d] * rp[d]) for d in range(hd2)
+                ]
+                q_seq[seq_r][h] = rot
+            for h in range(Hkv):
+                kh = qkv_rows[sr][(Hq + h) * D : (Hq + h + 1) * D]
+                inv = 1.0 / math.sqrt(sum(v * v for v in kh) / D + 1e-6)
+                kn = [kh[d] * inv * knw[m * D + d] for d in range(D)]
+                rot = [_bf16_round(kn[d] * rp[hd2 + d] - kn[hd2 + d] * rp[d]) for d in range(hd2)] + [
+                    _bf16_round(kn[hd2 + d] * rp[hd2 + d] + kn[d] * rp[d]) for d in range(hd2)
+                ]
+                k_seq[seq_r][h] = rot
+                v_seq[seq_r][h] = qkv_rows[sr][(Hq + Hkv + h) * D : (Hq + Hkv + h + 1) * D]
+
+        sinks = weights[f"{pfx}attention.sinks"]
+        sm_scale = 1.0 / math.sqrt(D)
+        gqa = Hq // Hkv
+        gated_sorted = [[0.0] * (Hq * D) for _ in range(total)]
+        for seq_r in range(valid):
+            sr = inv_perm[seq_r]
+            for h in range(Hq):
+                kvh = h // gqa
+                scores = [
+                    sum(a * b for a, b in zip(q_seq[seq_r][h], k_seq[kvr][kvh])) * sm_scale
+                    for kvr in range(valid)
+                ]
+                mx = max(scores)
+                ex = [math.exp(sc - mx) for sc in scores]
+                sm = sum(ex)
+                lse = mx + math.log(sm)
+                sw = 1.0 / (1.0 + math.exp(-(lse - sinks[h])))
+                gs = 1.0 / (1.0 + math.exp(-g_rows[sr][h]))
+                for d in range(D):
+                    val = sum(ex[kvr] * v_seq[kvr][kvh][d] for kvr in range(valid)) / sm
+                    ob = _bf16_round(val * sw)
+                    gated_sorted[sr][h * D + d] = _bf16_round(ob * gs)
+
+        attn_out = _ref_grouped_linear(gated_sorted, weights[f"{pfx}attention.linear_proj.weight"], mod_sorted, nmod, C, True)
+        hidden = run_mhc_post(hidden, attn_out, hp, hr)
+
+        # MLP / MoE branch
+        hp, hr, bx = run_mhc_pre(hidden, "mhc_mlp")
+        if l_idx not in moe_layers:
+            xn = _ref_rms_norm(bx, weights[f"{pfx}mlp.pre_norm.weight"], mod_sorted, nmod, True)
+            gu = _ref_grouped_linear(xn, weights[f"{pfx}mlp.gate_up_proj.weight"], mod_sorted, nmod, 2 * cfg["intermediate_size"], True)
+            act = _ref_swiglu7(gu, True)
+            mlp_out = _ref_grouped_linear(act, weights[f"{pfx}mlp.down_proj.weight"], mod_sorted, nmod, C, True)
+        else:
+            xn = _ref_rms_norm(bx, weights[f"{pfx}mlp.pre_norm.weight"], mod_sorted, 3, True)
+            s_gu = _ref_grouped_linear(xn, weights[f"{pfx}mlp.shared_gate_up_proj.weight"], mod_sorted, 1, 2 * moe_cfg["shared_expert_intermediate_size"], True)
+            s_dn = _ref_grouped_linear(_ref_swiglu7(s_gu, True), weights[f"{pfx}mlp.shared_down_proj.weight"], mod_sorted, 1, C, True)
+            m_gu = _ref_grouped_linear(xn, weights[f"{pfx}mlp.modality_gate_up_proj.weight"], mod_sorted, 3, 2 * moe_cfg["modality_specific_expert_intermediate_size"], True)
+            m_dn = _ref_grouped_linear(_ref_swiglu7(m_gu, True), weights[f"{pfx}mlp.modality_down_proj.weight"], mod_sorted, 3, C, True)
+
+            mid = moe_cfg["split_merge_intermediate_size"]
+            Hm = moe_cfg["num_heads"]
+            Em = moe_cfg["num_experts"]
+            Km = moe_cfg["top_k"]
+            dm = mid // Hm
+            fm = moe_cfg["expert_intermediate_size"]
+            sp = _ref_grouped_linear(xn, weights[f"{pfx}mlp.split_linear.weight"], mod_sorted, 1, mid, True)
+            rw = weights[f"{pfx}mlp.moe_mlp.router.weight"]
+            rb = weights[f"{pfx}mlp.moe_mlp.router.expert_bias"]
+            w_gu = weights[f"{pfx}mlp.moe_mlp.W_gate_up"]
+            w_dn = weights[f"{pfx}mlp.moe_mlp.W_down"]
+
+            heads_cat = [[0.0] * mid for _ in range(total)]
+            for h in range(Hm):
+                for s in range(total):
+                    xh = sp[s][h * dm : (h + 1) * dm]
+                    scs = [1.0 / (1.0 + math.exp(-sum(a * b for a, b in zip(xh, rw[h * Em + e])))) for e in range(Em)]
+                    top = sorted(range(Em), key=lambda e: (-scs[e] - rb[h * Em + e], e))[:Km]
+                    l1 = max(sum(scs[e] for e in top), 1e-12)
+                    acc_h = [0.0] * dm
+                    for e in top:
+                        prob = (scs[e] / l1) * moe_cfg["route_scale"]
+                        e_gu = w_gu[h * Em + e]
+                        e_dn = w_dn[h * Em + e]
+                        eh = []
+                        for o in range(fm):
+                            g = min(sum(a * b for a, b in zip(xh, e_gu[o])), 7.0)
+                            u = max(-7.0, min(sum(a * b for a, b in zip(xh, e_gu[fm + o])), 7.0))
+                            eh.append(_bf16_round(g * (1.0 / (1.0 + math.exp(-1.702 * g))) * (u + 1.0)))
+                        for o in range(dm):
+                            eo = _bf16_round(sum(a * b for a, b in zip(eh, e_dn[o])))
+                            acc_h[o] += prob * eo
+                    for o in range(dm):
+                        heads_cat[s][h * dm + o] = _bf16_round(acc_h[o])
+            routed = _ref_grouped_linear(heads_cat, weights[f"{pfx}mlp.merge_linear.weight"], mod_sorted, 1, C, True)
+            mlp_out = [
+                [_bf16_round(routed[t][c0] + _bf16_round(s_dn[t][c0] + m_dn[t][c0])) for c0 in range(C)]
+                for t in range(total)
+            ]
+        hidden = run_mhc_post(hidden, mlp_out, hp, hr)
+
+    # 5. Unsort + PostAdapter
+    out_dim = max(cfg["video_in_channels"], cfg["audio_in_channels"])
+    fv = weights["post_adapter.final_linear_video.weight"]
+    fa = weights["post_adapter.final_linear_audio.weight"]
+    vel = []
+    for seq_r in range(total):
+        sr = inv_perm[seq_r]
+        m = mod_seq[seq_r]
+        if m not in (0, 1):
+            vel.append([0.0] * out_dim)
+            continue
+        row = hidden[sr]
+        inv = 1.0 / math.sqrt(sum(v * v for v in row) / W + 1e-6)
+        rn = [v * inv for v in row]
+        mat = fv if m == 0 else fa
+        ch = cfg["video_in_channels"] if m == 0 else cfg["audio_in_channels"]
+        vr = [sum(a * b for a, b in zip(rn, mat[o])) for o in range(ch)] + [0.0] * (out_dim - ch)
+        vel.append(vr)
+    return vel
+
+
+class TestPS5Magi2Suite(unittest.TestCase):
+    def test_01_isolation_and_memory_contract(self) -> None:
+        app_cfg, geom_cfg, dev_cfg = builder.verify_isolation_contract()
+        self.assertEqual(app_cfg["title_id"], "PPSA99196")
+        self.assertNotEqual(app_cfg["title_id"], "PPSA99195")
+        self.assertEqual(app_cfg["http_port"], 8090)
+        self.assertEqual(app_cfg["dual_rpc_port"], 8091)
+
+        for flag in (
+            "console_operations_enabled",
+            "deployment_enabled",
+            "console_validation_enabled",
+            "validation_deployment_enabled",
+        ):
+            self.assertIs(dev_cfg[flag], False)
+
+        # Ensure zero GitHub Actions workflows and zero private LAN IP / local user paths in tracked files
+        self.assertFalse((ROOT / ".github/workflows").exists())
+        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files"], text=True).splitlines()
+        for rel in tracked:
+            if rel.startswith("tests/"):
+                continue
+            txt = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+            self.assertNotRegex(txt, r"192\.168\.\d+\.\d+", f"Private LAN IP leaked in {rel}")
+            self.assertNotIn("/mnt/D/", txt, f"Host path leaked in {rel}")
+            self.assertNotIn("/home/mi/", txt, f"Host path leaked in {rel}")
+
+        # Verify exact 4096-byte O_DIRECT zero-padding expert math on full 482B MAGI-2 geometry
+        lock_cfg = json.loads((ROOT / "native/magi2/dependencies.lock.json").read_text(encoding="utf-8"))
+        ql = lock_cfg["quantization_layout"]
+        self.assertEqual(ql["expert_iq2xs_gate_up_bytes"], 4096 * 2 * 74)
+        self.assertEqual(ql["expert_iq2xs_down_bytes"], 512 * 8 * 74)
+        self.assertEqual(ql["expert_iq2xs_total_bytes"], 909312)
+        self.assertEqual(ql["expert_iq2xs_total_bytes"], 222 * 4096)
+
+    def test_02_wave64_spirv_shaders_and_icache_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_spv_") as tmp:
+            hdr_path, receipts = builder.compile_wave64_shaders(Path(tmp))
+            self.assertTrue(hdr_path.is_file())
+            self.assertEqual(len(receipts), 4)
+            for rec in receipts:
+                self.assertTrue(rec["under_32k_icache_limit"])
+                self.assertLess(rec["spirv_bytes"], 32768)
+                self.assertGreater(rec["spirv_bytes"], 1024)
+
+    def test_03_quantizer_roundtrip_fidelity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_q_") as tmp:
+            lib = converter.compile_quantizer_lib(Path(tmp))
+            nrows, cols = 8, 512
+            src = [math.sin(0.17 * i + 0.03 * (i % 37)) * 1.25 for i in range(nrows * cols)]
+            src_c = (ctypes.c_float * len(src))(*src)
+
+            for dtype, min_cos in (
+                (converter.MAGI2_DTYPE_Q8_0, 0.9999),
+                (converter.MAGI2_DTYPE_Q4_0, 0.9900),
+                (converter.MAGI2_DTYPE_IQ4_XS, 0.9950),
+                (converter.MAGI2_DTYPE_IQ2_XS, 0.9600),
+            ):
+                rb = int(lib.magi2_row_bytes(dtype, cols))
+                self.assertGreater(rb, 0)
+                qbuf = (ctypes.c_uint8 * (nrows * rb))()
+                written = int(lib.magi2_quantize_f32_rows(dtype, src_c, qbuf, nrows, cols))
+                self.assertEqual(written, nrows * rb)
+                deq = (ctypes.c_float * len(src))()
+                rc = int(lib.magi2_dequantize_rows(dtype, qbuf, deq, nrows, cols))
+                self.assertEqual(rc, 0)
+                cos = _cosine_similarity(src, list(deq))
+                self.assertGreater(cos, min_cos, f"dtype={dtype} cos={cos}")
+
+    def test_04_dual_ps5_live_rpc_and_reference_parity(self) -> None:
+        """Spin up live Head + Tail C++20 processes over TCP_NODELAY Q4_0 RPC and verify parity."""
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_dual_") as tmp_s:
+            tmp = Path(tmp_s)
+            build_dir = tmp / "build"
+            embedded_hdr, _ = builder.compile_wave64_shaders(build_dir)
+            host_rec = builder.build_host_server(build_dir, embedded_hdr)
+            server_bin = Path(host_rec["binary"])
+            lib = converter.compile_quantizer_lib(build_dir)
+
+            # 4-layer mini MAGI-2 using multiples of 256 so REAL IQ4_XS + REAL IQ2_XS O_DIRECT + REAL Q4_0 RPC run!
+            cfg = {
+                "num_layers": 4,
+                "hidden_size": 256,
+                "head_dim": 64,
+                "num_heads_q": 4,
+                "num_heads_kv": 2,
+                "video_in_channels": 16,
+                "audio_in_channels": 16,
+                "text_in_channels": 256,
+                "intermediate_size": 256,
+                "mm_layers": [0, 3],
+                "mhc_config": {"num_stream": 4},
+                "moe_config": {
+                    "moe_layers": [1, 2],
+                    "num_heads": 1,
+                    "num_experts": 4,
+                    "top_k": 2,
+                    "route_scale": 5.16,
+                    "split_merge_intermediate_size": 256,
+                    "expert_intermediate_size": 256,
+                    "shared_expert_intermediate_size": 256,
+                    "modality_specific_expert_intermediate_size": 256,
+                },
+            }
+
+            rng_state = 123456789
+
+            def rand_vec(n: int, scale: float = 0.08) -> list[float]:
+                nonlocal rng_state
+                out = []
+                for _ in range(n):
+                    rng_state = (1103515245 * rng_state + 12345) & 0x7FFFFFFF
+                    u = (rng_state / float(0x3FFFFFFF)) - 1.0
+                    out.append(u * scale)
+                return out
+
+            def rand_mat(r: int, c: int, scale: float = 0.08) -> list[list[float]]:
+                return [rand_vec(c, scale) for _ in range(r)]
+
+            def pack_raw_f32_or_quant(mat_or_vec, dtype: int, cols: int) -> tuple[bytes, list]:
+                if isinstance(mat_or_vec[0], list):
+                    nrows = len(mat_or_vec)
+                    flat = [v for row in mat_or_vec for v in row]
+                else:
+                    nrows = 1
+                    flat = list(mat_or_vec)
+                c_in = (ctypes.c_float * len(flat))(*flat)
+                rb = int(lib.magi2_row_bytes(dtype, cols))
+                qbuf = (ctypes.c_uint8 * (nrows * rb))()
+                written = int(lib.magi2_quantize_f32_rows(dtype, c_in, qbuf, nrows, cols))
+                self.assertEqual(written, nrows * rb)
+                # Also get exact dequantized float values so we verify both exact math AND quantized fidelity
+                deq_c = (ctypes.c_float * len(flat))()
+                lib.magi2_dequantize_rows(dtype, qbuf, deq_c, nrows, cols)
+                deq_l = list(deq_c)
+                if isinstance(mat_or_vec[0], list):
+                    deq_shaped = [deq_l[r * cols : (r + 1) * cols] for r in range(nrows)]
+                else:
+                    deq_shaped = deq_l
+                return bytes(qbuf), deq_shaped
+
+            C, W, D, Hq, Hkv = 256, 1024, 64, 4, 2
+            orig_weights: dict[str, list] = {}
+            deq_weights: dict[str, list] = {}
+            head_tensors = []
+            tail_tensors = []
+
+            def add_trk(target_list, name: str, shape: tuple[int, ...], vals, dtype: int):
+                cols = shape[-1]
+                raw, deq_s = pack_raw_f32_or_quant(vals, dtype, cols)
+                orig_weights[name] = vals
+                deq_weights[name] = deq_s
+                target_list.append((name, dtype, shape, raw))
+
+            add_trk(head_tensors, "pre_adapter.video_embedder.weight", (W, 16), rand_mat(W, 16, 0.12), converter.MAGI2_DTYPE_F32)
+            add_trk(head_tensors, "pre_adapter.video_embedder.bias", (W,), rand_vec(W, 0.05), converter.MAGI2_DTYPE_F32)
+            add_trk(head_tensors, "pre_adapter.audio_embedder.weight", (W, 16), rand_mat(W, 16, 0.12), converter.MAGI2_DTYPE_F32)
+            add_trk(head_tensors, "pre_adapter.audio_embedder.bias", (W,), rand_vec(W, 0.05), converter.MAGI2_DTYPE_F32)
+            add_trk(head_tensors, "pre_adapter.text_embedder.weight", (W, 256), rand_mat(W, 256, 0.08), converter.MAGI2_DTYPE_BF16)
+            add_trk(head_tensors, "pre_adapter.text_embedder.bias", (W,), rand_vec(W, 0.05), converter.MAGI2_DTYPE_F32)
+
+            add_trk(tail_tensors, "post_adapter.final_linear_video.weight", (16, W), rand_mat(16, W, 0.06), converter.MAGI2_DTYPE_F32)
+            add_trk(tail_tensors, "post_adapter.final_linear_audio.weight", (16, W), rand_mat(16, W, 0.06), converter.MAGI2_DTYPE_F32)
+
+            head_dir = tmp / "head_rt"
+            tail_dir = tmp / "tail_rt"
+            head_dir.mkdir()
+            tail_dir.mkdir()
+
+            for l_idx in range(4):
+                tlist = head_tensors if l_idx <= 1 else tail_tensors
+                rdir = head_dir if l_idx <= 1 else tail_dir
+                nmod = 3 if l_idx in (0, 3) else 1
+                pfx = f"block.layers.{l_idx}."
+
+                add_trk(tlist, f"{pfx}mhc_attn.proj.weight", (nmod * 24, W), rand_mat(nmod * 24, W, 0.04), converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}mhc_attn.bias", (24,), rand_vec(24, 0.05), converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}mhc_mlp.proj.weight", (nmod * 24, W), rand_mat(nmod * 24, W, 0.04), converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}mhc_mlp.bias", (24,), rand_vec(24, 0.05), converter.MAGI2_DTYPE_F32)
+
+                add_trk(tlist, f"{pfx}attention.pre_norm.weight", (nmod * C,), [1.0 + v for v in rand_vec(nmod * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}attention.linear_g.weight", (nmod * Hq, C), rand_mat(nmod * Hq, C, 0.08), converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}attention.linear_qkv.weight", (nmod * (Hq + 2 * Hkv) * D, C), rand_mat(nmod * (Hq + 2 * Hkv) * D, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                add_trk(tlist, f"{pfx}attention.linear_proj.weight", (nmod * C, Hq * D), rand_mat(nmod * C, Hq * D, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                add_trk(tlist, f"{pfx}attention.q_norm.weight", (nmod * D,), [1.0 + v for v in rand_vec(nmod * D, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}attention.k_norm.weight", (nmod * D,), [1.0 + v for v in rand_vec(nmod * D, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_trk(tlist, f"{pfx}attention.sinks", (Hq,), rand_vec(Hq, 0.3), converter.MAGI2_DTYPE_F32)
+
+                if l_idx in (0, 3):
+                    add_trk(tlist, f"{pfx}mlp.pre_norm.weight", (nmod * C,), [1.0 + v for v in rand_vec(nmod * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                    add_trk(tlist, f"{pfx}mlp.gate_up_proj.weight", (nmod * 512, C), rand_mat(nmod * 512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.down_proj.weight", (nmod * C, 256), rand_mat(nmod * C, 256, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                else:
+                    add_trk(tlist, f"{pfx}mlp.pre_norm.weight", (3 * C,), [1.0 + v for v in rand_vec(3 * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                    add_trk(tlist, f"{pfx}mlp.split_linear.weight", (256, C), rand_mat(256, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.merge_linear.weight", (C, 256), rand_mat(C, 256, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.moe_mlp.router.weight", (4, 256), rand_mat(4, 256, 0.1), converter.MAGI2_DTYPE_F32)
+                    add_trk(tlist, f"{pfx}mlp.moe_mlp.router.expert_bias", (4,), rand_vec(4, 0.05), converter.MAGI2_DTYPE_F32)
+                    add_trk(tlist, f"{pfx}mlp.shared_gate_up_proj.weight", (512, C), rand_mat(512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.shared_down_proj.weight", (C, 256), rand_mat(C, 256, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.modality_gate_up_proj.weight", (3 * 512, C), rand_mat(3 * 512, C, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+                    add_trk(tlist, f"{pfx}mlp.modality_down_proj.weight", (3 * C, 256), rand_mat(3 * C, 256, 0.08), converter.MAGI2_DTYPE_IQ4_XS)
+
+                    # Pack O_DIRECT 4096-aligned MG2MOE21 bundle using REAL IQ2_XS!
+                    gu_exps = [rand_mat(512, 256, 0.09) for _ in range(4)]
+                    dn_exps = [rand_mat(256, 256, 0.09) for _ in range(4)]
+                    orig_weights[f"{pfx}mlp.moe_mlp.W_gate_up"] = gu_exps
+                    orig_weights[f"{pfx}mlp.moe_mlp.W_down"] = dn_exps
+                    deq_gu_exps = []
+                    deq_dn_exps = []
+
+                    gu_rb = int(lib.magi2_row_bytes(converter.MAGI2_DTYPE_IQ2_XS, 256))
+                    dn_rb = int(lib.magi2_row_bytes(converter.MAGI2_DTYPE_IQ2_XS, 256))
+                    gu_b = 512 * gu_rb
+                    dn_b = 256 * dn_rb
+                    stride = (gu_b + dn_b + 4095) & ~4095
+                    mhdr = struct.pack(
+                        "<8s8I5Q",
+                        b"MG2MOE21",
+                        1,
+                        l_idx,
+                        converter.MAGI2_DTYPE_IQ2_XS,
+                        1,
+                        4,
+                        4,
+                        256,
+                        256,
+                        gu_b,
+                        dn_b,
+                        stride,
+                        4096,
+                        4096 + 4 * stride,
+                    )
+                    mhdr += b"\x00" * (4096 - len(mhdr))
+                    with (rdir / f"moe_layer_{l_idx:02d}.mg2moe").open("wb") as mf:
+                        mf.write(mhdr)
+                        for e in range(4):
+                            gu_raw, gu_deq = pack_raw_f32_or_quant(gu_exps[e], converter.MAGI2_DTYPE_IQ2_XS, 256)
+                            dn_raw, dn_deq = pack_raw_f32_or_quant(dn_exps[e], converter.MAGI2_DTYPE_IQ2_XS, 256)
+                            deq_gu_exps.append(gu_deq)
+                            deq_dn_exps.append(dn_deq)
+                            mf.write(gu_raw)
+                            mf.write(dn_raw)
+                            mf.write(b"\x00" * (stride - len(gu_raw) - len(dn_raw)))
+                    deq_weights[f"{pfx}mlp.moe_mlp.W_gate_up"] = deq_gu_exps
+                    deq_weights[f"{pfx}mlp.moe_mlp.W_down"] = deq_dn_exps
+
+            converter.pack_trunk_file(
+                head_dir / "magi2-head.mg2trk",
+                role=converter.MAGI2_ROLE_HEAD,
+                cfg=cfg,
+                layer_start=0,
+                layer_end_inc=1,
+                tensors=head_tensors,
+                dmd2_fused=True,
+            )
+            converter.pack_trunk_file(
+                tail_dir / "magi2-tail.mg2trk",
+                role=converter.MAGI2_ROLE_TAIL,
+                cfg=cfg,
+                layer_start=2,
+                layer_end_inc=3,
+                tensors=tail_tensors,
+                dmd2_fused=True,
+            )
+
+            tail_http = _free_tcp_port()
+            tail_rpc = _free_tcp_port()
+            head_http = _free_tcp_port()
+
+            tail_proc = subprocess.Popen(
+                [
+                    str(server_bin),
+                    "--role",
+                    "tail",
+                    "--runtime-dir",
+                    str(tail_dir),
+                    "--http-port",
+                    str(tail_http),
+                    "--rpc-port",
+                    str(tail_rpc),
+                    "--no-vulkan",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            head_proc = subprocess.Popen(
+                [
+                    str(server_bin),
+                    "--role",
+                    "head",
+                    "--runtime-dir",
+                    str(head_dir),
+                    "--http-port",
+                    str(head_http),
+                    "--peer-host",
+                    "127.0.0.1",
+                    "--peer-port",
+                    str(tail_rpc),
+                    "--wire-quant",
+                    "q4_0",
+                    "--no-vulkan",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                # Wait for Head & Tail HTTP health
+                health = None
+                for _ in range(50):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{head_http}/health", timeout=0.5) as r:
+                            health = json.loads(r.read().decode("utf-8"))
+                        if health.get("status") == "ok" and health.get("peer_connected") is True:
+                            break
+                    except Exception:
+                        time.sleep(0.05)
+                self.assertIsNotNone(health)
+                self.assertEqual(health["title_id"], "PPSA99196")
+                self.assertTrue(health["peer_connected"])
+                self.assertTrue(health["dmd2_lora_fused"])
+
+                # Build multimodal test sequence (2 video + 2 audio + 2 text + 1 padding = 7 rows, unsorted order!)
+                total, valid = 7, 6
+                mod_seq = [0, 1, 2, 0, 1, 2, 2]
+                x_seq = [rand_vec(64, 0.5) for _ in range(total)]
+                text_rows = [rand_vec(256, 0.5) for _ in range(3)]
+                coords_seq = [
+                    [float(i), float(i % 2), 0.0, 0.0, 2.0, 1.0, 1.0, 2.0, 1.0, 1.0]
+                    for i in range(total)
+                ]
+                time_seq = [rand_vec(64, 0.3) if i < valid else [0.0] * 64 for i in range(total)]
+
+                ref_deq_vel = _ref_magi2_forward(cfg, deq_weights, x_seq, text_rows, coords_seq, mod_seq, time_seq, valid)
+                ref_orig_vel = _ref_magi2_forward(cfg, orig_weights, x_seq, text_rows, coords_seq, mod_seq, time_seq, valid)
+
+                # 1) Verify F32 wire RPC achieves cos > 0.99999 against reference MAGI-2 forward
+                for w_dtype, min_cos, label in (
+                    (converter.MAGI2_DTYPE_F32, 0.99999, "F32_RPC"),
+                    (converter.MAGI2_DTYPE_Q8_0, 0.99990, "Q8_0_RPC"),
+                    (converter.MAGI2_DTYPE_Q4_0, 0.95000, "Q4_0_RPC"),
+                ):
+                    shdr = struct.pack("<4s8I", b"MG2S", total, valid, 3, 10, 64, w_dtype, 77, 0)
+                    body = b"".join(
+                        [
+                            shdr,
+                            struct.pack(f"<{total * 64}f", *[v for r in x_seq for v in r]),
+                            struct.pack(f"<{3 * 256}f", *[v for r in text_rows for v in r]),
+                            struct.pack(f"<{total * 10}f", *[v for r in coords_seq for v in r]),
+                            struct.pack(f"<{total}i", *mod_seq),
+                            struct.pack(f"<{total * 64}f", *[v for r in time_seq for v in r]),
+                        ]
+                    )
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{head_http}/v1/magi2/denoise_step",
+                        data=body,
+                        method="POST",
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        raw_vel = resp.read()
+
+                    got_flat = list(struct.unpack(f"<{total * 16}f", raw_vel))
+                    ref_deq_flat = [v for r in ref_deq_vel for v in r]
+                    cos_deq = _cosine_similarity(ref_deq_flat, got_flat)
+                    self.assertGreater(cos_deq, min_cos, f"Dual-PS5 {label} parity cos_deq={cos_deq:.6f}")
+                    self.assertEqual(got_flat[6 * 16 : 7 * 16], [0.0] * 16)
+
+                # 2) Verify multi-step shifted Euler loop endpoint (/v1/magi2/denoise_loop) over Dual-PS5 Q8_0 RPC
+                mod_loop = [0, 0, 1, 1, 2, 2, 2]
+                lhdr = struct.pack(
+                    "<4s10I2fI",
+                    b"MG2L",
+                    7,  # total
+                    6,  # valid
+                    2,  # video_tokens (T=2, H=1, W=1)
+                    2,  # video_t_frames
+                    2,  # audio_tokens
+                    3,  # n_text_rows (2 valid + 1 pad)
+                    10, # coord_cols
+                    2,  # steps
+                    0,  # has_first_frame
+                    converter.MAGI2_DTYPE_Q8_0,
+                    7.0,
+                    3.0,
+                    88,
+                )
+                vid_init = rand_vec(2 * 16, 0.5)
+                aud_init = rand_vec(2 * 16, 0.5)
+                lbody = b"".join(
+                    [
+                        lhdr,
+                        struct.pack(f"<{7 * 64}f", *([0.0] * (7 * 64))),
+                        struct.pack(f"<{2 * 16}f", *vid_init),
+                        struct.pack(f"<{2 * 16}f", *aud_init),
+                        struct.pack(f"<{3 * 256}f", *[v for r in text_rows for v in r]),
+                        struct.pack(f"<{7 * 10}f", *[v for r in coords_seq for v in r]),
+                        struct.pack(f"<{7}i", *mod_loop),
+                    ]
+                )
+                lreq = urllib.request.Request(
+                    f"http://127.0.0.1:{head_http}/v1/magi2/denoise_loop",
+                    data=lbody,
+                    method="POST",
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                with urllib.request.urlopen(lreq, timeout=15) as lresp:
+                    loop_raw = lresp.read()
+                loop_out = list(struct.unpack(f"<{4 * 16}f", loop_raw))
+                self.assertTrue(all(math.isfinite(v) for v in loop_out))
+                self.assertNotEqual(loop_out[:32], vid_init)
+            finally:
+                for port in (head_http, tail_http):
+                    try:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"http://127.0.0.1:{port}/v1/magi2/shutdown", data=b"", method="POST"),
+                            timeout=1.0,
+                        )
+                    except Exception:
+                        pass
+                head_proc.terminate()
+                tail_proc.terminate()
+                head_proc.communicate(timeout=5)
+                tail_proc.communicate(timeout=5)
+
+    def test_05_staging_layout_integrity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_stage_") as tmp_s:
+            tmp = Path(tmp_s)
+            bdir = tmp / "build"
+            (bdir / "PPSA99196").mkdir(parents=True)
+            # Fake minimal FSELF magic header for staging layout test
+            (bdir / "PPSA99196/eboot.bin").write_bytes(bytes.fromhex("4f153d1d") + b"\x00" * 60)
+            rec = stager.stage_node(
+                role="head",
+                stage_dir=tmp / "stage_head",
+                build_dir=bdir,
+                converted_dir=None,
+                peer_host="10.0.0.2",
+                wire_quant="q4_0",
+            )
+            self.assertEqual(rec["title_id"], "PPSA99196")
+            self.assertTrue(rec["eboot_staged"])
+            self.assertEqual(rec["PS5_console_operations"], 0)
+            role_cfg = json.loads((tmp / "stage_head/data/magi2-runtime/runtime-role.json").read_text(encoding="utf-8"))
+            self.assertEqual(role_cfg["http_port"], 8090)
+            self.assertEqual(role_cfg["rpc_port"], 8091)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,10 +16,40 @@
    - `magi2_dmd2_v3_4-6step_WIP_g0042` 蒸留 LoRA を変換時に FP32 で数学的に事前融合し、CFG 不要の **6ステップ Euler シフトサンプリング**（`video_shift=7.0`, `audio_shift=3.0`）を実現。
    - **GDDR6 常駐トランク（`MG2TRK01`, 約 5.6 GiB/台）**: `Pre/PostAdapter`・4ストリーム `mHC`（Sinkhorn-20 二重確率行列混合）・`RMSNorm`・`sinks`・`linear_g`・MoE ルータは **無劣化 FP32/BF16**、Attention QKV/Proj・Dense MLP・Split/Merge・Shared/Modality エキスパートは **Wave64 0-LDS `IQ4_XS`（4.25-bit）** として `<= 1.987 GiB` 境界の Direct-RAM バンクに常駐。
    - **NVMe `O_DIRECT` ストリーミング MoE（`MG2MOE21`, 62.44 GiB/台）**: 各層 4,096 個のルーティングエキスパート（`W_gate_up [4096, 512]`, `W_down [512, 2048]`）を **`IQ2_XS`（2.31-bit）** に量子化。1エキスパートあたり **`909,312 B` ＝ 厳密に `222 × 4096 B` セクタ（パディング無駄 0 バイト）** に整列し、内蔵 Gen4 NVMe SSD からダブルバッファ `O_DIRECT` で並列プリフェッチします。
-3. **1GbE LAN `Q4_0` / `Q8_0` 量子化 4ストリーム残差 RPC**:
-   - 層19→層20境界の 4ストリーム `mHC` 残差 `[T, 4, 6144]`（`24,576` 次元）を `Q4_0`（`13,824 B/token`, FP32比 **-85.9%**）または `Q8_0` に圧縮し、`TCP_NODELAY` チャンクパイプラインで GPU 演算の裏に通信時間を隠蔽します。
-4. **Phase 1 ホスト前後ブリッジ**:
-   - 482B DiT 本体の 6ステップ推論は **100% PS5 × 2台の RDNA 2 GPU** で実行し、前段の `Qwen3.5-27B` テキスト埋め込みと後段の `MAGI-2-TurboVAED`（映像）＋ `EAR_VAE`（44.1 kHz ステレオ音声）デコードのみホスト Python ブリッジ（`tools/magi2_client_pipeline.py`）から連携します。
+3. **1GbE LAN `Q8_0` / `Q4_0` 量子化 4ストリーム残差 RPC**:
+   - 層19→層20境界の 4ストリーム `mHC` 残差 `[T, 4, 6144]`（`24,576` 次元）をデフォルト `Q8_0`（FP32比 **-73.4%**、数値一致 **`cos = 0.999973`**）または `Q4_0`（**-85.9%**）に圧縮し、`TCP_NODELAY` パイプラインで GPU 演算の裏に通信時間を隠蔽します。
+4. **Phase 1 ホスト前後ブリッジ（`diffusers` / `flash_attn` 不要）**:
+   - 482B DiT 本体の 6ステップ推論ループは **100% PS5 × 2台のネイティブランタイム** で完結し、前段のストリーミング `Qwen3.5-27B`（W4A8）テキスト埋め込みと後段のスタンドアロン `MAGI-2-TurboVAED`（映像）＋ `EAR_VAE`（44.1 kHz ステレオ音声）デコード・MP4合成を `tools/magi2_client_pipeline.py` から連携します。
+
+### クイックスタート (Quickstart)
+
+```bash
+# 1. オフライン検証スイート実行 (分離契約・SPIR-V < 32 KiB・Dual-PS5 RPC 数値一致検証)
+python3 -B -m unittest discover -s tests -v
+
+# 2. モデルアセットの16並列ダウンロード (Git リポジトリ外の高速 NVMe へ保存)
+python3 tools/download_magi2_assets.py --out-dir /path/to/magi2-models --moe-source w4a8 --workers 16
+
+# 3. 6ステップ蒸留 DMD2 LoRA 事前融合 & Head/Tail ハイブリッド量子化パッキング (IQ4_XS + O_DIRECT IQ2_XS)
+python3 tools/convert_magi2.py --models-dir /path/to/magi2-models --out-dir /path/to/magi2-packed
+
+# 4. Wave64 SPIR-V シェーダ・ホストサーバー・PS5 静的 RADV 署名済み FSELF (PPSA99196/eboot.bin) ビルド
+python3 tools/build_magi2_ps5_server.py --out /path/to/magi2-build
+
+# 5. Head / Tail 両 PS5 用のステージングディレクトリ (/app0 + /data/magi2-runtime) 生成
+python3 tools/stage_magi2_runtime.py \
+  --stage-dir /path/to/magi2-stage \
+  --build-dir /path/to/magi2-build \
+  --converted-dir /path/to/magi2-packed \
+  --tail-ip <TAIL_PS5_IP>
+
+# 6. Dual-PS5 6ステップ音声・映像同時生成 (44.1 kHz ステレオ MP4 出力)
+python3 tools/magi2_client_pipeline.py \
+  --head-url http://<HEAD_PS5_IP>:8090 \
+  --models-dir /path/to/magi2-models \
+  --prompt "Dynamic 2D Japanese anime action scene with crisp sword clashes and dramatic orchestral score" \
+  --out /path/to/output.mp4
+```
 
 ---
 

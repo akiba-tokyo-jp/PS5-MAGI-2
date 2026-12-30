@@ -370,7 +370,6 @@ static inline void magi2_unpack_iq2xs_grid_entry(uint16_t grid_idx, float out8[8
 static inline uint16_t magi2_encode_iq2xs_8(const float target8[8], float inv_db) {
     float abs_v[8];
     uint32_t sign7 = 0;
-    uint32_t neg_count = 0;
     int min_idx = 0;
     float min_abs = 1e30f;
     for (int j = 0; j < 8; ++j) {
@@ -381,9 +380,8 @@ static inline uint16_t magi2_encode_iq2xs_8(const float target8[8], float inv_db
             min_abs = a;
             min_idx = j;
         }
-        if (s < 0.0f) {
-            ++neg_count;
-            if (j < 7) sign7 |= (1u << j);
+        if (s < 0.0f && j < 7) {
+            sign7 |= (1u << j);
         }
     }
     // Enforce 8-bit sign parity invariant: bit 7 negative iff popcount(sign7) is odd
@@ -435,33 +433,39 @@ static inline void magi2_quantize_row_iq2_xs(const float * x, magi2_block_iq2_xs
         if (max_amax == 0.0f) {
             continue;
         }
-        // Largest representable value at scale=15, grid=7 is d * (0.5 + 15) * 0.25 * 7 = d * 27.125
-        const float d = max_amax / 27.125f;
-        y[b].d = magi2_fp32_to_fp16(d);
+        // Analytical least-squares sub-scale search + final superblock d projection
+        // In kgrid_2bit_512, not all 8 dims can be 7 simultaneously; typical peak grid coord is ~5.4
+        const float d_init = max_amax / 21.0f;
+        y[b].d = magi2_fp32_to_fp16(d_init);
         const float d_eff = magi2_fp16_to_fp32(y[b].d);
         if (d_eff == 0.0f) {
             continue;
         }
+        float u_vec[256];
         for (int s = 0; s < 16; ++s) {
             const float * xs = xb + s * 16;
-            // Estimate nibble scale in 0..15 where db = d_eff * (0.125 + 0.25 * sc), peak ~ 6.2 * db
-            float sc_f = (sub16_amax[s] / (d_eff * 6.2f) - 0.125f) * 4.0f;
-            int sc = (int)roundf(sc_f);
-            if (sc < 0) sc = 0;
-            if (sc > 15) sc = 15;
-
-            // Local 3-point refinement around sc
-            int best_sc = sc;
+            int best_sc = 0;
             float best_loss = 1e30f;
             uint16_t best_q0 = 0, best_q1 = 0;
-            const int lo = (sc > 0) ? (sc - 1) : 0;
-            const int hi = (sc < 15) ? (sc + 1) : 15;
+            float best_u16[16];
+            memset(best_u16, 0, sizeof(best_u16));
+
+            // Evaluate candidate 4-bit sub-scales around analytical estimate
+            float sc_f = (sub16_amax[s] / (d_eff * 5.2f) - 0.125f) * 4.0f;
+            int sc_est = (int)roundf(sc_f);
+            if (sc_est < 0) sc_est = 0;
+            if (sc_est > 15) sc_est = 15;
+            const int lo = (sc_est > 3) ? (sc_est - 3) : 0;
+            const int hi = (sc_est < 12) ? (sc_est + 3) : 15;
+
             for (int cand = lo; cand <= hi; ++cand) {
-                const float db = d_eff * (0.125f + 0.25f * (float)cand);
+                const float mult = 0.125f + 0.25f * (float)cand;
+                const float db = d_eff * mult;
                 const float inv_db = 1.0f / db;
                 const uint16_t q0 = magi2_encode_iq2xs_8(xs, inv_db);
                 const uint16_t q1 = magi2_encode_iq2xs_8(xs + 8, inv_db);
                 float loss = 0.0f;
+                float cur_u16[16];
                 for (int half = 0; half < 2; ++half) {
                     const uint16_t q = (half == 0) ? q0 : q1;
                     float g8[8];
@@ -469,8 +473,9 @@ static inline void magi2_quantize_row_iq2_xs(const float * x, magi2_block_iq2_xs
                     const uint32_t s7 = q >> 9;
                     const uint32_t s8 = s7 | ((magi2_popcount7(s7) & 1u) << 7);
                     for (int j = 0; j < 8; ++j) {
-                        const float pred = db * ((s8 & (1u << j)) ? -g8[j] : g8[j]);
-                        const float diff = xs[half * 8 + j] - pred;
+                        const float sg = (s8 & (1u << j)) ? -g8[j] : g8[j];
+                        cur_u16[half * 8 + j] = mult * sg;
+                        const float diff = xs[half * 8 + j] - d_eff * cur_u16[half * 8 + j];
                         loss += diff * diff;
                     }
                 }
@@ -479,6 +484,7 @@ static inline void magi2_quantize_row_iq2_xs(const float * x, magi2_block_iq2_xs
                     best_sc = cand;
                     best_q0 = q0;
                     best_q1 = q1;
+                    memcpy(best_u16, cur_u16, sizeof(best_u16));
                 }
             }
             if ((s & 1) == 0) {
@@ -488,6 +494,18 @@ static inline void magi2_quantize_row_iq2_xs(const float * x, magi2_block_iq2_xs
             }
             y[b].qs[2 * s + 0] = best_q0;
             y[b].qs[2 * s + 1] = best_q1;
+            memcpy(u_vec + s * 16, best_u16, sizeof(best_u16));
+        }
+
+        // Exact analytical least-squares superblock scale d* = (x . u) / (u . u)
+        double sum_xu = 0.0;
+        double sum_uu = 0.0;
+        for (int j = 0; j < 256; ++j) {
+            sum_xu += (double)xb[j] * (double)u_vec[j];
+            sum_uu += (double)u_vec[j] * (double)u_vec[j];
+        }
+        if (sum_uu > 0.0 && sum_xu > 0.0) {
+            y[b].d = magi2_fp32_to_fp16((float)(sum_xu / sum_uu));
         }
     }
 }

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 Compute Shader: O_DIRECT-Streamed IQ2_XS Multi-Head MoE Expert Kernel
+// (16 heads x 256 experts, d_head=512, expert_interm=2048, top_k=8, route_scale=5.16, clamped SwiGLU7).
+// Embeds the full 512-entry 2-bit lattice codebook directly in 1 KiB of shared LDS (< 32 KiB SQC I-cache).
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Packed 16-bit view over O_DIRECT ring slot (each block_iq2_xs = 74 B = 37 uint16_t packed in uint32_t array)
+layout(set = 0, binding = 0) readonly buffer BufExpertU32 { uint exp_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufIn { float x_in[]; };       // Pass 0: [n_assigned, d_head]; Pass 1: [n_assigned, f_exp]
+layout(set = 0, binding = 2) buffer BufOut { float y_out[]; };              // Pass 0: [n_assigned, f_exp]; Pass 1: [S * num_heads * d_head]
+layout(set = 0, binding = 3) readonly buffer BufTokIds { uint tok_ids[]; }; // [n_assigned] target token row in [0..S)
+layout(set = 0, binding = 4) readonly buffer BufProbs { float probs[]; };   // [n_assigned] routed weight (L1-norm * 5.16)
+
+layout(push_constant) uniform Push {
+    uint n_assigned;      // tokens routed to this loaded expert
+    uint head_idx;        // 0..15
+    uint num_heads;       // 16
+    uint d_head;          // 512 (2 IQ2_XS superblocks)
+    uint expert_interm;   // 2048 (8 IQ2_XS superblocks)
+    uint expert_byte_off; // byte offset inside O_DIRECT ring slot (gate_up or down section)
+    uint pass_mode;       // 0 = W_gate_up + clamped SwiGLU7, 1 = weighted W_down scatter-accumulate
+} pc;
+
+// Official 512-entry 16-bit 2-bit lattice codebook packed 2 entries per uint32 (256 uint32 = 1,024 B)
+const uint kgrid_packed256[256] = uint[256](
+    0x00020000u, 0x00080005u, 0x0011000Au, 0x00160014u, 0x00200019u, 0x00250022u, 0x00410028u, 0x00460044u,
+    0x00500049u, 0x00550052u, 0x00610058u, 0x00800064u, 0x00850082u, 0x00910088u, 0x00990094u, 0x010100A0u,
+    0x01060104u, 0x01100109u, 0x01150112u, 0x011A0118u, 0x01240121u, 0x01420140u, 0x01480145u, 0x01540151u,
+    0x01680160u, 0x01840181u, 0x02000190u, 0x02050202u, 0x02110208u, 0x02200214u, 0x02440241u, 0x02550250u,
+    0x028A0280u, 0x04040401u, 0x04090406u, 0x04120410u, 0x04180415u, 0x04240421u, 0x04420440u, 0x04480445u,
+    0x04540451u, 0x04600456u, 0x04840481u, 0x05000490u, 0x05050502u, 0x05110508u, 0x05200514u, 0x05440541u,
+    0x05610550u, 0x06010580u, 0x06100604u, 0x06400626u, 0x06840642u, 0x08020800u, 0x08080805u, 0x0811080Au,
+    0x08200814u, 0x08410825u, 0x08500844u, 0x08800858u, 0x08AA08A0u, 0x09040901u, 0x09400910u, 0x09890981u,
+    0x0A200A00u, 0x0A960A28u, 0x10010AA0u, 0x10061004u, 0x10101009u, 0x10151012u, 0x10211018u, 0x10401024u,
+    0x10451042u, 0x10511048u, 0x10601054u, 0x1081106Au, 0x10901084u, 0x11021100u, 0x11081105u, 0x11141111u,
+    0x11411120u, 0x11501144u, 0x11941180u, 0x12011196u, 0x12061204u, 0x12401210u, 0x14001260u, 0x14051402u,
+    0x14111408u, 0x14201414u, 0x14441441u, 0x14501449u, 0x14801464u, 0x15041501u, 0x15401510u, 0x16141600u,
+    0x18011649u, 0x18101804u, 0x18401812u, 0x18861854u, 0x19051900u, 0x1A511966u, 0x20001AA9u, 0x20052002u,
+    0x200A2008u, 0x20142011u, 0x20412020u, 0x20502044u, 0x20A02080u, 0x21042101u, 0x21402110u, 0x21652148u,
+    0x22222200u, 0x22A82280u, 0x24042401u, 0x24292410u, 0x25002440u, 0x25522541u, 0x26012599u, 0x26A6261Au,
+    0x28082800u, 0x2820280Au, 0x28882855u, 0x296828A2u, 0x2A082990u, 0x2A822A20u, 0x2A8A2A88u, 0x40044001u,
+    0x40094006u, 0x40124010u, 0x40184015u, 0x40244021u, 0x40424040u, 0x40484045u, 0x4051404Au, 0x40604054u,
+    0x40814065u, 0x40904084u, 0x41024100u, 0x41084105u, 0x41144111u, 0x41414120u, 0x41504144u, 0x41854180u,
+    0x420141A2u, 0x42104204u, 0x42294212u, 0x44004240u, 0x44054402u, 0x44114408u, 0x44194414u, 0x44414420u,
+    0x44504444u, 0x44944480u, 0x45044501u, 0x45244510u, 0x459A4540u, 0x460A4600u, 0x46504644u, 0x48044801u,
+    0x48404810u, 0x48544845u, 0x49004862u, 0x49444911u, 0x49694950u, 0x50004A04u, 0x50055002u, 0x50115008u,
+    0x50205014u, 0x50415028u, 0x50505044u, 0x51015080u, 0x51105104u, 0x51405115u, 0x52005142u, 0x52AA5244u,
+    0x54045401u, 0x54215410u, 0x54605440u, 0x54A15481u, 0x55085500u, 0x55885580u, 0x56685621u, 0x580056A1u,
+    0x58415814u, 0x58995850u, 0x5940591Au, 0x5A855942u, 0x60046001u, 0x60406010u, 0x60626054u, 0x60A96086u,
+    0x62246100u, 0x6292624Au, 0x64166400u, 0x65406510u, 0x65A46545u, 0x686A6801u, 0x6A066925u, 0x6A626A54u,
+    0x80028000u, 0x80088005u, 0x80148011u, 0x802A8020u, 0x80448041u, 0x80808050u, 0x80A88082u, 0x810180AAu,
+    0x81068104u, 0x81408110u, 0x81598151u, 0x82208200u, 0x82828280u, 0x82A882A0u, 0x84048401u, 0x84128410u,
+    0x84408415u, 0x84898460u, 0x85448500u, 0x861885A5u, 0x8800866Au, 0x88258808u, 0x8880885Au, 0x88A88882u,
+    0x8A228906u, 0x8A888A80u, 0x8AA88A96u, 0x90049001u, 0x90409010u, 0x90849056u, 0x91229100u, 0x92569164u,
+    0x94009289u, 0x94449405u, 0x94589450u, 0x95909529u, 0x96419592u, 0x98A69851u, 0x9A159949u, 0xA0009A60u,
+    0xA008A002u, 0xA020A00Au, 0xA0A0A02Au, 0xA159A151u, 0xA200A1A6u, 0xA208A202u, 0xA280A22Au, 0xA440A2A0u,
+    0xA665A495u, 0xA80AA698u, 0xA822A820u, 0xA8A0A828u, 0xA904A8A8u, 0xA986A984u, 0xAA2AAA28u, 0xAAAAAA91u
+);
+
+shared uint s_grid[256];
+shared float s_red[64];
+
+uint load_u16_at_byte(uint byte_addr) {
+    const uint w = exp_u32[byte_addr >> 2u];
+    return (byte_addr & 2u) != 0u ? (w >> 16u) : (w & 0xFFFFu);
+}
+
+uint lookup_grid16(uint idx512) {
+    const uint w = s_grid[idx512 >> 1u];
+    return (idx512 & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu);
+}
+
+float wg_sum64(uint tid, float v) {
+    s_red[tid] = v;
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    return s_red[0];
+}
+
+// Each superblock of 256 cols is 74 bytes:
+//   [0..1]   fp16 d
+//   [2..65]  32 x uint16 qs
+//   [66..73] 8 x uint8 scales
+float dot_iq2_row(uint row_byte_base, uint x_base, uint num_blocks, uint tid) {
+    const uint sub16 = tid & 15u;      // 16 groups of 16 elements per 256-col superblock
+    const uint blk_step = tid >> 4u;   // 4 superblocks per 64-lane Wave64 step
+    float acc = 0.0;
+
+    for (uint b = blk_step; b < num_blocks; b += 4u) {
+        const uint blk_off = row_byte_base + b * 74u;
+        const float d = unpackHalf2x16(load_u16_at_byte(blk_off)).x;
+        const uint sc_u16 = load_u16_at_byte(blk_off + 66u + ((sub16 >> 1u) & ~1u));
+        const uint sc_byte = ((sub16 >> 1u) & 1u) != 0u ? (sc_u16 >> 8u) : (sc_u16 & 0xFFu);
+        const uint sc_nib = (sub16 & 1u) != 0u ? ((sc_byte >> 4u) & 0xFu) : (sc_byte & 0xFu);
+        const float db = d * (0.125 + 0.25 * float(sc_nib));
+
+        float sub_sum = 0.0;
+        const uint xb = x_base + b * 256u + sub16 * 16u;
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            const uint qs = load_u16_at_byte(blk_off + 2u + (2u * sub16 + half_i) * 2u);
+            const uint code = lookup_grid16(qs & 511u);
+            const uint s7 = qs >> 9u;
+            const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+            for (uint j = 0u; j < 8u; ++j) {
+                const float gv = float(1u + 2u * ((code >> (2u * j)) & 3u));
+                const float sv = (s8 & (1u << j)) != 0u ? -gv : gv;
+                sub_sum = fma(x_in[xb + half_i * 8u + j], sv, sub_sum);
+            }
+        }
+        acc = fma(db, sub_sum, acc);
+    }
+    return wg_sum64(tid, acc);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 256u; i += 64u) {
+        s_grid[i] = kgrid_packed256[i];
+    }
+    memoryBarrierShared();
+    barrier();
+
+    const uint assign_idx = gl_WorkGroupID.y;
+    const uint out_col = gl_WorkGroupID.x;
+    if (assign_idx >= pc.n_assigned) {
+        return;
+    }
+
+    if (pc.pass_mode == 0u) {
+        // W_gate_up [2 * f, d_head] + clamped SwiGLU7 -> BufOut [n_assigned, f]
+        if (out_col >= pc.expert_interm) {
+            return;
+        }
+        const uint nblk = pc.d_head >> 8u;
+        const uint row_bytes = nblk * 74u;
+        const uint x_base = assign_idx * pc.d_head;
+        float gate = dot_iq2_row(pc.expert_byte_off + out_col * row_bytes, x_base, nblk, tid);
+        float up   = dot_iq2_row(pc.expert_byte_off + (pc.expert_interm + out_col) * row_bytes, x_base, nblk, tid);
+        if (tid == 0u) {
+            gate = min(gate, 7.0);
+            up   = clamp(up, -7.0, 7.0);
+            const float sig = 1.0 / (1.0 + exp(-1.702 * gate));
+            y_out[assign_idx * pc.expert_interm + out_col] = gate * sig * (up + 1.0);
+        }
+    } else {
+        // W_down [d_head, f] weighted accumulate into [S, num_heads, d_head]
+        // Note: tokens routed to the SAME (head, expert) are strictly unique per token,
+        // so scatter-add across distinct tok_ids[assign_idx] has zero write races within an expert dispatch!
+        if (out_col >= pc.d_head) {
+            return;
+        }
+        const uint nblk = pc.expert_interm >> 8u;
+        const uint row_bytes = nblk * 74u;
+        const uint x_base = assign_idx * pc.expert_interm;
+        const float val = dot_iq2_row(pc.expert_byte_off + out_col * row_bytes, x_base, nblk, tid);
+        if (tid == 0u) {
+            const uint tok = tok_ids[assign_idx];
+            const float w = probs[assign_idx];
+            const uint dst_idx = (tok * pc.num_heads + pc.head_idx) * pc.d_head + out_col;
+            y_out[dst_idx] += w * val;
+        }
+    }
+}

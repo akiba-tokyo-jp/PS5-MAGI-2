@@ -75,7 +75,7 @@
     "o_direct_moe_ring_buffers": 2,
     "o_direct_moe_ring_slot_bytes": 67108864,
     "activation_arena_bytes": 536870912,
-    "wire_residual_quant_modes": ["q8_0", "q4_0"],
-    "default_wire_residual_quant": "q4_0"
+    "wire_residual_quant_modes": ["q8_0", "q4_0", "f32"],
+    "default_wire_residual_quant": "q8_0"
   }
 }
