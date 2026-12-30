@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -368,6 +369,7 @@ public:
 
     bool                     is_ready() const noexcept { return info_.initialized; }
     const VulkanDeviceInfo & info() const noexcept { return info_; }
+    const char *             last_error() const noexcept { return last_err_; }
 
     bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out) noexcept {
         free_uma_buffer(out);
@@ -545,14 +547,35 @@ public:
     bool submit_and_wait() noexcept {
         if (!recording_) return true;
         recording_ = false;
-        if (pfn_end_cmd_(cmd_) != VK_SUCCESS) return false;
-        if (pfn_reset_fences_(device_, 1, &fence_) != VK_SUCCESS) return false;
+        VkResult r = pfn_end_cmd_(cmd_);
+        if (r != VK_SUCCESS) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkEndCommandBuffer=%d", static_cast<int>(r));
+            return false;
+        }
+        r = pfn_reset_fences_(device_, 1, &fence_);
+        if (r != VK_SUCCESS) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkResetFences=%d", static_cast<int>(r));
+            return false;
+        }
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
-        if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
-        return pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        r = pfn_queue_submit_(queue_, 1, &si, fence_);
+        if (r != VK_SUCCESS) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkQueueSubmit=%d", static_cast<int>(r));
+            return false;
+        }
+        // Avoid UINT64_MAX -> signed int64_t(-1) overflow on FreeBSD/PS5 winsys; poll in safe 2s windows up to 180s
+        r = VK_TIMEOUT;
+        for (int tries = 0; tries < 90 && r == VK_TIMEOUT; ++tries) {
+            r = pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 2000000000ull);
+        }
+        if (r != VK_SUCCESS) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkWaitForFences=%d", static_cast<int>(r));
+            return false;
+        }
+        return true;
     }
 
 private:
@@ -756,6 +779,7 @@ private:
     VkCommandBuffer                         cmd_                       = VK_NULL_HANDLE;
     VkFence                                 fence_                     = VK_NULL_HANDLE;
     bool                                    recording_                 = false;
+    char                                    last_err_[128]             = {};
     VulkanDeviceInfo                        info_{};
 };
 
@@ -776,6 +800,7 @@ public:
     void shutdown() noexcept {}
     bool is_ready() const noexcept { return false; }
     const VulkanDeviceInfo & info() const noexcept { return info_; }
+    const char * last_error() const noexcept { return ""; }
 private:
     VulkanDeviceInfo info_{};
 };

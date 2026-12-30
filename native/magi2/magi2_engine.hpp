@@ -252,6 +252,7 @@ public:
     const Magi2TrunkHeader &   header() const noexcept { return hdr_; }
     const MemoryBudgetReport & budget() const noexcept { return budget_; }
     const VulkanDeviceInfo &   vulkan_info() const noexcept { return vk_ctx_.info(); }
+    const char *               last_error() const noexcept { return last_err_; }
 
     float * acquire_streams_ptr(std::uint32_t total, std::vector<float> & cpu_fallback) noexcept {
         if (!loaded_ || total == 0u) return nullptr;
@@ -913,8 +914,22 @@ private:
         pca.softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
         if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), T, Hq + 2u * Hkv, 1u, true)) return false;
 
-        pca.pass_mode = 1u;
-        if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), T, Hq, 1u, true)) return false;
+        // Sub-batch Attention Pass 1 in slices of <= 512 query rows so every vkQueueSubmit finishes in < 200 ms on PS5
+        static constexpr std::uint32_t kAttnRowChunk = 512u;
+        if (T <= kAttnRowChunk) {
+            pca.pass_mode = 1u;
+            if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), T, Hq, 1u, true)) return false;
+        } else {
+            if (!vk_ctx_.submit_and_wait()) return false;
+            for (std::uint32_t r0 = 0u; r0 < T; r0 += kAttnRowChunk) {
+                const std::uint32_t r_cnt = std::min(kAttnRowChunk, T - r0);
+                if (!vk_ctx_.begin_batch()) return false;
+                pca.pass_mode = 1u | (r0 << 8u);
+                if (!vk_ctx_.record_dispatch(kPipeAttn, attn_spans, 13u, &pca, sizeof(pca), r_cnt, Hq, 1u, false)) return false;
+                if (!vk_ctx_.submit_and_wait()) return false;
+            }
+            if (!vk_ctx_.begin_batch()) return false;
+        }
 
         if (!record_gpu_linear(*prj_w, nullptr, C, Qsz, T, num_modality, ws_scratch_c_, ws_branch_out_, 0u, true, true)) return false;
         if (!record_gpu_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, ws_branch_out_, true, true)) return false;
@@ -987,10 +1002,16 @@ private:
         const std::size_t lut_slot = is_qtip ? static_cast<std::size_t>(1u + (layer_idx - hdr_.layer_start)) : 0u;
         const BufferSpan lut_span = make_span(gpu_moe_luts_, lut_slot * MAGI2_QTIP_LUTS_BYTES, MAGI2_QTIP_LUTS_BYTES);
 
-        // Batch 1: Attention + mHC.pre(mlp) + Shared Expert + Modality Expert + Split + Zero(heads_out) + 16-Head GPU Router
+        // Batch 1a: Attention block
+        if (!vk_ctx_.begin_batch() ||
+            !record_gpu_attention_block(layer_idx, num_modality, ctx, true) ||
+            !vk_ctx_.submit_and_wait()) {
+            std::snprintf(last_err_, sizeof(last_err_), "moe_attn_L%u:%s", layer_idx, vk_ctx_.last_error());
+            return false;
+        }
+        // Batch 1b: mHC.pre(mlp) + Shared Expert + Modality Expert + Split + 16-Head GPU Router + Zero(heads_out)
         if (!vk_ctx_.begin_batch()) return false;
-        if (!record_gpu_attention_block(layer_idx, num_modality, ctx, true)) return false;
-        if (!record_gpu_mhc(0u, T, C, num_modality, ws_streams_, mhc_m_w, mhc_m_b, ws_branch_in_, true, true)) return false;
+        if (!record_gpu_mhc(0u, T, C, num_modality, ws_streams_, mhc_m_w, mhc_m_b, ws_branch_in_, true, false)) return false;
         if (!record_gpu_mhc(2u, T, C, MAGI2_NUM_MODALITIES, ws_branch_in_, pre_n, nullptr, ws_x_norm_, true, true)) return false;
 
         // Shared expert -> ws_scratch_c_
@@ -1018,7 +1039,10 @@ private:
             split_wg_2d((T * mid + 63u) >> 6u, z_gx, z_gy);
             if (!vk_ctx_.record_dispatch(kPipeMoe, z_spans, 6u, &pcz, sizeof(pcz), z_gx, z_gy, 1u, false)) return false;
         }
-        if (!vk_ctx_.submit_and_wait()) return false;
+        if (!vk_ctx_.submit_and_wait()) {
+            std::snprintf(last_err_, sizeof(last_err_), "moe_pre_L%u:%s", layer_idx, vk_ctx_.last_error());
+            return false;
+        }
 
         // Compute top-K buckets across all 16 heads from GPU router dot-products
         struct HeadPlan {
@@ -1241,7 +1265,11 @@ private:
 
             const bool gpu_ok = vk_ctx_.submit_and_wait();
             if (prefetch_thr.joinable()) prefetch_thr.join();
-            if (!gpu_ok || !next_ok) return false;
+            if (!gpu_ok || !next_ok) {
+                std::snprintf(last_err_, sizeof(last_err_), "moe_H%u_L%u:gpu=%d(%s)_io=%d",
+                              h, layer_idx, gpu_ok ? 1 : 0, vk_ctx_.last_error(), next_ok ? 1 : 0);
+                return false;
+            }
         }
         return true;
     }
@@ -1252,7 +1280,10 @@ private:
     ) noexcept {
         const std::uint32_t T = ctx.total;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
-        if (!ensure_gpu_workspace(T)) return false;
+        if (!ensure_gpu_workspace(T)) {
+            std::snprintf(last_err_, sizeof(last_err_), "ensure_gpu_workspace(T=%u)_failed", T);
+            return false;
+        }
 
         std::memcpy(ws_perm_.ptr,     ctx.perm.data(),       T * sizeof(std::int32_t));
         std::memcpy(ws_inv_perm_.ptr, ctx.inv_perm.data(),   T * sizeof(std::int32_t));
@@ -1275,8 +1306,14 @@ private:
             } else {
                 if (!vk_ctx_.begin_batch() ||
                     !record_gpu_attention_block(l, num_modality, ctx, true) ||
+                    !vk_ctx_.submit_and_wait()) {
+                    std::snprintf(last_err_, sizeof(last_err_), "dense_attn_L%u:%s", l, vk_ctx_.last_error());
+                    return false;
+                }
+                if (!vk_ctx_.begin_batch() ||
                     !record_gpu_dense_mlp_block(l, num_modality, ctx) ||
                     !vk_ctx_.submit_and_wait()) {
+                    std::snprintf(last_err_, sizeof(last_err_), "dense_mlp_L%u:%s", l, vk_ctx_.last_error());
                     return false;
                 }
             }
@@ -2005,6 +2042,7 @@ private:
     BufferSpan                         ws_moe_probs_{};
 #endif
     MemoryBudgetReport                 budget_{};
+    char                               last_err_[192] = {};
     bool                               loaded_ = false;
 };
 

@@ -95,6 +95,9 @@ int create_listen_socket(int port) noexcept {
     if (fd < 0) return -1;
     int one = 1;
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -300,7 +303,8 @@ void handle_http_client(
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
-            "  \"tail_last_compute_us\": %u\n"
+            "  \"tail_last_compute_us\": %u,\n"
+            "  \"last_error\": \"%s\"\n"
             "}\n",
             engine.is_loaded() ? "ok" : "error",
             cfg.role.c_str(),
@@ -315,7 +319,8 @@ void handle_http_client(
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
-            tail_rpc.last_tail_us());
+            tail_rpc.last_tail_us(),
+            engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
         return;
@@ -480,7 +485,8 @@ void handle_http_client(
         }
 
         if (!ok) {
-            send_http_response(client_fd, 500, "Internal Server Error", "text/plain", "loop failed", 11);
+            std::string err = std::string("loop failed: ") + engine.last_error();
+            send_http_response(client_fd, 500, "Internal Server Error", "text/plain", err.c_str(), err.size());
         } else {
             std::vector<float> combined;
             combined.reserve(video.size() + audio.size());
