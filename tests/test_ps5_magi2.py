@@ -113,8 +113,10 @@ def _ref_magi2_forward(cfg: dict, weights: dict[str, list], x_seq: list[list[flo
     moe_cfg = cfg["moe_config"]
     moe_layers = set(moe_cfg["moe_layers"])
 
-    # 1. 4-axis FourierRoPE
-    nb = D // 8
+    # 1. 4-axis FourierRoPE (upstream FourierRope(hidden_size // num_heads_q, use_multimodal_rope=True))
+    rope_dim = (C // Hq) if (Hq > 0 and (C % Hq) == 0 and (C // Hq) <= D) else D
+    nb = rope_dim // 8
+    half_r = 4 * nb
     bands = [1.0 / (10000.0 ** (b / nb)) for b in range(nb)]
     rope_seq = []
     for c in coords_seq:
@@ -129,7 +131,7 @@ def _ref_magi2_forward(cfg: dict, weights: dict[str, list], x_seq: list[list[flo
             for b in bands:
                 sins.append(math.sin(p * b))
                 coss.append(math.cos(p * b))
-        rope_seq.append(sins + coss)
+        rope_seq.append(sins + coss + [0.0] * (D - 2 * half_r))
 
     # 2. PreAdapter + time_features[:, :time_dim]
     hidden_seq = []
@@ -220,7 +222,6 @@ def _ref_magi2_forward(cfg: dict, weights: dict[str, list], x_seq: list[list[flo
         v_seq = [[None] * Hkv for _ in range(total)]
         qnw = weights[f"{pfx}attention.q_norm.weight"]
         knw = weights[f"{pfx}attention.k_norm.weight"]
-        hd2 = D // 2
         for sr in range(total):
             seq_r = perm[sr]
             m = mod_sorted[sr] if nmod > 1 else 0
@@ -229,17 +230,21 @@ def _ref_magi2_forward(cfg: dict, weights: dict[str, list], x_seq: list[list[flo
                 qh = qkv_rows[sr][h * D : (h + 1) * D]
                 inv = 1.0 / math.sqrt(sum(v * v for v in qh) / D + 1e-6)
                 qn = [qh[d] * inv * qnw[m * D + d] for d in range(D)]
-                rot = [_bf16_round(qn[d] * rp[hd2 + d] - qn[hd2 + d] * rp[d]) for d in range(hd2)] + [
-                    _bf16_round(qn[hd2 + d] * rp[hd2 + d] + qn[d] * rp[d]) for d in range(hd2)
-                ]
+                rot = (
+                    [_bf16_round(qn[d] * rp[half_r + d] - qn[half_r + d] * rp[d]) for d in range(half_r)]
+                    + [_bf16_round(qn[half_r + d] * rp[half_r + d] + qn[d] * rp[d]) for d in range(half_r)]
+                    + [_bf16_round(qn[d]) for d in range(2 * half_r, D)]
+                )
                 q_seq[seq_r][h] = rot
             for h in range(Hkv):
                 kh = qkv_rows[sr][(Hq + h) * D : (Hq + h + 1) * D]
                 inv = 1.0 / math.sqrt(sum(v * v for v in kh) / D + 1e-6)
                 kn = [kh[d] * inv * knw[m * D + d] for d in range(D)]
-                rot = [_bf16_round(kn[d] * rp[hd2 + d] - kn[hd2 + d] * rp[d]) for d in range(hd2)] + [
-                    _bf16_round(kn[hd2 + d] * rp[hd2 + d] + kn[d] * rp[d]) for d in range(hd2)
-                ]
+                rot = (
+                    [_bf16_round(kn[d] * rp[half_r + d] - kn[half_r + d] * rp[d]) for d in range(half_r)]
+                    + [_bf16_round(kn[half_r + d] * rp[half_r + d] + kn[d] * rp[d]) for d in range(half_r)]
+                    + [_bf16_round(kn[d]) for d in range(2 * half_r, D)]
+                )
                 k_seq[seq_r][h] = rot
                 v_seq[seq_r][h] = qkv_rows[sr][(Hq + Hkv + h) * D : (Hq + Hkv + h + 1) * D]
 
@@ -384,7 +389,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_spv_") as tmp:
             hdr_path, receipts = builder.compile_wave64_shaders(Path(tmp))
             self.assertTrue(hdr_path.is_file())
-            self.assertEqual(len(receipts), 4)
+            self.assertEqual(len(receipts), len(builder.SHADER_SPECS))
             for rec in receipts:
                 self.assertTrue(rec["under_32k_icache_limit"])
                 self.assertLess(rec["spirv_bytes"], 32768)
@@ -402,12 +407,14 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 (converter.MAGI2_DTYPE_Q4_0, 0.9900),
                 (converter.MAGI2_DTYPE_IQ4_XS, 0.9950),
                 (converter.MAGI2_DTYPE_IQ2_XS, 0.9600),
+                (converter.MAGI2_DTYPE_W4_INT8, 0.9960),
+                (converter.MAGI2_DTYPE_W3A8, 0.9850),
             ):
-                rb = int(lib.magi2_row_bytes(dtype, cols))
-                self.assertGreater(rb, 0)
-                qbuf = (ctypes.c_uint8 * (nrows * rb))()
+                mb = int(lib.magi2_matrix_bytes(dtype, nrows, cols))
+                self.assertGreater(mb, 0)
+                qbuf = (ctypes.c_uint8 * mb)()
                 written = int(lib.magi2_quantize_f32_rows(dtype, src_c, qbuf, nrows, cols))
-                self.assertEqual(written, nrows * rb)
+                self.assertEqual(written, mb)
                 deq = (ctypes.c_float * len(src))()
                 rc = int(lib.magi2_dequantize_rows(dtype, qbuf, deq, nrows, cols))
                 self.assertEqual(rc, 0)
@@ -1016,6 +1023,259 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 cos_gpu_cpu,
                 0.9999,
                 f"Vulkan GPU Wave64 vs CPU parity failed: cos={cos_gpu_cpu:.6f} on device={gpu_health['vulkan_device']}",
+            )
+
+    def test_07_v3_w3a8_unpack_once_and_fp16_flash_parity(self) -> None:
+        """Verify live v3 Vulkan GPU path (W4_INT8 Trunk + W3A8 MoE Unpack-Once + 64x64 FP16 GEMM + Partial-RoPE GQA-4 FP16 FlashAttention + GPU Router Top-K) vs CPU & pure-Python references."""
+        if not Path("/usr/include/vulkan/vulkan.h").is_file():
+            self.skipTest("Vulkan headers not installed on host")
+
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_v3_") as tmp_s:
+            tmp = Path(tmp_s)
+            build_dir = tmp / "build"
+            embedded_hdr, _ = builder.compile_wave64_shaders(build_dir)
+            host_rec = builder.build_host_server(build_dir, embedded_hdr, enable_host_vulkan=True)
+            server_bin = Path(host_rec["binary"])
+            lib = converter.compile_quantizer_lib(build_dir)
+
+            # num_heads_q=4, num_heads_kv=1, head_dim=128, hidden_size=256 => rope_dim = 256/4 = 64 < 128 AND GQA=4 (BM_Q=16)!
+            cfg = {
+                "num_layers": 4,
+                "hidden_size": 256,
+                "head_dim": 128,
+                "num_heads_q": 4,
+                "num_heads_kv": 1,
+                "video_in_channels": 16,
+                "audio_in_channels": 16,
+                "text_in_channels": 256,
+                "intermediate_size": 256,
+                "mm_layers": [0, 3],
+                "mhc_config": {"num_stream": 4},
+                "moe_config": {
+                    "moe_layers": [1, 2],
+                    "num_heads": 2,
+                    "num_experts": 3,
+                    "top_k": 2,
+                    "route_scale": 5.16,
+                    "split_merge_intermediate_size": 512,  # d_head = 256
+                    "expert_intermediate_size": 256,
+                    "shared_expert_intermediate_size": 256,
+                    "modality_specific_expert_intermediate_size": 256,
+                },
+            }
+
+            rng = 246813579
+
+            def rvec(n: int, sc: float = 0.08) -> list[float]:
+                nonlocal rng
+                out = []
+                for _ in range(n):
+                    rng = (1103515245 * rng + 12345) & 0x7FFFFFFF
+                    out.append(((rng / float(0x3FFFFFFF)) - 1.0) * sc)
+                return out
+
+            def rmat(r: int, c: int, sc: float = 0.08) -> list[list[float]]:
+                return [rvec(c, sc) for _ in range(r)]
+
+            def pack_q_and_deq(vals, dt: int, cols: int) -> tuple[bytes, list]:
+                if isinstance(vals[0], list):
+                    nrows = len(vals)
+                    flat = [v for row in vals for v in row]
+                else:
+                    nrows = 1
+                    flat = list(vals)
+                cin = (ctypes.c_float * len(flat))(*flat)
+                mb = int(lib.magi2_matrix_bytes(dt, nrows, cols))
+                qbuf = (ctypes.c_uint8 * mb)()
+                w = int(lib.magi2_quantize_f32_rows(dt, cin, qbuf, nrows, cols))
+                self.assertEqual(w, mb)
+                deq_c = (ctypes.c_float * len(flat))()
+                rc = int(lib.magi2_dequantize_rows(dt, qbuf, deq_c, nrows, cols))
+                self.assertEqual(rc, 0)
+                deq_l = list(deq_c)
+                if isinstance(vals[0], list):
+                    return bytes(qbuf), [deq_l[r * cols : (r + 1) * cols] for r in range(nrows)]
+                return bytes(qbuf), deq_l
+
+            C, W, D, Hq, Hkv = 256, 1024, 128, 4, 1
+            head_t, tail_t = [], []
+            deq_weights: dict[str, list] = {}
+
+            def add_t(lst, name: str, shape: tuple[int, ...], vals, dt: int):
+                raw, deq_s = pack_q_and_deq(vals, dt, shape[-1])
+                deq_weights[name] = deq_s
+                lst.append((name, dt, shape, raw))
+
+            add_t(head_t, "pre_adapter.video_embedder.weight", (W, 16), rmat(W, 16, 0.1), converter.MAGI2_DTYPE_F32)
+            add_t(head_t, "pre_adapter.video_embedder.bias", (W,), rvec(W, 0.04), converter.MAGI2_DTYPE_F32)
+            add_t(head_t, "pre_adapter.audio_embedder.weight", (W, 16), rmat(W, 16, 0.1), converter.MAGI2_DTYPE_F32)
+            add_t(head_t, "pre_adapter.audio_embedder.bias", (W,), rvec(W, 0.04), converter.MAGI2_DTYPE_F32)
+            add_t(head_t, "pre_adapter.text_embedder.weight", (W, 256), rmat(W, 256, 0.07), converter.MAGI2_DTYPE_BF16)
+            add_t(head_t, "pre_adapter.text_embedder.bias", (W,), rvec(W, 0.04), converter.MAGI2_DTYPE_F32)
+
+            add_t(tail_t, "post_adapter.final_linear_video.weight", (16, W), rmat(16, W, 0.06), converter.MAGI2_DTYPE_F32)
+            add_t(tail_t, "post_adapter.final_linear_audio.weight", (16, W), rmat(16, W, 0.06), converter.MAGI2_DTYPE_F32)
+
+            head_dir = tmp / "head_v3"
+            tail_dir = tmp / "tail_v3"
+            head_dir.mkdir()
+            tail_dir.mkdir()
+
+            for l_idx in range(4):
+                tl = head_t if l_idx <= 1 else tail_t
+                rdir = head_dir if l_idx <= 1 else tail_dir
+                nmod = 3 if l_idx in (0, 3) else 1
+                pfx = f"block.layers.{l_idx}."
+
+                add_t(tl, f"{pfx}mhc_attn.proj.weight", (nmod * 24, W), rmat(nmod * 24, W, 0.04), converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}mhc_attn.bias", (24,), rvec(24, 0.05), converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}mhc_mlp.proj.weight", (nmod * 24, W), rmat(nmod * 24, W, 0.04), converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}mhc_mlp.bias", (24,), rvec(24, 0.05), converter.MAGI2_DTYPE_F32)
+
+                add_t(tl, f"{pfx}attention.pre_norm.weight", (nmod * C,), [1.0 + v for v in rvec(nmod * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}attention.linear_g.weight", (nmod * Hq, C), rmat(nmod * Hq, C, 0.08), converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}attention.linear_qkv.weight", (nmod * (Hq + 2 * Hkv) * D, C), rmat(nmod * (Hq + 2 * Hkv) * D, C, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                add_t(tl, f"{pfx}attention.linear_proj.weight", (nmod * C, Hq * D), rmat(nmod * C, Hq * D, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                add_t(tl, f"{pfx}attention.q_norm.weight", (nmod * D,), [1.0 + v for v in rvec(nmod * D, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}attention.k_norm.weight", (nmod * D,), [1.0 + v for v in rvec(nmod * D, 0.1)], converter.MAGI2_DTYPE_F32)
+                add_t(tl, f"{pfx}attention.sinks", (Hq,), rvec(Hq, 0.3), converter.MAGI2_DTYPE_F32)
+
+                if l_idx in (0, 3):
+                    add_t(tl, f"{pfx}mlp.pre_norm.weight", (nmod * C,), [1.0 + v for v in rvec(nmod * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                    add_t(tl, f"{pfx}mlp.gate_up_proj.weight", (nmod * 512, C), rmat(nmod * 512, C, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.down_proj.weight", (nmod * C, 256), rmat(nmod * C, 256, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                else:
+                    add_t(tl, f"{pfx}mlp.pre_norm.weight", (3 * C,), [1.0 + v for v in rvec(3 * C, 0.1)], converter.MAGI2_DTYPE_F32)
+                    add_t(tl, f"{pfx}mlp.split_linear.weight", (512, C), rmat(512, C, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.merge_linear.weight", (C, 512), rmat(C, 512, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.moe_mlp.router.weight", (6, 256), rmat(6, 256, 0.1), converter.MAGI2_DTYPE_F32)
+                    add_t(tl, f"{pfx}mlp.moe_mlp.router.expert_bias", (6,), [0.55 * (i % 3) for i in range(6)], converter.MAGI2_DTYPE_F32)
+                    add_t(tl, f"{pfx}mlp.shared_gate_up_proj.weight", (512, C), rmat(512, C, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.shared_down_proj.weight", (C, 256), rmat(C, 256, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.modality_gate_up_proj.weight", (3 * 512, C), rmat(3 * 512, C, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+                    add_t(tl, f"{pfx}mlp.modality_down_proj.weight", (3 * C, 256), rmat(3 * C, 256, 0.08), converter.MAGI2_DTYPE_W4_INT8)
+
+                    # Pack O_DIRECT W3A8 MoE bundle (6 experts, d_head=256, f_exp=256)
+                    gu_b = 512 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    dn_b = 256 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    stride = (gu_b + dn_b + 4095) & ~4095
+                    base_off = 4096 + 4096
+                    mhdr = struct.pack(
+                        "<8s8I5Q",
+                        b"MG2MOE21",
+                        1,
+                        l_idx,
+                        converter.MAGI2_DTYPE_W3A8,
+                        2,
+                        3,
+                        6,
+                        256,
+                        256,
+                        gu_b,
+                        dn_b,
+                        stride,
+                        base_off,
+                        base_off + 6 * stride,
+                    )
+                    mhdr += b"\x00" * (4096 - len(mhdr))
+                    deq_gu_exps = []
+                    deq_dn_exps = []
+                    cb_gu = b""
+                    cb_dn = b""
+                    exp_records = []
+                    for _ in range(6):
+                        g_planar, g_deq = pack_q_and_deq(rmat(512, 256, 0.08), converter.MAGI2_DTYPE_W3A8, 256)
+                        d_planar, d_deq = pack_q_and_deq(rmat(256, 256, 0.08), converter.MAGI2_DTYPE_W3A8, 256)
+                        cb_gu = g_planar[:32]
+                        cb_dn = d_planar[:32]
+                        g_pay = g_planar[64:]
+                        d_pay = d_planar[64:]
+                        self.assertEqual(len(g_pay), gu_b)
+                        self.assertEqual(len(d_pay), dn_b)
+                        exp_records.append(g_pay + d_pay + b"\x00" * (stride - gu_b - dn_b))
+                        deq_gu_exps.append(g_deq)
+                        deq_dn_exps.append(d_deq)
+                    cb_page = cb_gu + cb_dn + b"\x00" * (4096 - 64)
+                    with (rdir / f"moe_layer_{l_idx:02d}.mg2moe").open("wb") as mf:
+                        mf.write(mhdr + cb_page)
+                        for rec_b in exp_records:
+                            mf.write(rec_b)
+                    deq_weights[f"{pfx}mlp.moe_mlp.W_gate_up"] = deq_gu_exps
+                    deq_weights[f"{pfx}mlp.moe_mlp.W_down"] = deq_dn_exps
+
+            converter.pack_trunk_file(head_dir / "magi2-head.mg2trk", role=converter.MAGI2_ROLE_HEAD, cfg=cfg, layer_start=0, layer_end_inc=1, tensors=head_t, dmd2_fused=True)
+            converter.pack_trunk_file(tail_dir / "magi2-tail.mg2trk", role=converter.MAGI2_ROLE_TAIL, cfg=cfg, layer_start=2, layer_end_inc=3, tensors=tail_t, dmd2_fused=True)
+
+            total, valid = 71, 68
+            base19 = [0, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2, 0, 1, 0, 0, 1, 2, 0, 1]
+            mod_seq = (base19 * 4)[:68] + [2, 2, 2]
+            n_txt = sum(1 for m in mod_seq if m == 2)
+            x_seq = [rvec(64, 0.5) for _ in range(total)]
+            text_rows = [rvec(256, 0.5) for _ in range(n_txt)]
+            coords_seq = [[float(i % 3), float(i % 4), 0.0, 0.0, 4.0, 1.0, 1.0, 4.0, 1.0, 1.0] for i in range(total)]
+            time_seq = [rvec(64, 0.3) if i < valid else [0.0] * 64 for i in range(total)]
+
+            shdr = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, converter.MAGI2_DTYPE_F32, 107, 0)
+            req_body = b"".join(
+                [
+                    shdr,
+                    struct.pack(f"<{total * 64}f", *[v for r in x_seq for v in r]),
+                    struct.pack(f"<{n_txt * 256}f", *[v for r in text_rows for v in r]),
+                    struct.pack(f"<{total * 10}f", *[v for r in coords_seq for v in r]),
+                    struct.pack(f"<{total}i", *mod_seq),
+                    struct.pack(f"<{total * 64}f", *[v for r in time_seq for v in r]),
+                ]
+            )
+
+            def run_pair(use_vulkan: bool) -> tuple[dict, list[float]]:
+                th, tr, hh = _free_tcp_port(), _free_tcp_port(), _free_tcp_port()
+                vk_flag = [] if use_vulkan else ["--no-vulkan"]
+                tp = subprocess.Popen([str(server_bin), "--role", "tail", "--runtime-dir", str(tail_dir), "--http-port", str(th), "--rpc-port", str(tr), *vk_flag], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                hp = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(head_dir), "--http-port", str(hh), "--peer-host", "127.0.0.1", "--peer-port", str(tr), "--wire-quant", "f32", *vk_flag], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    hlth = None
+                    for _ in range(60):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{hh}/health", timeout=0.5) as r:
+                                hlth = json.loads(r.read().decode("utf-8"))
+                            if hlth.get("status") == "ok" and hlth.get("peer_connected"):
+                                break
+                        except Exception:
+                            time.sleep(0.05)
+                    self.assertIsNotNone(hlth)
+                    req = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_step", data=req_body, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        out_b = resp.read()
+                    return hlth, list(struct.unpack(f"<{total * 16}f", out_b))
+                finally:
+                    for p in (hh, th):
+                        try:
+                            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{p}/v1/magi2/shutdown", data=b"", method="POST"), timeout=1.0)
+                        except Exception:
+                            pass
+                    hp.terminate()
+                    tp.terminate()
+                    hp.communicate(timeout=5)
+                    tp.communicate(timeout=5)
+
+            cpu_health, cpu_vel = run_pair(use_vulkan=False)
+            gpu_health, gpu_vel = run_pair(use_vulkan=True)
+            self.assertFalse(cpu_health["vulkan_initialized"])
+            if not gpu_health["vulkan_initialized"]:
+                self.skipTest("No runtime Vulkan ICD available in test environment")
+
+            cos_gpu_cpu = _cosine_similarity(cpu_vel, gpu_vel)
+            self.assertGreater(
+                cos_gpu_cpu,
+                0.9995,
+                f"v3 Vulkan GPU vs CPU parity failed: cos={cos_gpu_cpu:.6f} on device={gpu_health['vulkan_device']}",
+            )
+            ref_vel = [v for r in _ref_magi2_forward(cfg, deq_weights, x_seq, text_rows, coords_seq, mod_seq, time_seq, valid) for v in r]
+            cos_ref_gpu = _cosine_similarity(ref_vel, gpu_vel)
+            self.assertGreater(
+                cos_ref_gpu,
+                0.9995,
+                f"v3 Vulkan GPU vs pure-Python reference parity failed: cos={cos_ref_gpu:.6f}",
             )
 
 

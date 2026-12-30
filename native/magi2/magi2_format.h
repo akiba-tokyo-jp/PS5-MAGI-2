@@ -32,10 +32,14 @@ enum Magi2DType {
     MAGI2_DTYPE_IQ4_XS    = 5,
     MAGI2_DTYPE_IQ2_XS    = 6,
     MAGI2_DTYPE_QTIP_2BIT = 7, // Official QTIP TCQ 2-bit (L=10, S=64, V=2, R=2 + ConvRot-256)
+    MAGI2_DTYPE_W3A8      = 8, // Atomic W3A8 3-bit integer-grid (2+1 bitplanes, FP8 E4M3 group-16, FP32 sc, 8-entry cb + ConvRot-256)
+    MAGI2_DTYPE_W4_INT8   = 9, // v3 Trunk 4-bit integer-grid (4-bit nibbles, FP8 E4M3 group-16, FP32 sc, 16-entry cb + ConvRot-256)
 };
 
-#define MAGI2_QTIP_LUT_FLOATS 2048u // [1024, 2] floats = 8,192 B per matrix (gate_up + down = 16,384 B)
-#define MAGI2_QTIP_LUTS_BYTES 16384u
+#define MAGI2_QTIP_LUT_FLOATS   2048u // [1024, 2] floats = 8,192 B per matrix (gate_up + down = 16,384 B)
+#define MAGI2_QTIP_LUTS_BYTES   16384u
+#define MAGI2_W3A8_CB_PAGE_BYTES 4096u // [gu_cb(8 floats) | dn_cb(8 floats) | zero pad] = 4,096 B page in .mg2moe
+#define MAGI2_PLANAR_CB_BYTES   64u    // 64-byte aligned codebook header at offset 0 of planar W3A8 / W4_INT8 trunk tensors
 
 // Pipeline roles
 enum Magi2PipelineRole {

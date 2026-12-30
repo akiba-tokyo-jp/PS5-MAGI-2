@@ -547,6 +547,190 @@ static inline float magi2_fp8_e4m3_to_fp32(uint8_t b) {
     return sign * ldexpf((float)(8u + man), (int)exp - 10);
 }
 
+// Convert non-negative float [0 .. 448] to nearest IEEE-like FP8 E4M3fn byte (0x00 .. 0x7E; 0x7F is NaN)
+static inline uint8_t magi2_fp32_to_fp8_e4m3(float v) {
+    uint8_t sign = 0u;
+    if (v < 0.0f) {
+        sign = 0x80u;
+        v = -v;
+    }
+    if (!(v > 0.0f)) return sign;
+    if (v >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    uint8_t best = 0u;
+    float best_err = v;
+    for (uint32_t code = 1u; code <= 0x7Eu; ++code) {
+        const float cand = magi2_fp8_e4m3_to_fp32((uint8_t)code);
+        const float err = fabsf(v - cand);
+        if (err < best_err) {
+            best_err = err;
+            best = (uint8_t)code;
+        }
+    }
+    return (uint8_t)(sign | best);
+}
+
+// Gaussian-optimal ConvRot-256 codebooks matching AtomicChat/MAGI-2-W3A8 (8-entry) & LatentFlow W4A8 (16-entry)
+static const float magi2_kcb_w3a8_8[8] = {
+    -0.92397499f, -0.59457201f, -0.33634701f, -0.10914500f,
+     0.10914500f,  0.33634701f,  0.59457201f,  0.92397499f
+};
+
+static const float magi2_kcb_w4_16[16] = {
+    -0.98060203f, -0.79452902f, -0.63816500f, -0.50098598f,
+    -0.37732100f, -0.26318699f, -0.15521000f, -0.05072000f,
+     0.05254100f,  0.15698500f,  0.26528400f,  0.37953299f,
+     0.50263602f,  0.63895297f,  0.79487598f,  0.98067099f
+};
+
+static inline size_t magi2_planar_matrix_bytes(int dtype, int64_t nrows, int64_t cols, int with_cb_hdr) {
+    if (nrows <= 0 || cols <= 0 || (cols % 256) != 0) return 0;
+    const size_t hdr = with_cb_hdr ? 64u : 0u;
+    const size_t r = (size_t)nrows;
+    const size_t k = (size_t)cols;
+    if (dtype == 8 /* MAGI2_DTYPE_W3A8 */) {
+        return hdr + r * ((k * 3u) / 8u + (k / 16u) + 4u);
+    }
+    if (dtype == 9 /* MAGI2_DTYPE_W4_INT8 */) {
+        return hdr + r * ((k / 2u) + (k / 16u) + 4u);
+    }
+    return 0;
+}
+
+static inline int8_t magi2_clamp_i8_rn(float x) {
+    int32_t lv = (int32_t)rintf(x);
+    if (lv < -127) lv = -127;
+    if (lv >  127) lv =  127;
+    return (int8_t)lv;
+}
+
+// Exact W3A8 / W4_INT8 single-row integer-grid unpacker (matches Atomic integer_grid & v3 Unpack-Once shader)
+static inline void magi2_unpack_row_int_grid(
+    int             bits,
+    const uint8_t * q_row,
+    const uint8_t * sr_row,
+    const float *   cb,
+    uint32_t        cols,
+    int8_t *        out_i8
+) {
+    if (bits == 3) {
+        const uint32_t hi_off = cols >> 2u;
+        for (uint32_t j = 0; j < cols; ++j) {
+            const uint32_t lo = (q_row[j >> 2u] >> (2u * (j & 3u))) & 3u;
+            const uint32_t hi = (q_row[hi_off + (j >> 3u)] >> (j & 7u)) & 1u;
+            const float mag = magi2_fp8_e4m3_to_fp32(sr_row[j >> 4u]);
+            out_i8[j] = magi2_clamp_i8_rn(mag * cb[lo | (hi << 2u)]);
+        }
+    } else {
+        for (uint32_t j = 0; j < cols; ++j) {
+            const uint32_t code = (q_row[j >> 1u] >> (4u * (j & 1u))) & 15u;
+            const float mag = magi2_fp8_e4m3_to_fp32(sr_row[j >> 4u]);
+            out_i8[j] = magi2_clamp_i8_rn(mag * cb[code]);
+        }
+    }
+}
+
+// Quantize one ConvRot-256-rotated row [cols] into W3A8 (bits=3) or W4_INT8 (bits=4) planar slices
+static inline void magi2_quantize_rotated_row_int_grid(
+    int           bits,
+    const float * w_rot,
+    uint32_t      cols,
+    const float * cb,
+    uint8_t *     q_row,
+    uint8_t *     sr_row,
+    float *       out_sc
+) {
+    const uint32_t n_codes = (bits == 3) ? 8u : 16u;
+    const float cb_top = fabsf(cb[n_codes - 1u]);
+    const size_t q_bytes = (bits == 3) ? ((size_t)cols * 3u / 8u) : ((size_t)cols / 2u);
+    memset(q_row, 0, q_bytes);
+    memset(sr_row, 0, cols / 16u);
+
+    float amax = 0.0f;
+    for (uint32_t j = 0; j < cols; ++j) {
+        const float a = fabsf(w_rot[j]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax > 0.0f)) {
+        *out_sc = 0.0f;
+        return;
+    }
+
+    // Target max FP8 E4M3 group scale = 128.0 (0x70) so 128.0 * cb_top <= 125.5 <= 127
+    const float sc_init = amax / (128.0f * cb_top);
+    const float inv_sc = 1.0f / sc_init;
+    const uint32_t n_grp = cols >> 4u;
+    const uint32_t hi_off = cols >> 2u;
+
+    double sum_wl = 0.0;
+    double sum_ll = 0.0;
+
+    for (uint32_t g = 0; g < n_grp; ++g) {
+        const float * wg = w_rot + g * 16u;
+        float g_amax = 0.0f;
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const float a = fabsf(wg[k]);
+            if (a > g_amax) g_amax = a;
+        }
+        const float target_sr = fminf(128.0f, (g_amax * inv_sc) / cb_top);
+        const uint8_t est_fp8 = magi2_fp32_to_fp8_e4m3(target_sr);
+        const int c_lo = (est_fp8 > 1u) ? ((int)est_fp8 - 1) : 0;
+        const int c_hi = (est_fp8 < 0x70u) ? ((int)est_fp8 + 1) : 0x70;
+
+        uint8_t best_sr = est_fp8;
+        float best_loss = 1e30f;
+        uint8_t best_codes[16];
+        int8_t best_lvls[16];
+        memset(best_codes, 0, sizeof(best_codes));
+        memset(best_lvls, 0, sizeof(best_lvls));
+
+        for (int cand = c_lo; cand <= c_hi; ++cand) {
+            const float mag = magi2_fp8_e4m3_to_fp32((uint8_t)cand);
+            int8_t cand_tbl[16];
+            for (uint32_t c = 0; c < n_codes; ++c) {
+                cand_tbl[c] = magi2_clamp_i8_rn(mag * cb[c]);
+            }
+            float loss = 0.0f;
+            uint8_t cur_c[16];
+            int8_t cur_l[16];
+            for (uint32_t k = 0; k < 16u; ++k) {
+                const float target_l = wg[k] * inv_sc;
+                uint8_t bc = 0u;
+                float berr = fabsf(target_l - (float)cand_tbl[0]);
+                for (uint32_t c = 1u; c < n_codes; ++c) {
+                    const float err = fabsf(target_l - (float)cand_tbl[c]);
+                    if (err < berr) {
+                        berr = err;
+                        bc = (uint8_t)c;
+                    }
+                }
+                cur_c[k] = bc;
+                cur_l[k] = cand_tbl[bc];
+                loss += berr * berr;
+            }
+            if (loss < best_loss) {
+                best_loss = loss;
+                best_sr = (uint8_t)cand;
+                memcpy(best_codes, cur_c, 16u);
+                memcpy(best_lvls, cur_l, 16u);
+            }
+        }
+        sr_row[g] = best_sr;
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const uint32_t j = g * 16u + k;
+            const uint8_t code = best_codes[k];
+            if (bits == 3) {
+                q_row[j >> 2u] |= (uint8_t)((code & 3u) << (2u * (j & 3u)));
+                q_row[hi_off + (j >> 3u)] |= (uint8_t)(((code >> 2u) & 1u) << (j & 7u));
+            } else {
+                q_row[j >> 1u] |= (uint8_t)((code & 15u) << (4u * (j & 1u)));
+            }
+            sum_wl += (double)wg[k] * (double)best_lvls[k];
+            sum_ll += (double)best_lvls[k] * (double)best_lvls[k];
+        }
+    }
+    *out_sc = (sum_ll > 0.0 && sum_wl > 0.0) ? (float)(sum_wl / sum_ll) : sc_init;
+}
+
 // In-place 4-stage radix-4 ConvRot-256 (_H4^{\otimes 4} / 16) matching rotate_groups(x, 256)
 static inline void magi2_convrot256_inplace(float * x, uint32_t total_floats) {
     const uint32_t nblk = total_floats / 256u;

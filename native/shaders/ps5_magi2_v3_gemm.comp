@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 High-Occupancy v3 Pure GEMM Shader (local_size_x = 256 = 4 Wave64 waves):
+//   Tile: BM = 64 x BN = 64 (or 32 Gate + 32 Up in Fused SwiGLU7), BK = 32
+//   LDS:  8.25 KiB conflict-free float16_t tiles (s_x[32][66] + s_w[32][66]) -> 7-8 workgroups/WGP!
+//   ALU:  FP16 inputs -> FP32 accumulation (native PS5 Oberon v_fma_mix_f32), zero LUT/unpack overhead!
+//   Modes:
+//     0: Trunk / Modality-Grouped Linear (BM=64 x BN=64, INT8_UNPACKED / F32 / BF16 weights)
+//     1: Trunk / Modality-Grouped Fused Clamped SwiGLU7 (BM=64 x 32 Gate + 32 Up -> 32 BF16 outputs)
+//     2: MoE Grouped W_gate_up + Fused Clamped SwiGLU7 (BM=64 x 32 Gate + 32 Up -> contiguous head_interm_bf16)
+//     3: MoE Grouped W_down (BM=64 x BN=64 -> prob-scaled slot_out_f32)
+// Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufWScale { float w_sc[]; };
+layout(set = 0, binding = 2) readonly buffer BufX { uint x_u32[]; };
+layout(set = 0, binding = 3) buffer BufY { uint y_u32[]; };
+layout(set = 0, binding = 4) readonly buffer BufAux { uint aux_u32[]; };
+layout(set = 0, binding = 5) readonly buffer BufModOrProb { uint mp_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint num_rows;
+    uint in_features;
+    uint out_features;
+    uint num_modality;
+    uint weight_dtype;        // 0 = INT8_UNPACKED, 1 = F32, 2 = BF16
+    uint op_mode;             // 0 = Trunk Linear, 1 = Trunk SwiGLU7, 2 = MoE GateUp+SwiGLU7, 3 = MoE Down
+    uint flags;               // bit0: x_bf16, bit1: y_bf16, bit2: has_bias, bit3: bf16_round_f32_out, bits 8..31: head_blocks
+    uint moe_rows_per_expert; // 2*f_exp (mode 2) or d_head (mode 3)
+} pc;
+
+shared float16_t s_x[32][66];
+shared float16_t s_w[32][66];
+
+uint f32_to_bf16_u16(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        b += 0x00007FFFu + ((b >> 16u) & 1u);
+    } else {
+        b |= 0x00400000u;
+    }
+    return b >> 16u;
+}
+
+float round_bf16(float f) {
+    return uintBitsToFloat(f32_to_bf16_u16(f) << 16u);
+}
+
+uint pack_bf16x2(float f0, float f1) {
+    return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
+}
+
+vec4 eval_swiglu7_v4(vec4 g_raw, vec4 u_raw) {
+    const vec4 g = min(g_raw, vec4(7.0));
+    const vec4 u = clamp(u_raw, vec4(-7.0), vec4(7.0));
+    return (g / (vec4(1.0) + exp(-1.702 * g))) * (u + vec4(1.0));
+}
+
+void load_x_tile8(uint tid, uint row0, uint seg_rows, uint x_col_off, uint x_stride, uint k0, bool x_bf16) {
+    const uint xr = tid >> 2u;          // 0..63
+    const uint xk = (tid & 3u) * 8u;    // 0, 8, 16, 24
+    if (xr < seg_rows) {
+        const uint elem_base = (row0 + xr) * x_stride + x_col_off + k0 + xk;
+        if (x_bf16) {
+            const uint u_base = elem_base >> 1u;
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint pk = x_u32[u_base + u];
+                s_x[xk + 2u * u + 0u][xr] = float16_t(uintBitsToFloat(pk << 16u));
+                s_x[xk + 2u * u + 1u][xr] = float16_t(uintBitsToFloat(pk & 0xFFFF0000u));
+            }
+        } else {
+            for (uint u = 0u; u < 8u; ++u) {
+                s_x[xk + u][xr] = float16_t(uintBitsToFloat(x_u32[elem_base + u]));
+            }
+        }
+    } else {
+        for (uint u = 0u; u < 8u; ++u) {
+            s_x[xk + u][xr] = float16_t(0.0);
+        }
+    }
+}
+
+void load_w_tile8(uint tid, uint w_row_idx, bool w_valid, uint k0) {
+    const uint wc = tid >> 2u;          // 0..63
+    const uint wk = (tid & 3u) * 8u;    // 0, 8, 16, 24
+    if (!w_valid) {
+        for (uint u = 0u; u < 8u; ++u) {
+            s_w[wk + u][wc] = float16_t(0.0);
+        }
+        return;
+    }
+    if (pc.weight_dtype == 0u) {
+        const uint u_base = (w_row_idx * pc.in_features + k0 + wk) >> 2u;
+        for (uint h = 0u; h < 2u; ++h) {
+            const int wi = int(w_u32[u_base + h]);
+            for (uint b = 0u; b < 4u; ++b) {
+                s_w[wk + h * 4u + b][wc] = float16_t(bitfieldExtract(wi, int(b << 3u), 8));
+            }
+        }
+    } else if (pc.weight_dtype == 1u) {
+        const uint base = w_row_idx * pc.in_features + k0 + wk;
+        for (uint u = 0u; u < 8u; ++u) {
+            s_w[wk + u][wc] = float16_t(uintBitsToFloat(w_u32[base + u]));
+        }
+    } else {
+        const uint u_base = (w_row_idx * pc.in_features + k0 + wk) >> 1u;
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint pk = w_u32[u_base + u];
+            s_w[wk + 2u * u + 0u][wc] = float16_t(uintBitsToFloat(pk << 16u));
+            s_w[wk + 2u * u + 1u][wc] = float16_t(uintBitsToFloat(pk & 0xFFFF0000u));
+        }
+    }
+}
+
+void run_tile_64(
+    uint tid,
+    uint sr0, uint sr1,
+    uint sc0, uint sc1,
+    uint w_row_base, uint half_rows,
+    uint x_col_off, uint x_stride,
+    bool is_swiglu, bool is_moe_down
+) {
+    const bool x_bf16    = (pc.flags & 1u) != 0u;
+    const bool y_bf16    = (pc.flags & 2u) != 0u;
+    const bool has_bias  = (pc.flags & 4u) != 0u;
+    const bool round_f32 = (pc.flags & 8u) != 0u;
+    const bool is_i8     = (pc.weight_dtype == 0u);
+
+    const uint seg_rows = sr1 - sr0;
+    const uint wc = tid >> 2u; // 0..63
+
+    bool w_valid = false;
+    uint w_row_idx = 0u;
+    if (!is_swiglu) {
+        const uint c = sc0 + wc;
+        w_valid = (c < sc1);
+        w_row_idx = w_row_base + c;
+    } else {
+        const uint c = sc0 + (wc & 31u);
+        w_valid = (c < sc1);
+        w_row_idx = w_row_base + ((wc >= 32u) ? (half_rows + c) : c);
+    }
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    const uint m0 = is_swiglu ? ((tid & 31u) * 2u) : ((tid & 15u) * 4u);
+    const uint n0 = is_swiglu ? ((tid >> 5u) * 4u) : ((tid >> 4u) * 4u);
+
+    for (uint k0 = 0u; k0 < pc.in_features; k0 += 32u) {
+        load_x_tile8(tid, sr0, seg_rows, x_col_off, x_stride, k0, x_bf16);
+        load_w_tile8(tid, w_row_idx, w_valid, k0);
+        memoryBarrierShared();
+        barrier();
+
+        for (uint k = 0u; k < 32u; ++k) {
+            const vec4 rw_lo = vec4(
+                float(s_w[k][n0 + 0u]),
+                float(s_w[k][n0 + 1u]),
+                float(s_w[k][n0 + 2u]),
+                float(s_w[k][n0 + 3u]));
+            const float rx0 = float(s_x[k][m0 + 0u]);
+            const float rx1 = float(s_x[k][m0 + 1u]);
+            if (!is_swiglu) {
+                const float rx2 = float(s_x[k][m0 + 2u]);
+                const float rx3 = float(s_x[k][m0 + 3u]);
+                acc0 = fma(vec4(rx0), rw_lo, acc0);
+                acc1 = fma(vec4(rx1), rw_lo, acc1);
+                acc2 = fma(vec4(rx2), rw_lo, acc2);
+                acc3 = fma(vec4(rx3), rw_lo, acc3);
+            } else {
+                const vec4 rw_hi = vec4(
+                    float(s_w[k][32u + n0 + 0u]),
+                    float(s_w[k][32u + n0 + 1u]),
+                    float(s_w[k][32u + n0 + 2u]),
+                    float(s_w[k][32u + n0 + 3u]));
+                acc0 = fma(vec4(rx0), rw_lo, acc0);
+                acc1 = fma(vec4(rx0), rw_hi, acc1);
+                acc2 = fma(vec4(rx1), rw_lo, acc2);
+                acc3 = fma(vec4(rx1), rw_hi, acc3);
+            }
+        }
+        barrier();
+    }
+
+    vec4 sc_lo = vec4(1.0);
+    vec4 sc_hi = vec4(1.0);
+    vec4 bi_v  = vec4(0.0);
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = sc0 + n0 + j;
+        if (is_i8 && c < sc1) {
+            sc_lo[j] = w_sc[w_row_base + c];
+            if (is_swiglu) sc_hi[j] = w_sc[w_row_base + half_rows + c];
+        }
+        if (has_bias && c < sc1) bi_v[j] = uintBitsToFloat(aux_u32[c]);
+    }
+
+    vec4 out_rows[4];
+    if (!is_swiglu) {
+        out_rows[0] = acc0 * sc_lo + bi_v;
+        out_rows[1] = acc1 * sc_lo + bi_v;
+        out_rows[2] = acc2 * sc_lo + bi_v;
+        out_rows[3] = acc3 * sc_lo + bi_v;
+    } else {
+        out_rows[0] = eval_swiglu7_v4(acc0 * sc_lo, acc1 * sc_hi);
+        out_rows[1] = eval_swiglu7_v4(acc2 * sc_lo, acc3 * sc_hi);
+    }
+
+    const uint n_r = is_swiglu ? 2u : 4u;
+    const uint out_stride = is_swiglu ? half_rows : pc.out_features;
+    const uint c0 = sc0 + n0;
+    for (uint i = 0u; i < n_r; ++i) {
+        const uint r = sr0 + m0 + i;
+        if (r >= sr1) continue;
+        const vec4 rv = out_rows[i];
+        if (y_bf16) {
+            if (c0 + 1u < sc1) y_u32[(r * out_stride + c0) >> 1u] = pack_bf16x2(rv.x, rv.y);
+            if (c0 + 3u < sc1) y_u32[(r * out_stride + c0 + 2u) >> 1u] = pack_bf16x2(rv.z, rv.w);
+        } else {
+            const float pr = is_moe_down ? uintBitsToFloat(mp_u32[r]) : 1.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (c0 + j < sc1) {
+                    float v = rv[j];
+                    if (is_moe_down) v = pr * round_bf16(v);
+                    else if (round_f32) v = round_bf16(v);
+                    y_u32[r * out_stride + c0 + j] = floatBitsToUint(v);
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const bool is_moe = (pc.op_mode >= 2u);
+    const bool is_swiglu = (pc.op_mode == 1u || pc.op_mode == 2u);
+    const uint tile_cols = is_swiglu ? 32u : 64u;
+    const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
+    const uint col0 = gl_WorkGroupID.x * tile_cols;
+    if (col0 >= target_cols) return;
+    const uint col_end = min(col0 + tile_cols, target_cols);
+
+    uint r0 = 0u;
+    uint r_end = 0u;
+    uint active_slot = 0u;
+    if (is_moe) {
+        const uint tile_id = gl_WorkGroupID.y;
+        if (tile_id >= pc.num_rows) return;
+        active_slot = aux_u32[tile_id * 4u + 0u];
+        r0          = aux_u32[tile_id * 4u + 1u];
+        r_end       = r0 + aux_u32[tile_id * 4u + 2u];
+    } else {
+        r0 = gl_WorkGroupID.y * 64u;
+        if (r0 >= pc.num_rows) return;
+        r_end = min(r0 + 64u, pc.num_rows);
+    }
+
+    const uint h_blks = is_moe ? 1u : max(1u, pc.flags >> 8u);
+    const uint x_stride = pc.in_features * h_blks;
+    const uint cols_per_blk = (h_blks > 1u) ? (target_cols / h_blks) : target_cols;
+
+    uint sr0 = r0;
+    while (sr0 < r_end) {
+        const uint mod_id = (!is_moe && pc.num_modality > 1u) ? uint(int(mp_u32[sr0])) : 0u;
+        uint sr1 = sr0 + 1u;
+        if (is_moe || pc.num_modality <= 1u) {
+            sr1 = r_end;
+        } else {
+            while (sr1 < r_end && uint(int(mp_u32[sr1])) == mod_id) ++sr1;
+        }
+
+        const uint w_base = is_moe ? (active_slot * pc.moe_rows_per_expert) : (mod_id * pc.out_features);
+        uint sc0 = col0;
+        while (sc0 < col_end) {
+            const uint hb = (h_blks > 1u) ? (sc0 / cols_per_blk) : 0u;
+            const uint sc1 = (h_blks > 1u) ? min(col_end, (hb + 1u) * cols_per_blk) : col_end;
+            run_tile_64(tid, sr0, sr1, sc0, sc1, w_base, target_cols, hb * pc.in_features, x_stride, is_swiglu, pc.op_mode == 3u);
+            sc0 = sc1;
+        }
+        sr0 = sr1;
+    }
+}

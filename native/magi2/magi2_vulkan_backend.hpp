@@ -33,11 +33,14 @@ namespace magi2 {
 static constexpr const char * kMagi2RadvProfileCacheId = "c9a47e21b6084f3d91e52a70c48b19f6";
 
 enum Magi2PipeId : std::uint32_t {
-    kPipeMhc    = 0, // ps5_magi2_rmsnorm_mhc.comp (7 bindings, 32 B push)
-    kPipeAttn   = 1, // ps5_magi2_rope_sink_gqa.comp (13 bindings, 32 B push)
-    kPipeLinear = 2, // ps5_magi2_swiglu7_iq4.comp (6 bindings, 32 B push)
-    kPipeMoe    = 3, // ps5_magi2_moe_iq2.comp (6 bindings, 32 B push)
-    kPipeCount  = 4,
+    kPipeMhc         = 0, // ps5_magi2_rmsnorm_mhc.comp (7 bindings, 32 B push)
+    kPipeAttn        = 1, // ps5_magi2_rope_sink_gqa.comp (13 bindings, 32 B push)
+    kPipeLinear      = 2, // ps5_magi2_swiglu7_iq4.comp (6 bindings, 32 B push)
+    kPipeMoe         = 3, // ps5_magi2_moe_iq2.comp (6 bindings, 32 B push)
+    kPipeV3UnpackRot = 4, // ps5_magi2_v3_unpack_rot.comp (6 bindings, 32 B push)
+    kPipeV3Gemm      = 5, // ps5_magi2_v3_gemm.comp (6 bindings, 32 B push)
+    kPipeV3Attn      = 6, // ps5_magi2_v3_flash_attn.comp (13 bindings, 32 B push)
+    kPipeCount       = 7,
 };
 
 struct PushMhc {
@@ -84,10 +87,34 @@ struct PushMoe {
     std::uint32_t mode_and_gu_off;
 };
 
+struct PushV3Util {
+    std::uint32_t op_mode;
+    std::uint32_t rows_or_tokens;
+    std::uint32_t cols_or_dim;
+    std::uint32_t param_a;
+    std::uint32_t param_b;
+    std::uint32_t param_c;
+    std::uint32_t param_d;
+    std::uint32_t param_e;
+};
+
+struct PushV3Gemm {
+    std::uint32_t num_rows;
+    std::uint32_t in_features;
+    std::uint32_t out_features;
+    std::uint32_t num_modality;
+    std::uint32_t weight_dtype;
+    std::uint32_t op_mode;
+    std::uint32_t flags;
+    std::uint32_t moe_rows_per_expert;
+};
+
 static_assert(sizeof(PushMhc) == 32, "PushMhc must be 32 bytes");
 static_assert(sizeof(PushAttn) == 32, "PushAttn must be 32 bytes");
 static_assert(sizeof(PushLinear) == 32, "PushLinear must be 32 bytes");
 static_assert(sizeof(PushMoe) == 32, "PushMoe must be 32 bytes");
+static_assert(sizeof(PushV3Util) == 32, "PushV3Util must be 32 bytes");
+static_assert(sizeof(PushV3Gemm) == 32, "PushV3Gemm must be 32 bytes");
 
 struct VulkanDeviceInfo {
     bool          initialized        = false;
@@ -95,6 +122,8 @@ struct VulkanDeviceInfo {
     std::uint32_t queue_family_index = 0;
     bool          non_gfx_compute_q  = false;
     std::uint32_t subgroup_size      = 0;
+    bool          shader_fp16        = false;
+    bool          shader_int8        = false;
 };
 
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
@@ -126,7 +155,7 @@ inline BufferSpan make_span(const UmaBuffer & b, std::size_t off = 0, std::size_
 class Magi2VulkanContext {
 public:
     static constexpr std::uint32_t kMaxSetsPerPipe = 128u;
-    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u};
+    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u};
 
     Magi2VulkanContext() noexcept = default;
     ~Magi2VulkanContext() noexcept { shutdown(); }
@@ -142,7 +171,10 @@ public:
         if (sizeof(kSpvPs5Magi2RmsnormMhc) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2RopeSinkGqa) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2Swiglu7Iq4) >= MAGI2_MAX_SPIRV_BYTES ||
-            sizeof(kSpvPs5Magi2MoeIq2) >= MAGI2_MAX_SPIRV_BYTES) {
+            sizeof(kSpvPs5Magi2MoeIq2) >= MAGI2_MAX_SPIRV_BYTES ||
+            sizeof(kSpvPs5Magi2V3UnpackRot) >= MAGI2_MAX_SPIRV_BYTES ||
+            sizeof(kSpvPs5Magi2V3Gemm) >= MAGI2_MAX_SPIRV_BYTES ||
+            sizeof(kSpvPs5Magi2V3FlashAttn) >= MAGI2_MAX_SPIRV_BYTES) {
             return false;
         }
 
@@ -222,6 +254,25 @@ public:
         }
         info_.queue_family_index = chosen_qf;
 
+        VkPhysicalDeviceVulkan12Features feat12_avail{};
+        feat12_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 feat2{};
+        feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feat2.pNext = &feat12_avail;
+        if (pfn_get_features2_) {
+            pfn_get_features2_(phys_, &feat2);
+        }
+        VkPhysicalDeviceVulkan12Features feat12_en{};
+        feat12_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        if (feat12_avail.shaderFloat16) {
+            feat12_en.shaderFloat16 = VK_TRUE;
+            info_.shader_fp16 = true;
+        }
+        if (feat12_avail.shaderInt8) {
+            feat12_en.shaderInt8 = VK_TRUE;
+            info_.shader_int8 = true;
+        }
+
         const float q_prio = 1.0f;
         VkDeviceQueueCreateInfo dqci{};
         dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -231,6 +282,7 @@ public:
 
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = (info_.shader_fp16 || info_.shader_int8) ? &feat12_en : nullptr;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &dqci;
         if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
@@ -248,15 +300,22 @@ public:
             kSpvPs5Magi2RopeSinkGqa,
             kSpvPs5Magi2Swiglu7Iq4,
             kSpvPs5Magi2MoeIq2,
+            kSpvPs5Magi2V3UnpackRot,
+            kSpvPs5Magi2V3Gemm,
+            kSpvPs5Magi2V3FlashAttn,
         };
         const std::size_t spv_sizes[kPipeCount] = {
             sizeof(kSpvPs5Magi2RmsnormMhc),
             sizeof(kSpvPs5Magi2RopeSinkGqa),
             sizeof(kSpvPs5Magi2Swiglu7Iq4),
             sizeof(kSpvPs5Magi2MoeIq2),
+            sizeof(kSpvPs5Magi2V3UnpackRot),
+            sizeof(kSpvPs5Magi2V3Gemm),
+            sizeof(kSpvPs5Magi2V3FlashAttn),
         };
 
-        for (std::uint32_t p = 0; p < kPipeCount; ++p) {
+        const std::uint32_t v3_first_pipe = info_.shader_fp16 ? kPipeCount : 4u;
+        for (std::uint32_t p = 0; p < v3_first_pipe; ++p) {
             if (!create_shader_module(spv_codes[p], spv_sizes[p], &shaders_[p]) ||
                 !create_compute_pipeline(p, shaders_[p])) {
                 shutdown();
@@ -267,7 +326,7 @@ public:
         // Pre-allocate reusable descriptor pool + sets (zero runtime allocations in denoising loop)
         VkDescriptorPoolSize pool_sz{};
         pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u);
+        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u);
 
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -279,7 +338,7 @@ public:
             return false;
         }
 
-        for (std::uint32_t p = 0; p < kPipeCount; ++p) {
+        for (std::uint32_t p = 0; p < v3_first_pipe; ++p) {
             VkDescriptorSetLayout layouts[kMaxSetsPerPipe];
             for (std::uint32_t i = 0; i < kMaxSetsPerPipe; ++i) layouts[i] = ds_layouts_[p];
             VkDescriptorSetAllocateInfo dsai{};
@@ -602,6 +661,7 @@ private:
         pfn_destroy_instance_ = lookup_inst_proc<PFN_vkDestroyInstance>("vkDestroyInstance");
         pfn_enum_phys_        = lookup_inst_proc<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
         pfn_get_props2_       = lookup_inst_proc<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
+        pfn_get_features2_    = lookup_inst_proc<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
         pfn_get_qf_props_     = lookup_inst_proc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
         pfn_get_mem_props_    = lookup_inst_proc<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties");
         pfn_create_device_    = lookup_inst_proc<PFN_vkCreateDevice>("vkCreateDevice");
@@ -719,6 +779,7 @@ private:
     PFN_vkDestroyInstance                        pfn_destroy_instance_   = nullptr;
     PFN_vkEnumeratePhysicalDevices               pfn_enum_phys_          = nullptr;
     PFN_vkGetPhysicalDeviceProperties2           pfn_get_props2_         = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2             pfn_get_features2_      = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_get_qf_props_       = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties      pfn_get_mem_props_      = nullptr;
     PFN_vkCreateDevice                           pfn_create_device_      = nullptr;

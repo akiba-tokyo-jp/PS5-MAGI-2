@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 High-Throughput v3 Utility & Preprocessing Shader (local_size_x = 256 = 4 Wave64 waves):
+//   op_mode 0: Unpack-Once Trunk W3A8 / W4_INT8 planar matrix -> INT8 (1B/weight) + FP32 row scale (0 LDS)
+//   op_mode 1: Unpack-Once Active MoE Experts W3A8 -> dense INT8 (1B/weight) + FP32 row scale (0 LDS)
+//   op_mode 2: Zero-barrier Wave64 subgroupShuffleXor ConvRot-256 (BF16->BF16 or FP32->BF16, 0 LDS)
+//   op_mode 3: Coalesced 128-bit MoE Pre-Gather (split_rot_bf16 -> contiguous sorted_x_bf16)
+//   op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (slot_out_f32 -> heads_out_bf16)
+//   op_mode 5: 3-Way BF16 Residual Combine (routed_bf16 + round_bf16(shared_bf16 + mod_bf16) -> out_bf16)
+//   op_mode 6: Zero-LDS Wave64 subgroupShuffleXor 16-Head GPU Router Sigmoid + Biased Top-K Selection
+// Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufSrcA { uint src_a[]; };
+layout(set = 0, binding = 1) readonly buffer BufSrcB { uint src_b[]; };
+layout(set = 0, binding = 2) buffer BufDstA { uint dst_a[]; };
+layout(set = 0, binding = 3) buffer BufDstB { float dst_b[]; };
+layout(set = 0, binding = 4) readonly buffer BufAux { uint aux_u32[]; };
+layout(set = 0, binding = 5) readonly buffer BufMod { int mod_sorted[]; };
+
+layout(push_constant) uniform Push {
+    uint op_mode;
+    uint rows_or_tokens;
+    uint cols_or_dim;
+    uint param_a;
+    uint param_b;
+    uint param_c;
+    uint param_d;
+    uint param_e;
+} pc;
+
+uint f32_to_bf16_u16(float f) {
+    uint b = floatBitsToUint(f);
+    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        b += 0x00007FFFu + ((b >> 16u) & 1u);
+    } else {
+        b |= 0x00400000u;
+    }
+    return b >> 16u;
+}
+
+float round_bf16(float f) {
+    return uintBitsToFloat(f32_to_bf16_u16(f) << 16u);
+}
+
+uint pack_bf16x2(float f0, float f1) {
+    return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
+}
+
+float fp8_e4m3_to_f32(uint b) {
+    const uint e = (b >> 3u) & 0xFu;
+    const uint m = b & 0x7u;
+    if (e == 0u) {
+        return (((b & 0x80u) != 0u) ? -1.0 : 1.0) * float(m) * (1.0 / 512.0);
+    }
+    return (e == 15u && m == 7u) ? 0.0 : uintBitsToFloat(((b & 0x80u) << 24u) | ((e + 120u) << 23u) | (m << 20u));
+}
+
+void h4_butterfly(inout float a, inout float b, inout float c, inout float d) {
+    const float ab = a + b;
+    const float cd = c + d;
+    const float u  = a - b;
+    const float v  = c - d;
+    a = ab + v;
+    b = ab - v;
+    c = cd + u;
+    d = cd - u;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg_flat = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint gid = wg_flat * 256u + tid;
+
+    // Unified op_mode 0 (Trunk W3A8 / W4_INT8) & op_mode 1 (Active MoE Experts W3A8) Unpack-Once -> INT8 + FP32 sc
+    if (pc.op_mode <= 1u) {
+        const bool is_moe = (pc.op_mode == 1u);
+        const uint nrows = pc.rows_or_tokens;
+        const uint cols  = pc.cols_or_dim;
+        const uint bits  = pc.param_a;
+        const uint items_per_mat = nrows * (cols >> 3u);
+        const uint active_slot = is_moe ? gl_WorkGroupID.y : 0u;
+        const uint item = is_moe ? (gl_WorkGroupID.x * 256u + tid) : gid;
+        if ((is_moe && active_slot >= pc.param_d) || item >= items_per_mat) return;
+
+        const uint q_base = is_moe ? (aux_u32[active_slot] * pc.param_b + pc.param_e) : 64u;
+        const uint q_bytes = nrows * ((bits == 3u) ? ((cols * 3u) >> 3u) : (cols >> 1u));
+        const uint sr_base = q_base + q_bytes;
+        const uint sc_base = sr_base + nrows * (cols >> 4u);
+
+        const uint j8_per_row = cols >> 3u;
+        const uint row = item / j8_per_row;
+        const uint j8  = item - row * j8_per_row;
+
+        const uint sr_byte = sr_base + row * (cols >> 4u) + (j8 >> 1u);
+        const uint sr_u8 = (src_a[sr_byte >> 2u] >> ((sr_byte & 3u) * 8u)) & 0xFFu;
+        const float scale = fp8_e4m3_to_f32(sr_u8);
+
+        uint lo32 = 0u;
+        uint hi8  = 0u;
+        if (bits == 3u) {
+            const uint row_q0 = q_base + row * ((cols * 3u) >> 3u);
+            const uint lo_byte = row_q0 + j8 * 2u;
+            const uint lo_w = src_a[lo_byte >> 2u];
+            lo32 = ((lo_byte & 2u) != 0u) ? (lo_w >> 16u) : (lo_w & 0xFFFFu);
+            const uint hi_byte = row_q0 + (cols >> 2u) + j8;
+            hi8 = (src_a[hi_byte >> 2u] >> ((hi_byte & 3u) * 8u)) & 0xFFu;
+        } else {
+            const uint q_byte = q_base + row * (cols >> 1u) + j8 * 4u;
+            lo32 = src_a[q_byte >> 2u];
+        }
+
+        uint p0 = 0u;
+        uint p1 = 0u;
+        for (uint b = 0u; b < 8u; ++b) {
+            const uint code = (bits == 3u)
+                ? (((lo32 >> (2u * b)) & 3u) | (((hi8 >> b) & 1u) << 2u))
+                : ((lo32 >> (4u * b)) & 15u);
+            const float cb_v = is_moe ? uintBitsToFloat(src_b[pc.param_c + code]) : uintBitsToFloat(src_a[code]);
+            const uint u8 = uint(clamp(int(roundEven(scale * cb_v)), -127, 127)) & 0xFFu;
+            if (b < 4u) p0 |= (u8 << (8u * b));
+            else        p1 |= (u8 << (8u * (b - 4u)));
+        }
+
+        const uint dst_u32_base = active_slot * items_per_mat * 2u;
+        dst_a[dst_u32_base + item * 2u + 0u] = p0;
+        dst_a[dst_u32_base + item * 2u + 1u] = p1;
+        if (j8 == 0u) {
+            dst_b[active_slot * nrows + row] = uintBitsToFloat(src_a[(sc_base >> 2u) + row]);
+        }
+        return;
+    }
+
+    // op_mode 2: Wave64 subgroupShuffleXor ConvRot-256 (16 lanes per 256-element group, 0 LDS, 0 barriers!)
+    if (pc.op_mode == 2u) {
+        const uint group = gid >> 4u;
+        if (group >= pc.rows_or_tokens) return;
+        const uint lane = gid & 15u;
+        const bool src_is_f32 = (pc.cols_or_dim == 1u);
+
+        float reg[4][4];
+        for (uint i = 0u; i < 4u; ++i) {
+            if (src_is_f32) {
+                const uint off = group * 256u + lane * 4u + i * 64u;
+                reg[i][0] = uintBitsToFloat(src_a[off + 0u]);
+                reg[i][1] = uintBitsToFloat(src_a[off + 1u]);
+                reg[i][2] = uintBitsToFloat(src_a[off + 2u]);
+                reg[i][3] = uintBitsToFloat(src_a[off + 3u]);
+            } else {
+                const uint off = group * 128u + lane * 2u + i * 32u;
+                const uint w0 = src_a[off + 0u];
+                const uint w1 = src_a[off + 1u];
+                reg[i][0] = uintBitsToFloat(w0 << 16u);
+                reg[i][1] = uintBitsToFloat(w0 & 0xFFFF0000u);
+                reg[i][2] = uintBitsToFloat(w1 << 16u);
+                reg[i][3] = uintBitsToFloat(w1 & 0xFFFF0000u);
+            }
+            h4_butterfly(reg[i][0], reg[i][1], reg[i][2], reg[i][3]);
+        }
+
+        for (uint dist = 1u; dist <= 4u; dist <<= 2u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    const float v = reg[i][j];
+                    const float peer = subgroupShuffleXor(v, dist);
+                    reg[i][j] = (v + peer) + subgroupShuffleXor(v - peer, dist << 1u);
+                }
+            }
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+            h4_butterfly(reg[0][j], reg[1][j], reg[2][j], reg[3][j]);
+        }
+
+        const uint dst_u2 = group * 128u + lane * 2u;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint off = dst_u2 + i * 32u;
+            dst_a[off + 0u] = pack_bf16x2(reg[i][0] * 0.0625, reg[i][1] * 0.0625);
+            dst_a[off + 1u] = pack_bf16x2(reg[i][2] * 0.0625, reg[i][3] * 0.0625);
+        }
+        return;
+    }
+
+    // op_mode 3: Coalesced 128-bit MoE Pre-Gather (split_rot_bf16 -> sorted_x_bf16)
+    if (pc.op_mode == 3u) {
+        const uint d_head = pc.cols_or_dim;
+        const uint u4_per_row = d_head >> 3u;
+        if (gid >= pc.rows_or_tokens * u4_per_row) return;
+
+        const uint a_idx = gid / u4_per_row;
+        const uint c_u4  = gid - a_idx * u4_per_row;
+        const uint tok   = src_b[pc.param_e + a_idx];
+        const uint src_off = (((tok * pc.param_b + pc.param_a) * d_head) >> 1u) + c_u4 * 4u;
+        const uint dst_off = a_idx * (d_head >> 1u) + c_u4 * 4u;
+        for (uint u = 0u; u < 4u; ++u) dst_a[dst_off + u] = src_a[src_off + u];
+        return;
+    }
+
+    // op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (slot_out_f32 -> heads_out_bf16)
+    if (pc.op_mode == 4u) {
+        const uint d_head = pc.cols_or_dim;
+        const uint pairs_per_row = d_head >> 1u;
+        if (gid >= pc.rows_or_tokens * pairs_per_row) return;
+
+        const uint s = gid / pairs_per_row;
+        const uint p = gid - s * pairs_per_row;
+        const uint c0 = 2u * p;
+        const uint top_k = pc.param_e;
+        float sum0 = 0.0;
+        float sum1 = 0.0;
+        const uint sb = s * top_k;
+        for (uint k = 0u; k < top_k; ++k) {
+            const uint base = src_b[sb + k] * d_head + c0;
+            sum0 += uintBitsToFloat(src_a[base + 0u]);
+            sum1 += uintBitsToFloat(src_a[base + 1u]);
+        }
+        dst_a[((s * pc.param_b + pc.param_a) * pairs_per_row) + p] = pack_bf16x2(sum0, sum1);
+        return;
+    }
+
+    // op_mode 5: 3-Way BF16 Residual Combine (routed_bf16 + round_bf16(shared_bf16 + mod_bf16) -> out_bf16)
+    if (pc.op_mode == 5u) {
+        if (gid >= pc.rows_or_tokens) return;
+        const uint r_pk = src_a[gid];
+        const uint s_pk = src_b[gid];
+        const uint m_pk = aux_u32[gid];
+        const float sm0 = round_bf16(uintBitsToFloat(s_pk << 16u) + uintBitsToFloat(m_pk << 16u));
+        const float sm1 = round_bf16(uintBitsToFloat(s_pk & 0xFFFF0000u) + uintBitsToFloat(m_pk & 0xFFFF0000u));
+        dst_a[gid] = pack_bf16x2(uintBitsToFloat(r_pk << 16u) + sm0, uintBitsToFloat(r_pk & 0xFFFF0000u) + sm1);
+        return;
+    }
+
+    // op_mode 6: Zero-LDS Wave64 subgroupShuffleXor GPU Router Top-K (16 lanes per (token, head) pair)
+    if (pc.op_mode == 6u) {
+        const uint T = pc.rows_or_tokens;
+        const uint E = pc.cols_or_dim;
+        const uint H = pc.param_a;
+        const uint K = pc.param_b;
+        const uint pair_id = gid >> 4u;
+        if (pair_id >= T * H) return;
+
+        const uint lane = gid & 15u;
+        const uint sg_base = gl_SubgroupInvocationID & ~15u;
+        const uint s = pair_id / H;
+        const uint h = pair_id - s * H;
+        const uint row_off = s * (H * E) + h * E;
+        const uint bias_off = h * E;
+
+        uint used_mask = 0u;
+        uint chosen_e = 0u;
+        float chosen_r = 0.0;
+        float l1 = 0.0;
+
+        for (uint k = 0u; k < K; ++k) {
+            float best_b = -1.0e30;
+            float best_r = 0.0;
+            uint  best_e = 0xFFFFFFFFu;
+            uint  best_q = 0u;
+            for (uint q = 0u; q < 16u; ++q) {
+                const uint e = lane + q * 16u;
+                if (e < E && (used_mask & (1u << q)) == 0u) {
+                    const float sc = 1.0 / (1.0 + exp(-uintBitsToFloat(src_a[row_off + e])));
+                    const float bv = sc + uintBitsToFloat(src_b[bias_off + e]);
+                    if (bv > best_b || (bv == best_b && e < best_e)) {
+                        best_b = bv;
+                        best_r = sc;
+                        best_e = e;
+                        best_q = q;
+                    }
+                }
+            }
+
+            float win_b = best_b;
+            uint  win_e = best_e;
+            for (uint d = 1u; d <= 8u; d <<= 1u) {
+                const float pb = subgroupShuffleXor(win_b, d);
+                const uint  pe = subgroupShuffleXor(win_e, d);
+                if (pb > win_b || (pb == win_b && pe < win_e)) {
+                    win_b = pb;
+                    win_e = pe;
+                }
+            }
+
+            if (win_e == best_e) {
+                used_mask |= (1u << best_q);
+            }
+            const float win_raw = subgroupShuffle(best_r, sg_base | (win_e & 15u));
+            l1 += win_raw;
+            if (lane == k) {
+                chosen_e = win_e;
+                chosen_r = win_raw;
+            }
+        }
+
+        if (lane < K) {
+            const uint out_idx = pair_id * K + lane;
+            dst_a[out_idx] = chosen_e;
+            dst_b[out_idx] = chosen_r * (uintBitsToFloat(pc.param_d) / max(l1, 1.0e-12));
+        }
+    }
+}

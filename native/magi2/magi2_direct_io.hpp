@@ -5,12 +5,14 @@
 
 #include "magi2_format.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,6 +133,42 @@ inline bool pread_exact(int fd, void * dst, std::size_t nbytes, std::uint64_t of
     return true;
 }
 
+// 4-thread parallel 4 MiB chunked O_DIRECT pread (Queue Depth 4 for PS5 PCIe 4.0 NVMe saturation)
+inline bool pread_parallel_4m(int fd, void * dst, std::size_t nbytes, std::uint64_t offset) noexcept {
+    static constexpr std::size_t kChunkBytes = 4ull << 20; // 4 MiB = 1024 x 4096 B O_DIRECT pages
+    if (nbytes < (16ull << 20) || (nbytes % MAGI2_O_DIRECT_ALIGN) != 0u || (offset % MAGI2_O_DIRECT_ALIGN) != 0u) {
+        return pread_exact(fd, dst, nbytes, offset);
+    }
+    auto * out = static_cast<std::uint8_t *>(dst);
+    const std::size_t num_chunks = (nbytes + kChunkBytes - 1u) / kChunkBytes;
+    std::atomic<std::size_t> next_idx{0};
+    std::atomic<bool> ok{true};
+
+    auto worker = [&]() {
+        for (;;) {
+            const std::size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= num_chunks || !ok.load(std::memory_order_relaxed)) return;
+            const std::size_t pos = idx * kChunkBytes;
+            const std::size_t len = ((pos + kChunkBytes) <= nbytes) ? kChunkBytes : (nbytes - pos);
+            if (!pread_exact(fd, out + pos, len, offset + pos)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    std::thread pool[3];
+    const std::size_t n_helpers = (num_chunks >= 4u) ? 3u : (num_chunks - 1u);
+    for (std::size_t i = 0; i < n_helpers; ++i) {
+        pool[i] = std::thread(worker);
+    }
+    worker();
+    for (std::size_t i = 0; i < n_helpers; ++i) {
+        if (pool[i].joinable()) pool[i].join();
+    }
+    return ok.load(std::memory_order_relaxed);
+}
+
 // Per-layer 4096-aligned O_DIRECT MoE bundle reader ("MG2MOE21")
 class DirectMoeBundleReader {
 public:
@@ -193,6 +231,13 @@ public:
                 close();
                 return false;
             }
+        } else if (hdr_.dtype == MAGI2_DTYPE_W3A8) {
+            if (hdr_.experts_base_offset < MAGI2_O_DIRECT_ALIGN + MAGI2_W3A8_CB_PAGE_BYTES ||
+                !qtip_luts_.allocate(MAGI2_W3A8_CB_PAGE_BYTES, MAGI2_O_DIRECT_ALIGN) ||
+                !pread_exact(fd_, qtip_luts_.data(), MAGI2_W3A8_CB_PAGE_BYTES, MAGI2_O_DIRECT_ALIGN)) {
+                close();
+                return false;
+            }
         }
         return true;
     }
@@ -215,7 +260,7 @@ public:
         if (dst_cap < total_bytes) return false;
         const std::uint64_t off = hdr_.experts_base_offset +
                                   static_cast<std::uint64_t>(first_expert) * hdr_.expert_stride_bytes;
-        return pread_exact(fd_, dst, total_bytes, off);
+        return pread_parallel_4m(fd_, dst, total_bytes, off);
     }
 
     // Stream 1 or more contiguous experts [first_expert .. first_expert + count - 1] in a single 4K-aligned pread
@@ -235,6 +280,11 @@ public:
     const Magi2MoeBundleHeader & header() const noexcept { return hdr_; }
     const float *                qtip_luts() const noexcept {
         return qtip_luts_.size() >= MAGI2_QTIP_LUTS_BYTES
+                   ? reinterpret_cast<const float *>(qtip_luts_.data())
+                   : nullptr;
+    }
+    const float *                w3a8_codebooks() const noexcept {
+        return (hdr_.dtype == MAGI2_DTYPE_W3A8 && qtip_luts_.size() >= 64u)
                    ? reinterpret_cast<const float *>(qtip_luts_.data())
                    : nullptr;
     }

@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 USER_AGENT = "PS5-MAGI-2-Downloader/1.0"
@@ -67,6 +71,23 @@ TIER0_AND_1_ASSETS: list[tuple[str, str, str]] = [
 
 
 def build_asset_plan(moe_source: str) -> list[tuple[str, str, str]]:
+    if moe_source == "w3a8":
+        plan: list[tuple[str, str, str]] = [
+            ("AtomicChat/MAGI-2-W3A8", "config.json", "dit/magi2_w3a8/config.json"),
+            ("AtomicChat/MAGI-2-W3A8", "quantization.json", "dit/magi2_w3a8/quantization.json"),
+            ("AtomicChat/MAGI-2-W3A8", "model.safetensors.index.json", "dit/magi2_w3a8/model.safetensors.index.json"),
+            ("AtomicChat/MAGI-2-W3A8", "audio_latent_stats.safetensors", "dit/magi2_w3a8/audio_latent_stats.safetensors"),
+            ("AtomicChat/MAGI-2-W3A8", "SHA256SUMS", "dit/magi2_w3a8/SHA256SUMS"),
+            ("AtomicChat/MAGI-2-W3A8", "LICENSE", "dit/magi2_w3a8/LICENSE"),
+            ("AtomicChat/MAGI-2-W3A8", "NOTICE", "dit/magi2_w3a8/NOTICE"),
+        ]
+        # Order small shards (00001, 00002, 00003, 00040, 00041) first for rapid smoke/trunk testing, then MoE 00004..00039
+        shard_order = [1, 2, 3, 40, 41] + list(range(4, 40))
+        for shard_idx in shard_order:
+            name = f"model-{shard_idx:05d}-of-00041.safetensors"
+            plan.append(("AtomicChat/MAGI-2-W3A8", name, f"dit/magi2_w3a8/{name}"))
+        return plan
+
     plan = list(TIER0_AND_1_ASSETS)
     if moe_source == "qtip":
         # Recommended 137.3 GB 38-shard official QTIP TCQ 2-bit (includes all 40-layer non-MoE + 36-layer 2-bit MoE)
@@ -215,42 +236,114 @@ def download_one(
         fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             os.ftruncate(fd, remote_bytes)
-            ranges: list[tuple[int, int, int]] = []
+            work_q: queue.Queue[tuple[int, int, int]] = queue.Queue()
             idx = 0
             for pos in range(0, remote_bytes, chunk_bytes):
                 end_inc = min(remote_bytes - 1, pos + chunk_bytes - 1)
                 if idx not in completed_chunks:
-                    ranges.append((idx, pos, end_inc))
+                    work_q.put((idx, pos, end_inc))
                 idx += 1
             total_chunks = idx
             done_bytes = sum(
                 min(remote_bytes, (i + 1) * chunk_bytes) - i * chunk_bytes for i in completed_chunks
             )
-            last_log = time.monotonic()
+            parsed = urllib.parse.urlsplit(final_url)
+            path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            use_https = parsed.scheme == "https"
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = {
-                    pool.submit(_download_chunk, final_url, fd, s, e, token): (ci, e - s + 1)
-                    for ci, s, e in ranges
-                }
-                for fut in as_completed(futs):
-                    ci, sz = futs[fut]
-                    fut.result()
-                    completed_chunks.add(ci)
-                    done_bytes += sz
-                    now = time.monotonic()
-                    if now - last_log >= 5.0 or len(completed_chunks) == total_chunks:
-                        elapsed = max(0.001, now - t0)
-                        mbps = (done_bytes / 1e6) / elapsed
-                        pct = 100.0 * done_bytes / max(1, remote_bytes)
-                        print(
-                            f"  ... {dest_path.name}: {pct:5.1f}% ({done_bytes / 1e9:.2f}/{remote_bytes / 1e9:.2f} GB, ~{mbps:.1f} MB/s)",
-                            flush=True,
-                        )
-                        state_path.write_text(
-                            json.dumps({"done": sorted(completed_chunks)}) + "\n", encoding="utf-8"
-                        )
-                        last_log = now
+            res_q: queue.Queue[tuple[int, int, BaseException | None]] = queue.Queue()
+
+            def _persistent_worker() -> None:
+                conn: http.client.HTTPConnection | None = None
+                try:
+                    while True:
+                        try:
+                            ci, s, e = work_q.get_nowait()
+                        except queue.Empty:
+                            return
+                        expected = e - s + 1
+                        written = 0
+                        err: BaseException | None = None
+                        for attempt in range(6):
+                            cur_s = s + written
+                            if cur_s > e:
+                                err = None
+                                break
+                            hdrs = {
+                                "User-Agent": USER_AGENT,
+                                "Range": f"bytes={cur_s}-{e}",
+                                "Connection": "keep-alive",
+                            }
+                            if token:
+                                hdrs["Authorization"] = f"Bearer {token}"
+                            try:
+                                if conn is None:
+                                    conn = (
+                                        http.client.HTTPSConnection(parsed.netloc, timeout=60)
+                                        if use_https
+                                        else http.client.HTTPConnection(parsed.netloc, timeout=60)
+                                    )
+                                conn.request("GET", path_q, headers=hdrs)
+                                resp = conn.getresponse()
+                                if resp.status not in (200, 206):
+                                    body_preview = resp.read(256)
+                                    raise RuntimeError(f"HTTP {resp.status}: {body_preview!r}")
+                                while cur_s <= e:
+                                    buf = resp.read(1 << 20)
+                                    if not buf:
+                                        break
+                                    os.pwrite(fd, buf, cur_s)
+                                    cur_s += len(buf)
+                                    written += len(buf)
+                                if written == expected:
+                                    err = None
+                                    break
+                                raise RuntimeError(f"Short read {written}/{expected}")
+                            except BaseException as exc:
+                                err = exc
+                                if conn is not None:
+                                    try:
+                                        conn.close()
+                                    except Exception:
+                                        pass
+                                    conn = None
+                                if attempt < 5:
+                                    time.sleep(min(8.0, 0.75 * (2**attempt)))
+                        res_q.put((ci, expected, err))
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            remaining = work_q.qsize()
+            last_log = time.monotonic()
+            if remaining > 0:
+                n_workers = min(workers, remaining)
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    worker_futs = [pool.submit(_persistent_worker) for _ in range(n_workers)]
+                    for _ in range(remaining):
+                        ci, sz, err = res_q.get()
+                        if err is not None:
+                            raise RuntimeError(f"Chunk {ci} failed for {dest_path.name}: {err}") from err
+                        completed_chunks.add(ci)
+                        done_bytes += sz
+                        now = time.monotonic()
+                        if now - last_log >= 10.0 or len(completed_chunks) == total_chunks:
+                            elapsed = max(0.001, now - t0)
+                            mbps = (done_bytes / 1e6) / elapsed
+                            pct = 100.0 * done_bytes / max(1, remote_bytes)
+                            print(
+                                f"  ... {dest_path.name}: {pct:5.1f}% ({done_bytes / 1e9:.2f}/{remote_bytes / 1e9:.2f} GB, ~{mbps:.1f} MB/s)",
+                                flush=True,
+                            )
+                            state_path.write_text(
+                                json.dumps({"done": sorted(completed_chunks)}) + "\n", encoding="utf-8"
+                            )
+                            last_log = now
+                    for wf in worker_futs:
+                        wf.result()
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -287,11 +380,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--moe-source",
-        choices=("qtip", "w4a8", "bf16", "none"),
+        choices=("qtip", "w3a8", "w4a8", "bf16", "none"),
         default="qtip",
-        help="MoE expert shard source: qtip (137.3 GB recommended QTIP TCQ 2-bit) | w4a8 (271.6 GB) | bf16 (954 GB) | none",
+        help="MoE expert shard source: qtip (137.3 GB) | w3a8 (214.7 GB AtomicChat/MAGI-2-W3A8) | w4a8 (271.6 GB) | bf16 (954 GB) | none",
     )
     parser.add_argument("--workers", type=int, default=16, help="Parallel HTTP Range connections per file")
+    parser.add_argument("--file-parallel", type=int, default=1, help="Number of files to download concurrently")
     parser.add_argument("--chunk-mb", type=int, default=32, help="Chunk size in MiB")
     args = parser.parse_args()
 
@@ -303,24 +397,64 @@ def main() -> None:
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     plan = build_asset_plan(args.moe_source)
     out_dir.mkdir(parents=True, exist_ok=True)
-    summary = []
-    for idx, (repo, rpath, lrel) in enumerate(plan, start=1):
-        print(f"=== [{idx}/{len(plan)}] {repo}/{rpath} ===", flush=True)
-        rec = download_one(
-            repo,
-            rpath,
-            out_dir / lrel,
-            workers=args.workers,
-            chunk_mb=args.chunk_mb,
-            token=token,
-        )
-        summary.append(rec)
+    summary: list[dict] = []
+    if args.file_parallel <= 1:
+        for idx, (repo, rpath, lrel) in enumerate(plan, start=1):
+            print(f"=== [{idx}/{len(plan)}] {repo}/{rpath} ===", flush=True)
+            rec = download_one(
+                repo,
+                rpath,
+                out_dir / lrel,
+                workers=args.workers,
+                chunk_mb=args.chunk_mb,
+                token=token,
+            )
+            summary.append(rec)
+    else:
+        ordered_recs: dict[int, dict] = {}
+        with ThreadPoolExecutor(max_workers=args.file_parallel) as fpool:
+            ffuts = {
+                fpool.submit(
+                    download_one,
+                    repo,
+                    rpath,
+                    out_dir / lrel,
+                    workers=args.workers,
+                    chunk_mb=args.chunk_mb,
+                    token=token,
+                ): idx
+                for idx, (repo, rpath, lrel) in enumerate(plan)
+            }
+            for ff in as_completed(ffuts):
+                ordered_recs[ffuts[ff]] = ff.result()
+        summary = [ordered_recs[i] for i in range(len(plan))]
 
-    manifest = out_dir / "download-receipt.json"
+    manifest = out_dir / f"download-receipt-{args.moe_source}.json"
     manifest.write_text(
         json.dumps({"moe_source": args.moe_source, "files": summary}, indent=2) + "\n",
         encoding="utf-8",
     )
+    if args.moe_source == "w3a8":
+        sha_file = out_dir / "dit/magi2_w3a8/SHA256SUMS"
+        if sha_file.is_file():
+            print("[VERIFY] Checking SHA256SUMS for AtomicChat/MAGI-2-W3A8...", flush=True)
+            for line in sha_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                exp_sha, fname = line.split(None, 1)
+                fname = fname.lstrip("*")
+                fpath = sha_file.parent / fname
+                h = hashlib.sha256()
+                with fpath.open("rb") as f:
+                    while True:
+                        blk = f.read(8 << 20)
+                        if not blk:
+                            break
+                        h.update(blk)
+                if h.hexdigest().lower() != exp_sha.lower():
+                    raise RuntimeError(f"SHA256 mismatch for {fname}: {h.hexdigest()} != {exp_sha}")
+            print("[VERIFY] All 41 shards + metadata passed SHA256SUMS!", flush=True)
     print(f"ALL DOWNLOADS COMPLETE -> {manifest}", flush=True)
 
 

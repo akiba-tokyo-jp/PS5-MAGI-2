@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 Wave64 Compute Shader: 4-Stream Manifold-Constrained HyperConnection (mHC)
-// (unscaled RMSNorm over 4*hidden, Sinkhorn-20 4x4 doubly-stochastic mixing, pre/post stream mix)
-// + Modality-Sorted RMSNorm (< 32 KiB SQC I-cache).
+// (unscaled RMSNorm over 4*hidden, 3-pass batched 24-logit projection, Sinkhorn-20 4x4 mixing, pre/post stream mix)
+// + Modality-Sorted RMSNorm, supporting BOTH FP32 and 16-bit packed BF16 branch buffers (< 32 KiB SQC I-cache).
 #version 450
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) buffer BufStreams { float streams[]; };        // [T, 4 * C] (mHC) or [T, C] (mode 2 input)
-layout(set = 0, binding = 1) readonly buffer BufWeight { float weight[]; }; // mHC proj [G*24, 4*C] or RMSNorm weight [G*C]
-layout(set = 0, binding = 2) readonly buffer BufBias { float bias[]; };     // mHC bias [24]
-layout(set = 0, binding = 3) buffer BufBranch { float branch_buf[]; };      // mHC.pre out [T, C] / mHC.post in [T, C] / mode 2 out [T, C]
-layout(set = 0, binding = 4) buffer BufHPost { float h_post_buf[]; };       // [T, 4]
-layout(set = 0, binding = 5) buffer BufHRes { float h_res_buf[]; };         // [T, 16]
-layout(set = 0, binding = 6) readonly buffer BufMod { int modality[]; };    // [T] sorted modality IDs (0, 1, 2)
+layout(set = 0, binding = 0) buffer BufStreams { uint streams_u32[]; };      // [T, 4*C] FP32 (mHC) or [T, C] FP32/BF16 (mode 2)
+layout(set = 0, binding = 1) readonly buffer BufWeight { float weight[]; };  // mHC proj [G*24, 4*C] or RMSNorm weight [G*C]
+layout(set = 0, binding = 2) readonly buffer BufBias { float bias[]; };      // mHC bias [24]
+layout(set = 0, binding = 3) buffer BufBranch { uint branch_u32[]; };        // mHC.pre out / mHC.post in / mode 2 out (FP32 or packed BF16)
+layout(set = 0, binding = 4) buffer BufHPost { float h_post_buf[]; };        // [T, 4]
+layout(set = 0, binding = 5) buffer BufHRes { float h_res_buf[]; };          // [T, 16]
+layout(set = 0, binding = 6) readonly buffer BufMod { int modality[]; };     // [T] sorted modality IDs (0, 1, 2)
 
 layout(push_constant) uniform Push {
     uint num_rows;
@@ -22,7 +22,7 @@ layout(push_constant) uniform Push {
     float rms_eps;       // 1e-6
     float sinkhorn_eps;  // 1e-12
     uint has_weight;     // 1 = scaled RMSNorm, 0 = unscaled RMSNorm
-    uint bf16_round;     // 1 = round output to BF16 grid
+    uint bf16_round;     // bit 0: round to BF16, bit 1: branch_buf is packed BF16, bit 2: mode-2 input is packed BF16
 } pc;
 
 shared float s_red[64];
@@ -31,12 +31,22 @@ shared float s_pre_sig[4];
 shared float s_post_sig2[4];
 shared float s_mat[16];
 
-float round_bf16(float f) {
+uint f32_to_bf16_u16(float f) {
     uint b = floatBitsToUint(f);
     if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
         b += 0x00007FFFu + ((b >> 16u) & 1u);
+    } else {
+        b |= 0x00400000u;
     }
-    return uintBitsToFloat(b & 0xFFFF0000u);
+    return b >> 16u;
+}
+
+float round_bf16(float f) {
+    return uintBitsToFloat(f32_to_bf16_u16(f) << 16u);
+}
+
+uint pack_bf16x2(float f0, float f1) {
+    return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
 }
 
 float fast_sigmoid(float x) {
@@ -65,13 +75,16 @@ void main() {
     const uint C = pc.hidden_size;
     const uint W = 4u * C;
     const uint mod_id = (pc.num_modality > 1u) ? uint(modality[row]) : 0u;
+    const bool do_round  = (pc.bf16_round & 1u) != 0u;
+    const bool br_bf16   = (pc.bf16_round & 2u) != 0u;
+    const bool in_bf16   = (pc.bf16_round & 4u) != 0u;
 
     if (pc.mode == 0u) {
-        // 1. Unscaled RMSNorm over flattened 4 * C streams
+        // 1. Unscaled RMSNorm over flattened 4 * C FP32 streams
         const uint s_base = row * W;
         float sq = 0.0;
         for (uint j = tid; j < W; j += 64u) {
-            const float v = streams[s_base + j];
+            const float v = uintBitsToFloat(streams_u32[s_base + j]);
             sq = fma(v, v, sq);
         }
         s_red[tid] = sq;
@@ -79,20 +92,25 @@ void main() {
         const float inv_rms = inversesqrt(s_red[0] / float(W) + pc.rms_eps);
         barrier();
 
-        // 2. Project 24 logits (pre[4], post[4], res[16])
+        // 2. Project 24 logits in 3 batched passes of 8 logits (8x fewer GDDR6 reads of streams!)
         const uint w_mod_base = mod_id * 24u * W;
-        for (uint k = 0u; k < 24u; ++k) {
-            float acc = 0.0;
-            const uint wk = w_mod_base + k * W;
+        for (uint kb = 0u; kb < 24u; kb += 8u) {
+            float acc[8];
+            for (uint u = 0u; u < 8u; ++u) acc[u] = 0.0;
             for (uint j = tid; j < W; j += 64u) {
-                acc = fma(streams[s_base + j] * inv_rms, weight[wk + j], acc);
+                const float sv = uintBitsToFloat(streams_u32[s_base + j]) * inv_rms;
+                for (uint u = 0u; u < 8u; ++u) {
+                    acc[u] = fma(sv, weight[w_mod_base + (kb + u) * W + j], acc[u]);
+                }
             }
-            s_red[tid] = acc;
-            wg_reduce_sum64(tid);
-            if (tid == 0u) {
-                s_logits[k] = s_red[0] + bias[k];
+            for (uint u = 0u; u < 8u; ++u) {
+                s_red[tid] = acc[u];
+                wg_reduce_sum64(tid);
+                if (tid == 0u) {
+                    s_logits[kb + u] = s_red[0] + bias[kb + u];
+                }
+                barrier();
             }
-            barrier();
         }
         memoryBarrierShared();
         barrier();
@@ -152,13 +170,33 @@ void main() {
         const float p2 = s_pre_sig[2];
         const float p3 = s_pre_sig[3];
         const uint b_base = row * C;
-        for (uint c = tid; c < C; c += 64u) {
-            const float mix =
-                p0 * streams[s_base + c] +
-                p1 * streams[s_base + C + c] +
-                p2 * streams[s_base + 2u * C + c] +
-                p3 * streams[s_base + 3u * C + c];
-            branch_buf[b_base + c] = round_bf16(mix);
+        if (br_bf16) {
+            const uint c_pairs = C >> 1u;
+            const uint b_u32 = b_base >> 1u;
+            for (uint u = tid; u < c_pairs; u += 64u) {
+                const uint c0 = 2u * u;
+                const uint c1 = c0 + 1u;
+                const float m0 =
+                    p0 * uintBitsToFloat(streams_u32[s_base + c0]) +
+                    p1 * uintBitsToFloat(streams_u32[s_base + C + c0]) +
+                    p2 * uintBitsToFloat(streams_u32[s_base + 2u * C + c0]) +
+                    p3 * uintBitsToFloat(streams_u32[s_base + 3u * C + c0]);
+                const float m1 =
+                    p0 * uintBitsToFloat(streams_u32[s_base + c1]) +
+                    p1 * uintBitsToFloat(streams_u32[s_base + C + c1]) +
+                    p2 * uintBitsToFloat(streams_u32[s_base + 2u * C + c1]) +
+                    p3 * uintBitsToFloat(streams_u32[s_base + 3u * C + c1]);
+                branch_u32[b_u32 + u] = pack_bf16x2(m0, m1);
+            }
+        } else {
+            for (uint c = tid; c < C; c += 64u) {
+                const float mix =
+                    p0 * uintBitsToFloat(streams_u32[s_base + c]) +
+                    p1 * uintBitsToFloat(streams_u32[s_base + C + c]) +
+                    p2 * uintBitsToFloat(streams_u32[s_base + 2u * C + c]) +
+                    p3 * uintBitsToFloat(streams_u32[s_base + 3u * C + c]);
+                branch_u32[b_base + c] = floatBitsToUint(round_bf16(mix));
+            }
         }
     } else if (pc.mode == 1u) {
         // mHC.post: s_new[i, c] = sum_j h_res[i, j] * s[j, c] + h_post[i] * branch_out[c]
@@ -173,41 +211,112 @@ void main() {
 
         const uint s_base = row * W;
         const uint b_base = row * C;
-        for (uint c = tid; c < C; c += 64u) {
-            const float s0 = streams[s_base + c];
-            const float s1 = streams[s_base + C + c];
-            const float s2 = streams[s_base + 2u * C + c];
-            const float s3 = streams[s_base + 3u * C + c];
-            const float bo = branch_buf[b_base + c];
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint mb = i * 4u;
-                const float acc =
-                    s_mat[mb + 0u] * s0 +
-                    s_mat[mb + 1u] * s1 +
-                    s_mat[mb + 2u] * s2 +
-                    s_mat[mb + 3u] * s3 +
-                    s_post_sig2[i] * bo;
-                streams[s_base + i * C + c] = round_bf16(acc);
+        if (br_bf16) {
+            const uint c_pairs = C >> 1u;
+            const uint b_u32 = b_base >> 1u;
+            for (uint u = tid; u < c_pairs; u += 64u) {
+                const uint pk = branch_u32[b_u32 + u];
+                const float bo[2] = float[2](uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+                for (uint z = 0u; z < 2u; ++z) {
+                    const uint c = 2u * u + z;
+                    const float s0 = uintBitsToFloat(streams_u32[s_base + c]);
+                    const float s1 = uintBitsToFloat(streams_u32[s_base + C + c]);
+                    const float s2 = uintBitsToFloat(streams_u32[s_base + 2u * C + c]);
+                    const float s3 = uintBitsToFloat(streams_u32[s_base + 3u * C + c]);
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint mb = i * 4u;
+                        const float acc =
+                            s_mat[mb + 0u] * s0 +
+                            s_mat[mb + 1u] * s1 +
+                            s_mat[mb + 2u] * s2 +
+                            s_mat[mb + 3u] * s3 +
+                            s_post_sig2[i] * bo[z];
+                        streams_u32[s_base + i * C + c] = floatBitsToUint(round_bf16(acc));
+                    }
+                }
+            }
+        } else {
+            for (uint c = tid; c < C; c += 64u) {
+                const float s0 = uintBitsToFloat(streams_u32[s_base + c]);
+                const float s1 = uintBitsToFloat(streams_u32[s_base + C + c]);
+                const float s2 = uintBitsToFloat(streams_u32[s_base + 2u * C + c]);
+                const float s3 = uintBitsToFloat(streams_u32[s_base + 3u * C + c]);
+                const float bo = uintBitsToFloat(branch_u32[b_base + c]);
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint mb = i * 4u;
+                    const float acc =
+                        s_mat[mb + 0u] * s0 +
+                        s_mat[mb + 1u] * s1 +
+                        s_mat[mb + 2u] * s2 +
+                        s_mat[mb + 3u] * s3 +
+                        s_post_sig2[i] * bo;
+                    streams_u32[s_base + i * C + c] = floatBitsToUint(round_bf16(acc));
+                }
             }
         }
     } else {
-        // mode == 2: Standard / Modality-aware RMSNorm over width C (or W if passed in hidden_size)
+        // mode == 2: Standard / Modality-aware RMSNorm over width C
         const uint base = row * C;
         float sq = 0.0;
-        for (uint c = tid; c < C; c += 64u) {
-            const float v = streams[base + c];
-            sq = fma(v, v, sq);
+        if (in_bf16) {
+            const uint c_pairs = C >> 1u;
+            const uint in_u32 = base >> 1u;
+            for (uint u = tid; u < c_pairs; u += 64u) {
+                const uint pk = streams_u32[in_u32 + u];
+                const float v0 = uintBitsToFloat(pk << 16u);
+                const float v1 = uintBitsToFloat(pk & 0xFFFF0000u);
+                sq = fma(v0, v0, fma(v1, v1, sq));
+            }
+        } else {
+            for (uint c = tid; c < C; c += 64u) {
+                const float v = uintBitsToFloat(streams_u32[base + c]);
+                sq = fma(v, v, sq);
+            }
         }
         s_red[tid] = sq;
         wg_reduce_sum64(tid);
         const float inv_rms = inversesqrt(s_red[0] / float(C) + pc.rms_eps);
         const uint w_base = mod_id * C;
-        for (uint c = tid; c < C; c += 64u) {
-            float v = streams[base + c] * inv_rms;
-            if (pc.has_weight != 0u) {
-                v *= weight[w_base + c];
+
+        if (br_bf16) {
+            const uint c_pairs = C >> 1u;
+            const uint b_u32 = base >> 1u;
+            for (uint u = tid; u < c_pairs; u += 64u) {
+                const uint c0 = 2u * u;
+                const uint c1 = c0 + 1u;
+                float v0, v1;
+                if (in_bf16) {
+                    const uint pk = streams_u32[b_u32 + u];
+                    v0 = uintBitsToFloat(pk << 16u);
+                    v1 = uintBitsToFloat(pk & 0xFFFF0000u);
+                } else {
+                    v0 = uintBitsToFloat(streams_u32[base + c0]);
+                    v1 = uintBitsToFloat(streams_u32[base + c1]);
+                }
+                v0 *= inv_rms;
+                v1 *= inv_rms;
+                if (pc.has_weight != 0u) {
+                    v0 *= weight[w_base + c0];
+                    v1 *= weight[w_base + c1];
+                }
+                branch_u32[b_u32 + u] = pack_bf16x2(v0, v1);
             }
-            branch_buf[base + c] = (pc.bf16_round != 0u) ? round_bf16(v) : v;
+        } else {
+            for (uint c = tid; c < C; c += 64u) {
+                float v;
+                if (in_bf16) {
+                    const uint pk = streams_u32[(base + c) >> 1u];
+                    v = ((c & 1u) != 0u) ? uintBitsToFloat(pk & 0xFFFF0000u) : uintBitsToFloat(pk << 16u);
+                } else {
+                    v = uintBitsToFloat(streams_u32[base + c]);
+                }
+                v *= inv_rms;
+                if (pc.has_weight != 0u) {
+                    v *= weight[w_base + c];
+                }
+                if (do_round) v = round_bf16(v);
+                branch_u32[base + c] = floatBitsToUint(v);
+            }
         }
     }
 }

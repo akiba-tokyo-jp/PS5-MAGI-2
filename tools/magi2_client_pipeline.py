@@ -256,7 +256,7 @@ def run_dual_ps5_denoise_loop(
     audio_shift: float = 3.0,
     wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
     session_id: int = 1,
-    timeout: float = 18000.0,
+    timeout: float = 86400.0,
 ) -> tuple[Any, Any]:
     """Execute the full N-step shifted Euler denoising loop on the Dual-PS5 cluster."""
     c_v, t_len, h_len, w_len = video_init.shape
