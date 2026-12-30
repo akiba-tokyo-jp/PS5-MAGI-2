@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import wave
 from typing import Any
@@ -233,8 +234,12 @@ def run_dual_ps5_denoise_step(
         method="POST",
         headers={"Content-Type": "application/octet-stream"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw_out = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_out = resp.read()
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Dual-PS5 HTTP {err.code}: {detail}") from err
     arr = np.frombuffer(raw_out, dtype=np.float32).copy().reshape(total, out_channels)
     return torch.from_numpy(arr)
 
@@ -299,8 +304,12 @@ def run_dual_ps5_denoise_loop(
         method="POST",
         headers={"Content-Type": "application/octet-stream"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw_out = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_out = resp.read()
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Dual-PS5 HTTP {err.code}: {detail}") from err
 
     floats = np.frombuffer(raw_out, dtype=np.float32).copy()
     v_elems = int(seq_inputs["video_tokens"]) * c_v
