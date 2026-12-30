@@ -94,22 +94,22 @@ inline void encode_wire_residual(
     }
 }
 
-inline bool decode_wire_residual(
+inline bool decode_wire_residual_ptr(
     int                  wire_dtype,
     const std::uint8_t * payload,
     std::size_t          payload_bytes,
     std::uint32_t        seq_total,
     std::uint32_t        wide_hidden,
-    std::vector<float> & out_hidden
+    float *              out_hidden_ptr
 ) {
-    out_hidden.resize(static_cast<std::size_t>(seq_total) * wide_hidden);
+    if (!out_hidden_ptr) return false;
     if (wire_dtype == MAGI2_DTYPE_Q4_0 && (wide_hidden % 32u) == 0u) {
         const std::size_t row_b = static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q4_0);
         if (payload_bytes != static_cast<std::size_t>(seq_total) * row_b) return false;
         for (std::uint32_t r = 0; r < seq_total; ++r) {
             magi2_dequantize_row_q4_0(
                 reinterpret_cast<const magi2_block_q4_0 *>(payload + static_cast<std::size_t>(r) * row_b),
-                out_hidden.data() + static_cast<std::size_t>(r) * wide_hidden,
+                out_hidden_ptr + static_cast<std::size_t>(r) * wide_hidden,
                 wide_hidden);
         }
         return true;
@@ -120,15 +120,27 @@ inline bool decode_wire_residual(
         for (std::uint32_t r = 0; r < seq_total; ++r) {
             magi2_dequantize_row_q8_0(
                 reinterpret_cast<const magi2_block_q8_0 *>(payload + static_cast<std::size_t>(r) * row_b),
-                out_hidden.data() + static_cast<std::size_t>(r) * wide_hidden,
+                out_hidden_ptr + static_cast<std::size_t>(r) * wide_hidden,
                 wide_hidden);
         }
         return true;
     }
     const std::size_t expected = static_cast<std::size_t>(seq_total) * wide_hidden * sizeof(float);
     if (payload_bytes != expected) return false;
-    std::memcpy(out_hidden.data(), payload, expected);
+    std::memcpy(out_hidden_ptr, payload, expected);
     return true;
+}
+
+inline bool decode_wire_residual(
+    int                  wire_dtype,
+    const std::uint8_t * payload,
+    std::size_t          payload_bytes,
+    std::uint32_t        seq_total,
+    std::uint32_t        wide_hidden,
+    std::vector<float> & out_hidden
+) {
+    out_hidden.resize(static_cast<std::size_t>(seq_total) * wide_hidden);
+    return decode_wire_residual_ptr(wire_dtype, payload, payload_bytes, seq_total, wide_hidden, out_hidden.data());
 }
 
 // Persistent Head -> Tail RPC Client
@@ -221,23 +233,23 @@ public:
     }
 
     // Stream quantized Layer-19 4-stream residual to Tail PS5 and receive [L, out_dim] FP32 velocity
-    bool forward_tail(
-        std::uint32_t              session_id,
-        std::uint32_t              step_index,
-        int                        wire_dtype,
-        std::uint32_t              seq_total,
-        std::uint32_t              seq_valid,
-        std::uint32_t              wide_hidden,
-        const std::vector<float> & hidden_sorted,
-        std::vector<float> &       out_velocity,
-        std::uint32_t *            out_tail_us = nullptr
+    bool forward_tail_ptr(
+        std::uint32_t        session_id,
+        std::uint32_t        step_index,
+        int                  wire_dtype,
+        std::uint32_t        seq_total,
+        std::uint32_t        seq_valid,
+        std::uint32_t        wide_hidden,
+        const float *        hidden_sorted_ptr,
+        std::vector<float> & out_velocity,
+        std::uint32_t *      out_tail_us = nullptr
     ) noexcept {
-        if (fd_ < 0) return false;
+        if (fd_ < 0 || !hidden_sorted_ptr) return false;
         int eff_dtype = wire_dtype;
         if ((eff_dtype == MAGI2_DTYPE_Q4_0 || eff_dtype == MAGI2_DTYPE_Q8_0) && (wide_hidden % 32u) != 0u) {
             eff_dtype = MAGI2_DTYPE_F32;
         }
-        encode_wire_residual(eff_dtype, hidden_sorted.data(), seq_total, wide_hidden, wire_buf_);
+        encode_wire_residual(eff_dtype, hidden_sorted_ptr, seq_total, wide_hidden, wire_buf_);
 
         Magi2RpcReqHeader req{};
         req.magic = MAGI2_RPC_REQ_MAGIC;
@@ -265,6 +277,22 @@ public:
         if (out_tail_us) *out_tail_us = resp.tail_compute_us;
         last_tail_us_ = resp.tail_compute_us;
         return true;
+    }
+
+    bool forward_tail(
+        std::uint32_t              session_id,
+        std::uint32_t              step_index,
+        int                        wire_dtype,
+        std::uint32_t              seq_total,
+        std::uint32_t              seq_valid,
+        std::uint32_t              wide_hidden,
+        const std::vector<float> & hidden_sorted,
+        std::vector<float> &       out_velocity,
+        std::uint32_t *            out_tail_us = nullptr
+    ) noexcept {
+        return forward_tail_ptr(
+            session_id, step_index, wire_dtype, seq_total, seq_valid, wide_hidden,
+            hidden_sorted.data(), out_velocity, out_tail_us);
     }
 
     std::uint32_t last_tail_us() const noexcept { return last_tail_us_; }
@@ -337,12 +365,14 @@ inline bool serve_tail_rpc_connection(int client_fd, Magi2Engine & tail_engine) 
         } else if (req.cmd == MAGI2_RPC_FORWARD_TAIL) {
             const auto t0 = std::chrono::steady_clock::now();
             bool ok = (req.session_id == active_session && cached_ctx.total == req.seq_total);
+            float * streams_ptr = ok ? tail_engine.acquire_streams_ptr(req.seq_total, hidden_sorted) : nullptr;
+            if (ok && !streams_ptr) ok = false;
             if (ok) {
-                ok = decode_wire_residual(
-                    req.wire_dtype, payload.data(), payload.size(), req.seq_total, req.wide_hidden, hidden_sorted);
+                ok = decode_wire_residual_ptr(
+                    req.wire_dtype, payload.data(), payload.size(), req.seq_total, req.wide_hidden, streams_ptr);
             }
-            if (ok) ok = tail_engine.run_owned_layers(cached_ctx, hidden_sorted);
-            if (ok) ok = tail_engine.run_unsort_and_post_adapter(cached_ctx, hidden_sorted, nullptr, velocity);
+            if (ok) ok = tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr);
+            if (ok) ok = tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, nullptr, velocity);
             const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count();
 

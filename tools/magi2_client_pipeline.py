@@ -309,31 +309,57 @@ def run_dual_ps5_denoise_loop(
     return v_clean, a_clean
 
 
+MAGI2_QWEN_RULES = (
+    "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+    "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+    "请结合参考素材理解后面的 User Prompt。\n\n"
+)
+MAGI2_USER_PROMPT_LABEL = "User Prompt:"
+
+
+def _find_subseq(ids: list[int], needle: list[int], after: int = 0) -> int:
+    for index in range(after, len(ids) - len(needle) + 1):
+        if ids[index : index + len(needle)] == needle:
+            return index
+    raise ValueError(f"Missing Qwen chat-template marker {needle}")
+
+
 def encode_prompt_qwen35_w4a8(
     prompt: str,
     models_dir: Path,
     *,
     device: str = "cpu",
 ) -> Any:
-    """Stream-encode prompt through `qwen3.5_27b_w4a8_int.safetensors` (< 1.5 GB peak RAM/VRAM)."""
+    """Stream-encode prompt through `qwen3.5_27b_w4a8_int.safetensors` with exact SandAI MAGI-2 chat template."""
     from safetensors import safe_open
     from transformers import AutoConfig, AutoTokenizer
 
     tok_dir = models_dir / "text_encoders/Qwen3.5-27B"
     ckpt_path = models_dir / "text_encoders/qwen3.5_27b_w4a8_int.safetensors"
-    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
-    cfg = AutoConfig.from_pretrained(str(tok_dir), trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+    if not getattr(tokenizer, "chat_template", None):
+        jinja_path = tok_dir / "chat_template.jinja"
+        if jinja_path.is_file():
+            tokenizer.chat_template = jinja_path.read_text(encoding="utf-8")
+    cfg = AutoConfig.from_pretrained(str(tok_dir), local_files_only=True)
     text_cfg = getattr(cfg, "text_config", cfg)
 
-    cjk = "[\u1100-\u11ff\u2e80-\ua4cf\ua840-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff65-\uffdc\U00020000-\U0002ffff]"
-    ids = [
-        tid
-        for part in re.split(f"({cjk})", prompt)
-        if part
-        for tid in tokenizer(part, add_special_tokens=False)["input_ids"]
-    ]
-    if not ids:
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": MAGI2_QWEN_RULES + "User Prompt:\n" + prompt}],
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    raw_ids = tokenizer.encode(rendered, add_special_tokens=False)
+    label_ids = tokenizer.encode(MAGI2_USER_PROMPT_LABEL, add_special_tokens=False)
+    separator = _find_subseq(raw_ids, label_ids) + len(label_ids)
+    end_marker = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    prompt_end = max((i for i in range(separator, len(raw_ids)) if raw_ids[i] == end_marker), default=len(raw_ids))
+    delimiter_ids = tokenizer.encode("\n", add_special_tokens=False)
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    if not prompt_ids:
         raise ValueError("Prompt produced zero token IDs")
+    ids = raw_ids[:separator] + delimiter_ids + prompt_ids + raw_ids[prompt_end:]
+    prompt_start = separator + len(delimiter_ids)
 
     dev = torch.device(device)
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
@@ -357,8 +383,7 @@ def encode_prompt_qwen35_w4a8(
         attn_mask = None
 
         n_layers = len(lang.layers)
-        target_idx = n_layers - 2  # hidden_states[-3] == output of layer (n_layers - 3), before last 2 layers
-        # Note: hidden_states tuple is [emb, out_0, out_1, ..., out_{N-1}] (length N+1), so [-3] is out_{N-3}!
+        # hidden_states tuple is [emb, out_0, out_1, ..., out_{N-1}] (length N+1), so [-3] is out_{N-3} (layer 61 of 64)
         stop_after_layer = n_layers - 3
 
         for li in range(stop_after_layer + 1):
@@ -418,10 +443,9 @@ def encode_prompt_qwen35_w4a8(
 
             out = layer(hidden, attention_mask=attn_mask, position_ids=pos_ids[0], position_embeddings=pos_emb)
             hidden = out[0] if isinstance(out, tuple) else out
-            # Free streamed layer parameters immediately
             lang.layers[li] = nn.Identity()
 
-    return hidden[0].detach().to(device="cpu", dtype=torch.float32)
+    return hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
 
 
 def mux_video_and_audio_mp4(
@@ -539,23 +563,52 @@ def main() -> None:
     dec_dev = torch.device(args.host_device)
     if dec_dev.type == "cuda":
         torch.cuda.empty_cache()
-        free_b, _ = torch.cuda.mem_get_info(dec_dev)
-        vae_dev = dec_dev if free_b >= (7 << 30) else torch.device("cpu")
-    else:
-        vae_dev = dec_dev
-    vae_dtype = torch.bfloat16 if vae_dev.type == "cuda" else torch.float32
-    try:
-        tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(vae_dev), weight_dtype=vae_dtype)
-        with torch.no_grad():
-            vid_dec = tvae.decode(v_lat.unsqueeze(0).to(device=vae_dev, dtype=vae_dtype)).float().squeeze(0).detach().cpu()
-        del tvae
-    except torch.OutOfMemoryError:
-        if dec_dev.type == "cuda":
-            torch.cuda.empty_cache()
-        tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device="cpu", weight_dtype=torch.float32)
-        with torch.no_grad():
-            vid_dec = tvae.decode(v_lat.unsqueeze(0).float()).squeeze(0).detach().cpu()
-        del tvae
+    vae_dtype = torch.bfloat16 if dec_dev.type == "cuda" else torch.float32
+    tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=vae_dtype)
+
+    def _tile_w1d(length: int, overlap: int, is_first: bool, is_last: bool) -> Any:
+        w = torch.ones(length, dtype=torch.float32)
+        if overlap > 0 and length > overlap:
+            ramp = torch.linspace(0.0, 1.0, overlap + 2, dtype=torch.float32)[1:-1]
+            if not is_first:
+                w[:overlap] = ramp
+            if not is_last:
+                w[-overlap:] = ramp.flip(0)
+        return w
+
+    with torch.no_grad():
+        z_in = v_lat.unsqueeze(0)
+        _, _, _, h_l, w_l = z_in.shape
+        tile_px = 384 if dec_dev.type == "cuda" else 0
+        if tile_px <= 0 or (h_l * 16 <= tile_px and w_l * 16 <= tile_px):
+            vid_dec = tvae.decode(z_in.to(device=dec_dev, dtype=vae_dtype)).float().squeeze(0).detach().cpu()
+        else:
+            t_lat = max(4, tile_px // 16)
+            ov_lat = max(2, t_lat // 8)
+            st_lat = max(1, t_lat - ov_lat)
+            ys = list(range(0, max(1, h_l - t_lat + 1), st_lat))
+            if ys[-1] + t_lat < h_l:
+                ys.append(max(0, h_l - t_lat))
+            xs = list(range(0, max(1, w_l - t_lat + 1), st_lat))
+            if xs[-1] + t_lat < w_l:
+                xs.append(max(0, w_l - t_lat))
+            accum = None
+            w_acc = None
+            for yi, y0 in enumerate(ys):
+                y1 = min(y0 + t_lat, h_l)
+                wy = _tile_w1d((y1 - y0) * 16, ov_lat * 16, yi == 0, yi == len(ys) - 1)
+                for xi, x0 in enumerate(xs):
+                    x1 = min(x0 + t_lat, w_l)
+                    wx = _tile_w1d((x1 - x0) * 16, ov_lat * 16, xi == 0, xi == len(xs) - 1)
+                    pch = tvae.decode(z_in[:, :, :, y0:y1, x0:x1].to(device=dec_dev, dtype=vae_dtype)).float()[0].detach().cpu()
+                    w2d = (wy[:, None] * wx[None, :])[None, None, :, :]
+                    if accum is None:
+                        accum = torch.zeros(pch.shape[0], pch.shape[1], h_l * 16, w_l * 16, dtype=torch.float32)
+                        w_acc = torch.zeros(1, 1, h_l * 16, w_l * 16, dtype=torch.float32)
+                    accum[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(pch * w2d)
+                    w_acc[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(w2d)
+            vid_dec = accum / w_acc.clamp_min(1e-6)
+    del tvae
     if dec_dev.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -569,7 +622,9 @@ def main() -> None:
         str(args.models_dir / "dit/audio_latent_stats.safetensors"),
         dec_dev,
     )
-    wav_stereo = avae.decode(a_lat.to(dec_dev)).detach().cpu()
+    wav_stereo = avae.decode(a_lat.to(dec_dev)).float().detach().cpu()
+    target_samples = round(frames_u8.shape[0] * int(avae.sample_rate) / float(args.fps))
+    wav_stereo = wav_stereo[..., :target_samples].contiguous()
     del avae
 
     out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, args.out.resolve(), fps=args.fps)

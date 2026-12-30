@@ -253,7 +253,128 @@ public:
     const MemoryBudgetReport & budget() const noexcept { return budget_; }
     const VulkanDeviceInfo &   vulkan_info() const noexcept { return vk_ctx_.info(); }
 
-    // Head entry: PreAdapter + time_features overwrite + sort into ctx.perm order
+    float * acquire_streams_ptr(std::uint32_t total, std::vector<float> & cpu_fallback) noexcept {
+        if (!loaded_ || total == 0u) return nullptr;
+        const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
+#if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
+        if (can_use_gpu_layers() && ensure_gpu_workspace(total) && ws_streams_.ptr != nullptr) {
+            return reinterpret_cast<float *>(ws_streams_.ptr);
+        }
+#endif
+        cpu_fallback.resize(static_cast<std::size_t>(total) * W);
+        return cpu_fallback.data();
+    }
+
+    // Zero-copy UMA Head entry: PreAdapter + time_features overwrite + sort directly into dst_sorted ([total, W])
+    bool run_pre_adapter_and_sort_ptr(
+        const float *          x_seq,
+        const float *          text_rows,
+        const float *          coords_seq,
+        std::uint32_t          coord_cols,
+        const std::int32_t *   mod_seq,
+        const float *          time_seq,
+        std::uint32_t          time_dim,
+        std::uint32_t          total,
+        std::uint32_t          valid,
+        ForwardContext &       out_ctx,
+        float *                dst_sorted
+    ) noexcept {
+        if (!loaded_ || !dst_sorted) return false;
+        const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
+        out_ctx = build_forward_context(mod_seq, total, valid);
+        out_ctx.rope_seq.resize(static_cast<std::size_t>(total) * hdr_.head_dim);
+        compute_fourier_rope(
+            coords_seq, total, coord_cols, hdr_.head_dim, true, out_ctx.rope_seq.data());
+
+        const TensorView * vw = find_tensor("pre_adapter.video_embedder.weight");
+        const TensorView * vb = find_tensor("pre_adapter.video_embedder.bias");
+        const TensorView * aw = find_tensor("pre_adapter.audio_embedder.weight");
+        const TensorView * ab = find_tensor("pre_adapter.audio_embedder.bias");
+        const TensorView * tw = find_tensor("pre_adapter.text_embedder.weight");
+        const TensorView * tb = find_tensor("pre_adapter.text_embedder.bias");
+        if (!vw || !vb || !aw || !ab || !tw || !tb) return false;
+
+        std::uint32_t n_text = out_ctx.sizes[MAGI2_MOD_TEXT];
+        std::vector<std::uint32_t> seq_to_text_idx(total, 0u);
+        {
+            std::uint32_t tc = 0;
+            for (std::uint32_t r = 0; r < total; ++r) {
+                if (mod_seq[r] == MAGI2_MOD_TEXT) {
+                    seq_to_text_idx[r] = tc++;
+                }
+            }
+        }
+
+        // GPU-accelerate BF16/IQ4_XS text_embedder ([24576, 5120]) using scratch_b as output so ws_streams_ is safe
+        std::vector<float> precomputed_text;
+#if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
+        if (vk_ctx_.is_ready() && n_text > 0 && ensure_gpu_workspace(std::max(total, n_text))) {
+            const std::size_t tx_bytes = static_cast<std::size_t>(n_text) * hdr_.text_in_channels * sizeof(float);
+            const std::size_t ty_bytes = static_cast<std::size_t>(n_text) * W * sizeof(float);
+            if (tx_bytes <= ws_scratch_a_.range && ty_bytes <= ws_scratch_b_.range &&
+                can_gpu_linear_dtype(tw->meta.dtype, hdr_.text_in_channels)) {
+                std::memcpy(ws_scratch_a_.ptr, text_rows, tx_bytes);
+                if (vk_ctx_.begin_batch() &&
+                    record_gpu_linear(*tw, tb, W, hdr_.text_in_channels, n_text, 1u,
+                                      ws_scratch_a_, ws_scratch_b_, 0u, false, false) &&
+                    vk_ctx_.submit_and_wait()) {
+                    precomputed_text.resize(static_cast<std::size_t>(n_text) * W);
+                    std::memcpy(precomputed_text.data(), ws_scratch_b_.ptr, ty_bytes);
+                }
+            }
+        }
+#endif
+
+        const std::uint32_t n_thr = (total >= 128u) ? 4u : 1u;
+        auto worker = [&](std::uint32_t sr_begin, std::uint32_t sr_end) {
+            std::vector<float> row_w(hdr_.text_in_channels > 256 ? hdr_.text_in_channels : 256);
+            for (std::uint32_t sr = sr_begin; sr < sr_end; ++sr) {
+                const std::uint32_t r = static_cast<std::uint32_t>(out_ctx.perm[sr]);
+                const std::int32_t m = mod_seq[r];
+                float * dst = dst_sorted + static_cast<std::size_t>(sr) * W;
+                std::memset(dst, 0, W * sizeof(float));
+                if (m == MAGI2_MOD_TEXT) {
+                    const std::uint32_t tidx = seq_to_text_idx[r];
+                    if (!precomputed_text.empty()) {
+                        std::memcpy(dst, precomputed_text.data() + static_cast<std::size_t>(tidx) * W, W * sizeof(float));
+                    } else {
+                        const float * tx = text_rows + static_cast<std::size_t>(tidx) * hdr_.text_in_channels;
+                        linear_one_row(*tw, W, hdr_.text_in_channels, tx, dst,
+                                       reinterpret_cast<const float *>(tb->data), row_w);
+                    }
+                } else if (m == MAGI2_MOD_AUDIO) {
+                    const float * ax = x_seq + static_cast<std::size_t>(r) * 64u;
+                    linear_one_row(*aw, W, hdr_.audio_in_channels, ax, dst,
+                                   reinterpret_cast<const float *>(ab->data), row_w);
+                } else if (m == MAGI2_MOD_VIDEO) {
+                    const float * vx = x_seq + static_cast<std::size_t>(r) * 64u;
+                    linear_one_row(*vw, W, hdr_.video_in_channels, vx, dst,
+                                   reinterpret_cast<const float *>(vb->data), row_w);
+                }
+                for (std::uint32_t c = 0; c < time_dim && c < W; ++c) {
+                    dst[c] = time_seq[static_cast<std::size_t>(r) * time_dim + c];
+                }
+                for (std::uint32_t c = 0; c < W; ++c) {
+                    dst[c] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(dst[c]));
+                }
+            }
+        };
+
+        if (n_thr == 1u) {
+            worker(0u, total);
+        } else {
+            std::thread thrs[4];
+            for (std::uint32_t ti = 0; ti < n_thr; ++ti) {
+                const std::uint32_t b0 = (total * ti) / n_thr;
+                const std::uint32_t b1 = (total * (ti + 1u)) / n_thr;
+                thrs[ti] = std::thread(worker, b0, b1);
+            }
+            for (std::uint32_t ti = 0; ti < n_thr; ++ti) thrs[ti].join();
+        }
+        return true;
+    }
+
+    // Head entry wrapper (std::vector overload kept for unit tests)
     bool run_pre_adapter_and_sort(
         const float *          x_seq,
         const float *          text_rows,
@@ -269,82 +390,28 @@ public:
     ) noexcept {
         if (!loaded_) return false;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
-        out_ctx = build_forward_context(mod_seq, total, valid);
-        out_ctx.rope_seq.resize(static_cast<std::size_t>(total) * hdr_.head_dim);
-        compute_fourier_rope(
-            coords_seq, total, coord_cols, hdr_.head_dim, true, out_ctx.rope_seq.data());
+        out_hidden_sorted.resize(static_cast<std::size_t>(total) * W);
+        return run_pre_adapter_and_sort_ptr(
+            x_seq, text_rows, coords_seq, coord_cols, mod_seq, time_seq, time_dim,
+            total, valid, out_ctx, out_hidden_sorted.data());
+    }
 
-        const TensorView * vw = find_tensor("pre_adapter.video_embedder.weight");
-        const TensorView * vb = find_tensor("pre_adapter.video_embedder.bias");
-        const TensorView * aw = find_tensor("pre_adapter.audio_embedder.weight");
-        const TensorView * ab = find_tensor("pre_adapter.audio_embedder.bias");
-        const TensorView * tw = find_tensor("pre_adapter.text_embedder.weight");
-        const TensorView * tb = find_tensor("pre_adapter.text_embedder.bias");
-        if (!vw || !vb || !aw || !ab || !tw || !tb) return false;
-
-        std::vector<float> hidden_seq(static_cast<std::size_t>(total) * W, 0.0f);
-        std::uint32_t n_text = out_ctx.sizes[MAGI2_MOD_TEXT];
-
-        // GPU-accelerate massive BF16/IQ4_XS text_embedder ([24576, 5120]) when Vulkan is active
-        std::vector<float> precomputed_text;
+    bool run_owned_layers_ptr(
+        const ForwardContext & ctx,
+        float *                hidden_sorted_ptr
+    ) noexcept {
+        if (!loaded_ || !hidden_sorted_ptr) return false;
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
-        if (vk_ctx_.is_ready() && n_text > 0 && ensure_gpu_workspace(std::max(total, n_text))) {
-            const std::size_t tx_bytes = static_cast<std::size_t>(n_text) * hdr_.text_in_channels * sizeof(float);
-            const std::size_t ty_bytes = static_cast<std::size_t>(n_text) * W * sizeof(float);
-            if (tx_bytes <= ws_scratch_a_.range && ty_bytes <= ws_streams_.range &&
-                can_gpu_linear_dtype(tw->meta.dtype, hdr_.text_in_channels)) {
-                std::memcpy(ws_scratch_a_.ptr, text_rows, tx_bytes);
-                if (vk_ctx_.begin_batch() &&
-                    record_gpu_linear(*tw, tb, W, hdr_.text_in_channels, n_text, 1u,
-                                      ws_scratch_a_, ws_streams_, 0u, false, false) &&
-                    vk_ctx_.submit_and_wait()) {
-                    precomputed_text.resize(static_cast<std::size_t>(n_text) * W);
-                    std::memcpy(precomputed_text.data(), ws_streams_.ptr, ty_bytes);
-                }
-            }
+        if (can_use_gpu_layers()) {
+            return run_owned_layers_gpu_ptr(ctx, hidden_sorted_ptr);
         }
 #endif
-
-        std::uint32_t text_cursor = 0;
-        std::vector<float> row_w(hdr_.text_in_channels > 256 ? hdr_.text_in_channels : 256);
-
-        for (std::uint32_t r = 0; r < total; ++r) {
-            const std::int32_t m = mod_seq[r];
-            float * dst = hidden_seq.data() + static_cast<std::size_t>(r) * W;
-            if (m == MAGI2_MOD_TEXT) {
-                if (!precomputed_text.empty()) {
-                    std::memcpy(dst, precomputed_text.data() + static_cast<std::size_t>(text_cursor) * W, W * sizeof(float));
-                } else {
-                    const float * tx = text_rows + static_cast<std::size_t>(text_cursor) * hdr_.text_in_channels;
-                    linear_one_row(*tw, W, hdr_.text_in_channels, tx, dst,
-                                   reinterpret_cast<const float *>(tb->data), row_w);
-                }
-                ++text_cursor;
-            } else if (m == MAGI2_MOD_AUDIO) {
-                const float * ax = x_seq + static_cast<std::size_t>(r) * 64u;
-                linear_one_row(*aw, W, hdr_.audio_in_channels, ax, dst,
-                               reinterpret_cast<const float *>(ab->data), row_w);
-            } else if (m == MAGI2_MOD_VIDEO) {
-                const float * vx = x_seq + static_cast<std::size_t>(r) * 64u;
-                linear_one_row(*vw, W, hdr_.video_in_channels, vx, dst,
-                               reinterpret_cast<const float *>(vb->data), row_w);
-            }
-            for (std::uint32_t c = 0; c < time_dim && c < W; ++c) {
-                dst[c] = time_seq[static_cast<std::size_t>(r) * time_dim + c];
-            }
-            for (std::uint32_t c = 0; c < W; ++c) {
-                dst[c] = magi2_bf16_to_fp32(magi2_fp32_to_bf16(dst[c]));
-            }
+        const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
+        std::vector<float> tmp(hidden_sorted_ptr, hidden_sorted_ptr + static_cast<std::size_t>(ctx.total) * W);
+        for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
+            if (!run_single_layer_cpu(l, ctx, tmp)) return false;
         }
-
-        out_hidden_sorted.resize(static_cast<std::size_t>(total) * W);
-        for (std::uint32_t sr = 0; sr < total; ++sr) {
-            const std::uint32_t seq_r = static_cast<std::uint32_t>(out_ctx.perm[sr]);
-            std::memcpy(
-                out_hidden_sorted.data() + static_cast<std::size_t>(sr) * W,
-                hidden_seq.data() + static_cast<std::size_t>(seq_r) * W,
-                W * sizeof(float));
-        }
+        std::memcpy(hidden_sorted_ptr, tmp.data(), tmp.size() * sizeof(float));
         return true;
     }
 
@@ -356,13 +423,65 @@ public:
         if (!loaded_) return false;
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
         if (can_use_gpu_layers()) {
-            return run_owned_layers_gpu(ctx, hidden_sorted);
+            return run_owned_layers_gpu_ptr(ctx, hidden_sorted.data());
         }
 #endif
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
             if (!run_single_layer_cpu(l, ctx, hidden_sorted)) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    // Tail exit (pointer version, 4-thread parallelized)
+    bool run_unsort_and_post_adapter_ptr(
+        const ForwardContext & ctx,
+        const float *          hidden_sorted_ptr,
+        const std::int32_t *   mod_seq_opt,
+        std::vector<float> &   out_velocity
+    ) const noexcept {
+        const TensorView * fv = find_tensor("post_adapter.final_linear_video.weight");
+        const TensorView * fa = find_tensor("post_adapter.final_linear_audio.weight");
+        if (!fv || !fa || !hidden_sorted_ptr) return false;
+
+        const std::uint32_t T = ctx.total;
+        const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
+        const std::uint32_t out_dim = std::max(hdr_.video_in_channels, hdr_.audio_in_channels);
+        out_velocity.assign(static_cast<std::size_t>(T) * out_dim, 0.0f);
+
+        const std::uint32_t n_thr = (T >= 128u) ? 4u : 1u;
+        auto worker = [&](std::uint32_t r0, std::uint32_t r1) {
+            std::vector<float> normed(W);
+            std::vector<float> scratch_w(W);
+            for (std::uint32_t seq_r = r0; seq_r < r1; ++seq_r) {
+                const std::uint32_t sr = static_cast<std::uint32_t>(ctx.inv_perm[seq_r]);
+                const std::int32_t m = mod_seq_opt ? mod_seq_opt[seq_r] : ctx.mod_sorted[sr];
+                if (m != MAGI2_MOD_VIDEO && m != MAGI2_MOD_AUDIO) continue;
+
+                const float * src = hidden_sorted_ptr + static_cast<std::size_t>(sr) * W;
+                double sq = 0.0;
+                for (std::uint32_t j = 0; j < W; ++j) sq += static_cast<double>(src[j]) * src[j];
+                const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / W) + 1e-6f);
+                for (std::uint32_t j = 0; j < W; ++j) normed[j] = src[j] * inv_rms;
+
+                float * dst = out_velocity.data() + static_cast<std::size_t>(seq_r) * out_dim;
+                if (m == MAGI2_MOD_VIDEO) {
+                    linear_one_row(*fv, hdr_.video_in_channels, W, normed.data(), dst, nullptr, scratch_w);
+                } else {
+                    linear_one_row(*fa, hdr_.audio_in_channels, W, normed.data(), dst, nullptr, scratch_w);
+                }
+            }
+        };
+
+        if (n_thr == 1u) {
+            worker(0u, T);
+        } else {
+            std::thread thrs[4];
+            for (std::uint32_t ti = 0; ti < n_thr; ++ti) {
+                thrs[ti] = std::thread(worker, (T * ti) / n_thr, (T * (ti + 1u)) / n_thr);
+            }
+            for (std::uint32_t ti = 0; ti < n_thr; ++ti) thrs[ti].join();
         }
         return true;
     }
@@ -374,36 +493,7 @@ public:
         const std::int32_t *       mod_seq_opt,
         std::vector<float> &       out_velocity
     ) const noexcept {
-        const TensorView * fv = find_tensor("post_adapter.final_linear_video.weight");
-        const TensorView * fa = find_tensor("post_adapter.final_linear_audio.weight");
-        if (!fv || !fa) return false;
-
-        const std::uint32_t T = ctx.total;
-        const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
-        const std::uint32_t out_dim = std::max(hdr_.video_in_channels, hdr_.audio_in_channels);
-        out_velocity.assign(static_cast<std::size_t>(T) * out_dim, 0.0f);
-
-        std::vector<float> normed(W);
-        std::vector<float> scratch_w(W);
-        for (std::uint32_t seq_r = 0; seq_r < T; ++seq_r) {
-            const std::uint32_t sr = static_cast<std::uint32_t>(ctx.inv_perm[seq_r]);
-            const std::int32_t m = mod_seq_opt ? mod_seq_opt[seq_r] : ctx.mod_sorted[sr];
-            if (m != MAGI2_MOD_VIDEO && m != MAGI2_MOD_AUDIO) continue;
-
-            const float * src = hidden_sorted.data() + static_cast<std::size_t>(sr) * W;
-            double sq = 0.0;
-            for (std::uint32_t j = 0; j < W; ++j) sq += static_cast<double>(src[j]) * src[j];
-            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / W) + 1e-6f);
-            for (std::uint32_t j = 0; j < W; ++j) normed[j] = src[j] * inv_rms;
-
-            float * dst = out_velocity.data() + static_cast<std::size_t>(seq_r) * out_dim;
-            if (m == MAGI2_MOD_VIDEO) {
-                linear_one_row(*fv, hdr_.video_in_channels, W, normed.data(), dst, nullptr, scratch_w);
-            } else {
-                linear_one_row(*fa, hdr_.audio_in_channels, W, normed.data(), dst, nullptr, scratch_w);
-            }
-        }
-        return true;
+        return run_unsort_and_post_adapter_ptr(ctx, hidden_sorted.data(), mod_seq_opt, out_velocity);
     }
 
 private:
@@ -947,48 +1037,61 @@ private:
             std::uint32_t tok;
             float         prob;
         };
-        std::vector<std::vector<Assignment>> buckets(E);
-        std::vector<std::pair<float, std::uint32_t>> cand(E);
-        std::vector<float> raw_scores(E);
 
-        for (std::uint32_t h = 0; h < H; ++h) {
-            for (auto & b : buckets) b.clear();
-            for (std::uint32_t s = 0; s < T; ++s) {
-                const float * r_row = router_dots + static_cast<std::size_t>(s) * (H * E) + h * E;
+        auto route_head_range = [&](std::uint32_t h0, std::uint32_t h1) {
+            std::vector<std::vector<Assignment>> buckets(E);
+            std::vector<std::pair<float, std::uint32_t>> cand(E);
+            std::vector<float> raw_scores(E);
+
+            for (std::uint32_t h = h0; h < h1; ++h) {
+                for (auto & b : buckets) b.clear();
+                for (std::uint32_t s = 0; s < T; ++s) {
+                    const float * r_row = router_dots + static_cast<std::size_t>(s) * (H * E) + h * E;
+                    for (std::uint32_t e = 0; e < E; ++e) {
+                        const float sc = 1.0f / (1.0f + std::exp(-r_row[e]));
+                        raw_scores[e] = sc;
+                        cand[e] = {sc + router_b[h * E + e], e};
+                    }
+                    std::partial_sort(cand.begin(), cand.begin() + K, cand.end(),
+                                      [](const auto & a, const auto & b) {
+                                          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                                      });
+                    float l1 = 0.0f;
+                    for (std::uint32_t k = 0; k < K; ++k) l1 += raw_scores[cand[k].second];
+                    const float inv_l1 = hdr_.moe_route_scale / std::max(l1, 1.0e-12f);
+                    for (std::uint32_t k = 0; k < K; ++k) {
+                        const std::uint32_t eid = cand[k].second;
+                        buckets[eid].push_back({s, raw_scores[eid] * inv_l1});
+                    }
+                }
+
+                HeadPlan & hp = plans[h];
+                hp.exp_off.assign(E, 0u);
+                hp.exp_cnt.assign(E, 0u);
+                hp.tok_ids.reserve(static_cast<std::size_t>(T) * K);
+                hp.probs.reserve(static_cast<std::size_t>(T) * K);
                 for (std::uint32_t e = 0; e < E; ++e) {
-                    const float sc = 1.0f / (1.0f + std::exp(-r_row[e]));
-                    raw_scores[e] = sc;
-                    cand[e] = {sc + router_b[h * E + e], e};
-                }
-                std::partial_sort(cand.begin(), cand.begin() + K, cand.end(),
-                                  [](const auto & a, const auto & b) {
-                                      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-                                  });
-                float l1 = 0.0f;
-                for (std::uint32_t k = 0; k < K; ++k) l1 += raw_scores[cand[k].second];
-                const float inv_l1 = hdr_.moe_route_scale / std::max(l1, 1.0e-12f);
-                for (std::uint32_t k = 0; k < K; ++k) {
-                    const std::uint32_t eid = cand[k].second;
-                    buckets[eid].push_back({s, raw_scores[eid] * inv_l1});
+                    if (buckets[e].empty()) continue;
+                    if (e < hp.e_min) hp.e_min = e;
+                    if (e > hp.e_max) hp.e_max = e;
+                    hp.exp_off[e] = static_cast<std::uint32_t>(hp.tok_ids.size());
+                    hp.exp_cnt[e] = static_cast<std::uint32_t>(buckets[e].size());
+                    for (const auto & asg : buckets[e]) {
+                        hp.tok_ids.push_back(asg.tok);
+                        hp.probs.push_back(asg.prob);
+                    }
                 }
             }
+        };
 
-            HeadPlan & hp = plans[h];
-            hp.exp_off.assign(E, 0u);
-            hp.exp_cnt.assign(E, 0u);
-            hp.tok_ids.reserve(static_cast<std::size_t>(T) * K);
-            hp.probs.reserve(static_cast<std::size_t>(T) * K);
-            for (std::uint32_t e = 0; e < E; ++e) {
-                if (buckets[e].empty()) continue;
-                if (e < hp.e_min) hp.e_min = e;
-                if (e > hp.e_max) hp.e_max = e;
-                hp.exp_off[e] = static_cast<std::uint32_t>(hp.tok_ids.size());
-                hp.exp_cnt[e] = static_cast<std::uint32_t>(buckets[e].size());
-                for (const auto & asg : buckets[e]) {
-                    hp.tok_ids.push_back(asg.tok);
-                    hp.probs.push_back(asg.prob);
-                }
+        if (H >= 4u && T >= 64u) {
+            std::thread r_thrs[4];
+            for (std::uint32_t ti = 0; ti < 4u; ++ti) {
+                r_thrs[ti] = std::thread(route_head_range, (H * ti) / 4u, (H * (ti + 1u)) / 4u);
             }
+            for (std::uint32_t ti = 0; ti < 4u; ++ti) r_thrs[ti].join();
+        } else {
+            route_head_range(0u, H);
         }
 
         // Helper to O_DIRECT stream active expert span [e_min..e_max] of head h into gpu_moe_ring_[h & 1]
@@ -1143,9 +1246,9 @@ private:
         return true;
     }
 
-    bool run_owned_layers_gpu(
+    bool run_owned_layers_gpu_ptr(
         const ForwardContext & ctx,
-        std::vector<float> &   hidden_sorted
+        float *                hidden_sorted_ptr
     ) noexcept {
         const std::uint32_t T = ctx.total;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
@@ -1155,7 +1258,10 @@ private:
         std::memcpy(ws_inv_perm_.ptr, ctx.inv_perm.data(),   T * sizeof(std::int32_t));
         std::memcpy(ws_mod_.ptr,      ctx.mod_sorted.data(), T * sizeof(std::int32_t));
         std::memcpy(ws_rope_.ptr,     ctx.rope_seq.data(),   static_cast<std::size_t>(T) * hdr_.head_dim * sizeof(float));
-        std::memcpy(ws_streams_.ptr,  hidden_sorted.data(),  static_cast<std::size_t>(T) * W * sizeof(float));
+        const bool in_place_uma = (reinterpret_cast<std::uint8_t *>(hidden_sorted_ptr) == ws_streams_.ptr);
+        if (!in_place_uma) {
+            std::memcpy(ws_streams_.ptr, hidden_sorted_ptr, static_cast<std::size_t>(T) * W * sizeof(float));
+        }
 
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
             const std::string pfx = "block.layers." + std::to_string(l) + ".";
@@ -1176,7 +1282,9 @@ private:
             }
         }
 
-        std::memcpy(hidden_sorted.data(), ws_streams_.ptr, static_cast<std::size_t>(T) * W * sizeof(float));
+        if (!in_place_uma) {
+            std::memcpy(hidden_sorted_ptr, ws_streams_.ptr, static_cast<std::size_t>(T) * W * sizeof(float));
+        }
         return true;
     }
 #endif

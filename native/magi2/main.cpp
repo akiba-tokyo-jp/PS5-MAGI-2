@@ -231,17 +231,19 @@ bool execute_single_step(
     std::vector<float> &       out_velocity
 ) noexcept {
     magi2::ForwardContext ctx;
-    std::vector<float> hidden_sorted;
-    if (!engine.run_pre_adapter_and_sort(
+    std::vector<float> cpu_fallback;
+    float * streams_ptr = engine.acquire_streams_ptr(total, cpu_fallback);
+    if (!streams_ptr) return false;
+    if (!engine.run_pre_adapter_and_sort_ptr(
             x_seq, text_rows, coords_seq, coord_cols, mod_seq, time_seq, time_dim,
-            total, valid, ctx, hidden_sorted)) {
+            total, valid, ctx, streams_ptr)) {
         return false;
     }
-    if (!engine.run_owned_layers(ctx, hidden_sorted)) {
+    if (!engine.run_owned_layers_ptr(ctx, streams_ptr)) {
         return false;
     }
     if (engine.header().role == MAGI2_ROLE_STANDALONE) {
-        return engine.run_unsort_and_post_adapter(ctx, hidden_sorted, mod_seq, out_velocity);
+        return engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, out_velocity);
     }
     if (!tail_rpc.is_connected()) {
         if (cfg.peer_host.empty() || !tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
@@ -254,8 +256,8 @@ bool execute_single_step(
         }
     }
     const std::uint32_t W = engine.header().num_streams * engine.header().hidden_size;
-    return tail_rpc.forward_tail(
-        session_id, step_idx, wire_dtype, total, valid, W, hidden_sorted, out_velocity);
+    return tail_rpc.forward_tail_ptr(
+        session_id, step_idx, wire_dtype, total, valid, W, streams_ptr, out_velocity);
 }
 
 void handle_http_client(
