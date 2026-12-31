@@ -1921,7 +1921,9 @@ private:
             }
         }
         // Phase 1b: Full-duplex Reduce-Scatter TCP exchange
+        errno = 0;
         if (!tp_comm_.exchange(tp_comm_.user, ws_wire_tx_.ptr, ws_wire_rx_.ptr, pkt_bytes)) {
+            std::snprintf(last_err_, sizeof(last_err_), "tp2_rs_exchange_failed(errno=%d)", errno);
             return false;
         }
         // Phase 1c: Single-dispatch GPU Decode + BF16 Sum + Re-Encode tx Q8 + Exact Local BF16 Writeback
@@ -1940,7 +1942,9 @@ private:
             }
         }
         // Phase 2a: Full-duplex All-Gather TCP exchange
+        errno = 0;
         if (!tp_comm_.exchange(tp_comm_.user, ws_wire_tx_.ptr, ws_wire_rx_.ptr, pkt_bytes)) {
+            std::snprintf(last_err_, sizeof(last_err_), "tp2_ag_exchange_failed(errno=%d)", errno);
             return false;
         }
         // Phase 2b: Fuse recv-half Q8 decode + mHC.post into next open batch
@@ -2484,13 +2488,17 @@ private:
                 if (!vk_ctx_.begin_batch() ||
                     !record_v3_attention_block(l, num_modality, ctx, true) ||
                     !vk_ctx_.submit_and_wait()) {
-                    std::snprintf(last_err_, sizeof(last_err_), "v3_dense_attn_L%u:%s", l, vk_ctx_.last_error());
+                    if (last_err_[0] == '\0') {
+                        std::snprintf(last_err_, sizeof(last_err_), "v3_dense_attn_L%u:%s", l, vk_ctx_.last_error());
+                    }
                     return false;
                 }
                 if (!vk_ctx_.begin_batch() ||
                     !record_v3_dense_mlp_block(l, num_modality, ctx) ||
                     !vk_ctx_.submit_and_wait()) {
-                    std::snprintf(last_err_, sizeof(last_err_), "v3_dense_mlp_L%u:%s", l, vk_ctx_.last_error());
+                    if (last_err_[0] == '\0') {
+                        std::snprintf(last_err_, sizeof(last_err_), "v3_dense_mlp_L%u:%s", l, vk_ctx_.last_error());
+                    }
                     return false;
                 }
             } else {

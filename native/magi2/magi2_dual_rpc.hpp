@@ -14,10 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -66,76 +64,30 @@ inline void enable_tcp_nodelay(int fd) noexcept {
     (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    int sndbuf = 8 << 20;
-    int rcvbuf = 8 << 20;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    // FreeBSD/Orbis OS rejects SO_SNDBUF/SO_RCVBUF > kern.ipc.maxsockbuf with ENOBUFS instead of clamping; cascade down
+    const int kBufSizes[5] = {4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10};
+    for (int sz : kBufSizes) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (int sz : kBufSizes) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
 }
 
-// Deadlock-free, zero-thread-spawn full-duplex bidirectional TCP exchange for TP=2 Ring All-Reduce
+// Orbis-OS sandbox-safe, zero-thread, deadlock-free full-duplex TCP exchange using 16 KiB lockstep chunks
+// (avoids fcntl/O_NONBLOCK/poll restrictions in PS5 BigApp sandbox while keeping both 1GbE directions saturated)
 inline bool socket_exchange_fullduplex(int fd, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
     if (nbytes == 0u) return true;
     if (fd < 0 || !tx_buf || !rx_buf) return false;
-    const int orig_fl = ::fcntl(fd, F_GETFL, 0);
-    if (orig_fl < 0) return false;
-    const bool was_nonblock = (orig_fl & O_NONBLOCK) != 0;
-    if (!was_nonblock && ::fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK) != 0) {
-        return false;
-    }
-    struct RestoreFl {
-        int  s;
-        int  fl;
-        bool active;
-        ~RestoreFl() noexcept {
-            if (active) (void)::fcntl(s, F_SETFL, fl);
-        }
-    } guard{fd, orig_fl, !was_nonblock};
-
-    int send_flags = 0;
-#ifdef MSG_NOSIGNAL
-    send_flags |= MSG_NOSIGNAL;
-#endif
+    static constexpr std::size_t kChunkBytes = 16384u;
     const auto * tx = static_cast<const std::uint8_t *>(tx_buf);
     auto *       rx = static_cast<std::uint8_t *>(rx_buf);
-    std::size_t sent = 0u;
-    std::size_t got  = 0u;
-    while (sent < nbytes || got < nbytes) {
-        while (sent < nbytes) {
-            const ssize_t n = ::send(fd, tx + sent, nbytes - sent, send_flags);
-            if (n > 0) {
-                sent += static_cast<std::size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            } else {
-                return false;
-            }
-        }
-        while (got < nbytes) {
-            const ssize_t n = ::recv(fd, rx + got, nbytes - got, 0);
-            if (n > 0) {
-                got += static_cast<std::size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            } else {
-                return false;
-            }
-        }
-        if (sent < nbytes || got < nbytes) {
-            pollfd pfd{};
-            pfd.fd = fd;
-            pfd.events = static_cast<short>((sent < nbytes ? POLLOUT : 0) | (got < nbytes ? POLLIN : 0));
-            const int prc = ::poll(&pfd, 1, 600000);
-            if (prc < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (prc == 0) return false;
-            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
-        }
+    std::size_t off = 0u;
+    while (off < nbytes) {
+        const std::size_t step = (nbytes - off > kChunkBytes) ? kChunkBytes : (nbytes - off);
+        if (!socket_write_all(fd, tx + off, step)) return false;
+        if (!socket_read_all(fd, rx + off, step)) return false;
+        off += step;
     }
     return true;
 }
