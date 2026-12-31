@@ -736,7 +736,7 @@ void handle_http_client(
                     }
                     ctx.use_spark_step     = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
                     ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
-                    ctx.use_moe_prune_step = (lh.steps >= 5u && step >= 1u && (step + 1u < lh.steps));
+                    ctx.use_moe_prune_step = false;
                     if (!engine.run_owned_layers_ptr(ctx, streams_ptr) ||
                         !engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, vel)) {
                         ok = false;

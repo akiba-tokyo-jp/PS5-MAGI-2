@@ -972,7 +972,7 @@ inline bool serve_tail_rpc_connection(
                         }
                         cached_ctx.use_spark_step     = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
                         cached_ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
-                        cached_ctx.use_moe_prune_step = (lh.steps >= 5u && step >= 1u && (step + 1u < lh.steps));
+                        cached_ctx.use_moe_prune_step = false;
                         const bool need_euler = (step + 1u < lh.steps);
                         if (!tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
                             (need_euler && !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity))) {
