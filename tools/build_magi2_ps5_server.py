@@ -33,6 +33,7 @@ SHADER_SPECS: list[tuple[str, str]] = [
     ("ps5_magi2_v3_unpack_rot.comp", "kSpvPs5Magi2V3UnpackRot"),
     ("ps5_magi2_v3_gemm.comp", "kSpvPs5Magi2V3Gemm"),
     ("ps5_magi2_v3_flash_attn.comp", "kSpvPs5Magi2V3FlashAttn"),
+    ("ps5_magi2_v3_tp_comm.comp", "kSpvPs5Magi2V3TpComm"),
 ]
 
 

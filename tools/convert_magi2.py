@@ -61,6 +61,8 @@ MAGI2_PLANAR_CB_BYTES = 64
 MAGI2_ROLE_STANDALONE = 0
 MAGI2_ROLE_HEAD = 1
 MAGI2_ROLE_TAIL = 2
+MAGI2_ROLE_TP0 = 3
+MAGI2_ROLE_TP1 = 4
 
 MAGI2_TRUNK_MAGIC = b"MG2TRK01"
 MAGI2_MOE_MAGIC = b"MG2MOE21"
@@ -361,6 +363,8 @@ def pack_trunk_file(
     layer_end_inc: int,
     tensors: list[tuple[str, int, tuple[int, ...], bytes]],
     dmd2_fused: bool,
+    tp_degree: int = 1,
+    tp_rank: int = 0,
 ) -> dict[str, Any]:
     """Write an isolated `MG2TRK01` GDDR6 trunk file with <= 1.987 GiB bank suballocation checks."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -421,7 +425,7 @@ def pack_trunk_file(
     moe_cfg = cfg.get("moe_config", {})
     mhc_cfg = cfg.get("mhc_config", {})
     hdr = struct.pack(
-        "<8s15If8IQQB7s",
+        "<8s15If8IQQ3B5s",
         MAGI2_TRUNK_MAGIC,
         1,  # version
         role,
@@ -450,7 +454,9 @@ def pack_trunk_file(
         data_offset,
         total_file_bytes,
         1 if dmd2_fused else 0,
-        b"\x00" * 7,
+        int(tp_degree),
+        int(tp_rank),
+        b"\x00" * 5,
     )
     assert len(hdr) == 128
 
@@ -479,15 +485,99 @@ def pack_trunk_file(
             f.write(tail_pad)
             h.update(tail_pad)
 
+    role_names = {
+        MAGI2_ROLE_HEAD: "head",
+        MAGI2_ROLE_TAIL: "tail",
+        MAGI2_ROLE_TP0: "tp0",
+        MAGI2_ROLE_TP1: "tp1",
+    }
     return {
         "path": str(out_path),
-        "role": "head" if role == MAGI2_ROLE_HEAD else ("tail" if role == MAGI2_ROLE_TAIL else "standalone"),
+        "role": role_names.get(role, "standalone"),
+        "tp_degree": tp_degree,
+        "tp_rank": tp_rank,
         "bytes": total_file_bytes,
         "sha256": h.hexdigest(),
         "num_tensors": num_tensors,
         "num_banks": len(bank_sizes),
         "bank_bytes": bank_sizes,
     }
+
+
+def make_tp2_local_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return per-rank local geometry config for TP=2 full-40L Tensor+Head-Parallel execution."""
+    out = dict(cfg)
+    moe = dict(cfg["moe_config"])
+    mid = int(moe.get("split_merge_intermediate_size") or cfg["hidden_size"])
+    out["num_heads_q"] = int(cfg["num_heads_q"]) // 2
+    out["num_heads_kv"] = int(cfg["num_heads_kv"]) // 2
+    out["intermediate_size"] = int(cfg["intermediate_size"]) // 2
+    moe["split_merge_intermediate_size"] = mid // 2
+    moe["num_heads"] = int(moe["num_heads"]) // 2
+    moe["shared_expert_intermediate_size"] = int(moe["shared_expert_intermediate_size"]) // 2
+    moe["modality_specific_expert_intermediate_size"] = int(moe["modality_specific_expert_intermediate_size"]) // 2
+    out["moe_config"] = moe
+    return out
+
+
+def shard_trunk_tensor_tp2(
+    tensor_name: str,
+    t_f32: torch.Tensor,
+    cfg: dict[str, Any],
+    num_mod: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split a non-MoE trunk tensor into exact (rank0_shard, rank1_shard) for TP=2."""
+    C = int(cfg["hidden_size"])
+    D = int(cfg["head_dim"])
+    Hq = int(cfg["num_heads_q"])
+    Hkv = int(cfg["num_heads_kv"])
+    F = int(cfg["intermediate_size"])
+    moe_cfg = cfg["moe_config"]
+    mid = int(moe_cfg.get("split_merge_intermediate_size") or C)
+    Hm = int(moe_cfg["num_heads"])
+    Em = int(moe_cfg["num_experts"])
+    f_shr = int(moe_cfg["shared_expert_intermediate_size"])
+    f_mod = int(moe_cfg["modality_specific_expert_intermediate_size"])
+
+    hq2, hkv2, f2, mid2 = Hq // 2, Hkv // 2, F // 2, mid // 2
+    fs2, fm2, re2 = f_shr // 2, f_mod // 2, (Hm // 2) * Em
+
+    if tensor_name.endswith(".attention.sinks"):
+        return t_f32[:hq2].contiguous(), t_f32[hq2:].contiguous()
+    if tensor_name.endswith(".attention.linear_g.weight"):
+        v = t_f32.view(num_mod, Hq, C)
+        return v[:, :hq2, :].reshape(-1, C).contiguous(), v[:, hq2:, :].reshape(-1, C).contiguous()
+    if tensor_name.endswith(".attention.linear_qkv.weight"):
+        v = t_f32.view(num_mod, Hq + 2 * Hkv, D, C)
+        r0 = torch.cat([v[:, :hq2], v[:, Hq : Hq + hkv2], v[:, Hq + Hkv : Hq + Hkv + hkv2]], dim=1).reshape(-1, C).contiguous()
+        r1 = torch.cat([v[:, hq2:Hq], v[:, Hq + hkv2 : Hq + Hkv], v[:, Hq + Hkv + hkv2 :]], dim=1).reshape(-1, C).contiguous()
+        return r0, r1
+    if tensor_name.endswith(".attention.linear_proj.weight"):
+        return t_f32[:, : hq2 * D].contiguous(), t_f32[:, hq2 * D :].contiguous()
+    if tensor_name.endswith(".mlp.gate_up_proj.weight"):
+        v = t_f32.view(num_mod, 2, F, C)
+        return v[:, :, :f2, :].reshape(-1, C).contiguous(), v[:, :, f2:, :].reshape(-1, C).contiguous()
+    if tensor_name.endswith(".mlp.down_proj.weight"):
+        return t_f32[:, :f2].contiguous(), t_f32[:, f2:].contiguous()
+    if tensor_name.endswith(".mlp.shared_gate_up_proj.weight"):
+        v = t_f32.view(2, f_shr, C)
+        return v[:, :fs2, :].reshape(-1, C).contiguous(), v[:, fs2:, :].reshape(-1, C).contiguous()
+    if tensor_name.endswith(".mlp.shared_down_proj.weight"):
+        return t_f32[:, :fs2].contiguous(), t_f32[:, fs2:].contiguous()
+    if tensor_name.endswith(".mlp.modality_gate_up_proj.weight"):
+        v = t_f32.view(3, 2, f_mod, C)
+        return v[:, :, :fm2, :].reshape(-1, C).contiguous(), v[:, :, fm2:, :].reshape(-1, C).contiguous()
+    if tensor_name.endswith(".mlp.modality_down_proj.weight"):
+        return t_f32[:, :fm2].contiguous(), t_f32[:, fm2:].contiguous()
+    if tensor_name.endswith(".mlp.split_linear.weight"):
+        return t_f32[:mid2, :].contiguous(), t_f32[mid2:, :].contiguous()
+    if tensor_name.endswith(".mlp.merge_linear.weight"):
+        return t_f32[:, :mid2].contiguous(), t_f32[:, mid2:].contiguous()
+    if tensor_name.endswith(".mlp.moe_mlp.router.weight"):
+        return t_f32[:re2, :].contiguous(), t_f32[re2:, :].contiguous()
+    if tensor_name.endswith(".mlp.moe_mlp.router.expert_bias"):
+        return t_f32[:re2].contiguous(), t_f32[re2:].contiguous()
+    return t_f32, t_f32
 
 
 def pack_moe_layer_bundle(
@@ -769,6 +859,7 @@ def pack_moe_w3a8_layer_bundle(
     expert_interm: int,
     w3a8_dir: Path,
     weight_map: dict[str, str],
+    expert_offset: int = 0,
     chunk_experts: int = 128,
 ) -> dict[str, Any]:
     """Zero-loss O_DIRECT packer for AtomicChat/MAGI-2-W3A8 3-bit integer-grid (+ ConvRot-256) MoE experts."""
@@ -840,8 +931,10 @@ def pack_moe_w3a8_layer_bundle(
                 out_f.write(blk)
                 h.update(blk)
 
-            for e0 in range(0, total_experts, chunk_experts):
-                e1 = min(total_experts, e0 + chunk_experts)
+            for rel_e0 in range(0, total_experts, chunk_experts):
+                rel_e1 = min(total_experts, rel_e0 + chunk_experts)
+                e0 = expert_offset + rel_e0
+                e1 = expert_offset + rel_e1
                 g_pk = gu_pk_sl[e0:e1].view(torch.uint8).contiguous().numpy()
                 g_sr = gu_sr_sl[e0:e1].view(torch.uint8).contiguous().numpy()
                 g_sc = gu_sc_sl[e0:e1].to(torch.float32).reshape(e1 - e0, gu_rows).contiguous().numpy()
@@ -942,6 +1035,7 @@ def convert_downloaded_magi2(
     prefer_iq4: bool = True,
     trunk_dtype: str = "iq4_xs",
     moe_source: str = "auto",
+    parallel_mode: str = "pp2",
     moe_dtype: int | None = None,
     layers_filter: set[int] | None = None,
     skip_trunk: bool = False,
@@ -1011,45 +1105,86 @@ def convert_downloaded_magi2(
         else:
             raise FileNotFoundError(f"No complete non-MoE trunk shards found under {models_dir / 'dit'}")
 
-        for key, t_f32 in raw_items:
-            if key.startswith("block.layers."):
-                l_idx = int(key.split(".")[2])
-                target = head_tensors if l_idx <= head_end else tail_tensors
-                num_mod = 3 if (l_idx in mm_layers or ".modality_" in key) else 1
-            elif key.startswith("pre_adapter."):
-                target = head_tensors
-                num_mod = 1
-            elif key.startswith("post_adapter."):
-                target = tail_tensors
-                num_mod = 1
-            else:
-                continue
+        if parallel_mode == "tp2":
+            for key, t_f32 in raw_items:
+                if key.startswith("block.layers."):
+                    l_idx = int(key.split(".")[2])
+                    num_mod = 3 if (l_idx in mm_layers or ".modality_" in key) else 1
+                elif key.startswith("pre_adapter.") or key.startswith("post_adapter."):
+                    num_mod = 1
+                else:
+                    continue
+                t_fused = fuse_lora_into_weight(key, t_f32, lora_map, num_modality=num_mod)
+                s0, s1 = shard_trunk_tensor_tp2(key, t_fused, cfg, num_mod)
+                for rank_t, target in ((s0, head_tensors), (s1, tail_tensors)):
+                    shp = tuple(int(s) for s in rank_t.shape)
+                    dt = choose_trunk_dtype(key, shp[-1], prefer_iq4=prefer_iq4, trunk_dtype=trunk_dtype)
+                    raw = quantize_tensor_2d(lib, rank_t, dt)
+                    target.append((key, dt, shp, raw))
 
-            orig_shape = tuple(int(s) for s in t_f32.shape)
-            t_fused = fuse_lora_into_weight(key, t_f32, lora_map, num_modality=num_mod)
-            cols = orig_shape[-1]
-            dt = choose_trunk_dtype(key, cols, prefer_iq4=prefer_iq4, trunk_dtype=trunk_dtype)
-            raw = quantize_tensor_2d(lib, t_fused, dt)
-            target.append((key, dt, orig_shape, raw))
+            tp_cfg = make_tp2_local_cfg(cfg)
+            head_trk_rec = pack_trunk_file(
+                out_dir / "head/magi2-head.mg2trk",
+                role=MAGI2_ROLE_TP0,
+                cfg=tp_cfg,
+                layer_start=0,
+                layer_end_inc=num_layers - 1,
+                tensors=head_tensors,
+                dmd2_fused=bool(lora_map),
+                tp_degree=2,
+                tp_rank=0,
+            )
+            tail_trk_rec = pack_trunk_file(
+                out_dir / "tail/magi2-tail.mg2trk",
+                role=MAGI2_ROLE_TP1,
+                cfg=tp_cfg,
+                layer_start=0,
+                layer_end_inc=num_layers - 1,
+                tensors=tail_tensors,
+                dmd2_fused=bool(lora_map),
+                tp_degree=2,
+                tp_rank=1,
+            )
+        else:
+            for key, t_f32 in raw_items:
+                if key.startswith("block.layers."):
+                    l_idx = int(key.split(".")[2])
+                    target = head_tensors if l_idx <= head_end else tail_tensors
+                    num_mod = 3 if (l_idx in mm_layers or ".modality_" in key) else 1
+                elif key.startswith("pre_adapter."):
+                    target = head_tensors
+                    num_mod = 1
+                elif key.startswith("post_adapter."):
+                    target = tail_tensors
+                    num_mod = 1
+                else:
+                    continue
 
-        head_trk_rec = pack_trunk_file(
-            out_dir / "head/magi2-head.mg2trk",
-            role=MAGI2_ROLE_HEAD,
-            cfg=cfg,
-            layer_start=0,
-            layer_end_inc=head_end,
-            tensors=head_tensors,
-            dmd2_fused=bool(lora_map),
-        )
-        tail_trk_rec = pack_trunk_file(
-            out_dir / "tail/magi2-tail.mg2trk",
-            role=MAGI2_ROLE_TAIL,
-            cfg=cfg,
-            layer_start=head_end + 1,
-            layer_end_inc=num_layers - 1,
-            tensors=tail_tensors,
-            dmd2_fused=bool(lora_map),
-        )
+                orig_shape = tuple(int(s) for s in t_f32.shape)
+                t_fused = fuse_lora_into_weight(key, t_f32, lora_map, num_modality=num_mod)
+                cols = orig_shape[-1]
+                dt = choose_trunk_dtype(key, cols, prefer_iq4=prefer_iq4, trunk_dtype=trunk_dtype)
+                raw = quantize_tensor_2d(lib, t_fused, dt)
+                target.append((key, dt, orig_shape, raw))
+
+            head_trk_rec = pack_trunk_file(
+                out_dir / "head/magi2-head.mg2trk",
+                role=MAGI2_ROLE_HEAD,
+                cfg=cfg,
+                layer_start=0,
+                layer_end_inc=head_end,
+                tensors=head_tensors,
+                dmd2_fused=bool(lora_map),
+            )
+            tail_trk_rec = pack_trunk_file(
+                out_dir / "tail/magi2-tail.mg2trk",
+                role=MAGI2_ROLE_TAIL,
+                cfg=cfg,
+                layer_start=head_end + 1,
+                layer_end_inc=num_layers - 1,
+                tensors=tail_tensors,
+                dmd2_fused=bool(lora_map),
+            )
 
     moe_receipts = []
     if not skip_moe:
@@ -1061,6 +1196,36 @@ def convert_downloaded_magi2(
         for l_idx in sorted(moe_layers):
             if layers_filter is not None and l_idx not in layers_filter:
                 continue
+            if parallel_mode == "tp2":
+                w3a8_needed_keys = [
+                    f"block.layers.{l_idx}.mlp.moe_mlp.{mat}.{sfx}"
+                    for mat in ("W_gate_up", "W_down")
+                    for sfx in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook")
+                ]
+                w3a8_ready = bool(w3a8_wmap) and all(
+                    k in w3a8_wmap and (w3a8_dir / w3a8_wmap[k]).is_file() for k in w3a8_needed_keys
+                )
+                if not w3a8_ready:
+                    raise FileNotFoundError(f"Missing W3A8 MoE layer {l_idx} shards under {w3a8_dir} for TP=2")
+                half_heads = n_heads // 2
+                half_experts = half_heads * n_exp
+                for role_sub, exp_off in (("head", 0), ("tail", half_experts)):
+                    b_out = out_dir / role_sub / f"moe_layer_{l_idx:02d}.mg2moe"
+                    print(f"[PACK-W3A8-TP2] Layer {l_idx:02d} (experts {exp_off}..{exp_off + half_experts - 1}) -> {role_sub}/{b_out.name}", flush=True)
+                    rec = pack_moe_w3a8_layer_bundle(
+                        b_out,
+                        layer_index=l_idx,
+                        num_heads=half_heads,
+                        experts_per_head=n_exp,
+                        d_head=d_head,
+                        expert_interm=f_exp,
+                        w3a8_dir=w3a8_dir,
+                        weight_map=w3a8_wmap,
+                        expert_offset=exp_off,
+                    )
+                    moe_receipts.append(rec)
+                continue
+
             role_sub = "head" if l_idx <= head_end else "tail"
             bundle_out = out_dir / role_sub / f"moe_layer_{l_idx:02d}.mg2moe"
 
@@ -1180,6 +1345,12 @@ def main() -> None:
         help="MoE bundle source selection (default: auto; use w3a8 for AtomicChat/MAGI-2-W3A8)",
     )
     parser.add_argument(
+        "--parallel-mode",
+        choices=("pp2", "tp2"),
+        default="pp2",
+        help="Dual-PS5 execution topology: pp2 (20+20L pipeline) or tp2 (40L full-parallel Tensor+Head split)",
+    )
+    parser.add_argument(
         "--layers",
         type=str,
         default=None,
@@ -1199,6 +1370,7 @@ def main() -> None:
         lora_path=args.lora,
         trunk_dtype=args.trunk_dtype,
         moe_source=args.moe_source,
+        parallel_mode=args.parallel_mode,
         layers_filter=lfilter,
         skip_trunk=args.skip_trunk,
         skip_moe=args.skip_moe,

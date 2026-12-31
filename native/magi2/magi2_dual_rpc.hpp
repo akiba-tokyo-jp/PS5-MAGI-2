@@ -57,10 +57,32 @@ inline bool socket_read_all(int fd, void * buf, std::size_t len) noexcept {
 inline void enable_tcp_nodelay(int fd) noexcept {
     int one = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    int sndbuf = 4 << 20;
-    int rcvbuf = 4 << 20;
+    int sndbuf = 8 << 20;
+    int rcvbuf = 8 << 20;
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+}
+
+// Deadlock-free full-duplex bidirectional TCP exchange for TP=2 Ring All-Reduce
+inline bool socket_exchange_fullduplex(int fd, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
+    if (nbytes == 0u) return true;
+    if (fd < 0 || !tx_buf || !rx_buf) return false;
+    bool tx_ok = false;
+    std::thread tx_thr([&]() noexcept {
+        tx_ok = socket_write_all(fd, tx_buf, nbytes);
+    });
+    const bool rx_ok = socket_read_all(fd, rx_buf, nbytes);
+    tx_thr.join();
+    return tx_ok && rx_ok;
+}
+
+inline bool fd_tp_exchange_cb(void * user, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
+    const int fd = *static_cast<const int *>(user);
+    return socket_exchange_fullduplex(fd, tx_buf, rx_buf, nbytes);
+}
+
+inline float tp_shift_schedule(float t, float s) noexcept {
+    return (s * t) / (1.0f + (s - 1.0f) * t);
 }
 
 inline std::size_t wire_row_bytes(int wire_dtype, std::uint32_t wide_hidden) noexcept {
@@ -356,6 +378,76 @@ public:
     }
 
     std::uint32_t last_tail_us() const noexcept { return last_tail_us_; }
+    int           raw_fd() const noexcept { return fd_; }
+
+    TpCommChannel make_tp_comm(int wire_dtype) noexcept {
+        TpCommChannel ch{};
+        ch.exchange   = &fd_tp_exchange_cb;
+        ch.user       = &fd_;
+        ch.wire_dtype = wire_dtype;
+        return ch;
+    }
+
+    // Start lockstep TP=2 single step on TP1 peer, run TP0 locally with full-duplex Ring All-Reduces, and await TP1 completion
+    bool begin_tp_step(
+        std::uint32_t        session_id,
+        std::uint32_t        step_index,
+        int                  wire_dtype,
+        std::uint32_t        total,
+        std::uint32_t        valid,
+        std::uint32_t        n_text_rows,
+        std::uint32_t        coord_cols,
+        std::uint32_t        time_dim,
+        const void *         raw_step_body,
+        std::size_t          raw_step_bytes
+    ) noexcept {
+        if (fd_ < 0 || !raw_step_body) return false;
+        Magi2RpcReqHeader req{};
+        req.magic         = MAGI2_RPC_REQ_MAGIC;
+        req.cmd           = MAGI2_RPC_TP_STEP;
+        req.wire_dtype    = static_cast<std::uint16_t>(wire_dtype);
+        req.session_id    = session_id;
+        req.step_index    = step_index;
+        req.seq_total     = total;
+        req.seq_valid     = valid;
+        req.wide_hidden   = (n_text_rows & 0xFFFFu) | ((coord_cols & 0xFFu) << 16u) | ((time_dim & 0xFFu) << 24u);
+        req.payload_bytes = static_cast<std::uint32_t>(raw_step_bytes);
+        return socket_write_all(fd_, &req, sizeof(req)) &&
+               socket_write_all(fd_, raw_step_body, raw_step_bytes);
+    }
+
+    bool begin_tp_loop(
+        std::uint32_t        session_id,
+        int                  wire_dtype,
+        std::uint32_t        total,
+        std::uint32_t        valid,
+        const void *         raw_loop_packet,
+        std::size_t          raw_loop_bytes
+    ) noexcept {
+        if (fd_ < 0 || !raw_loop_packet) return false;
+        Magi2RpcReqHeader req{};
+        req.magic         = MAGI2_RPC_REQ_MAGIC;
+        req.cmd           = MAGI2_RPC_TP_LOOP;
+        req.wire_dtype    = static_cast<std::uint16_t>(wire_dtype);
+        req.session_id    = session_id;
+        req.seq_total     = total;
+        req.seq_valid     = valid;
+        req.payload_bytes = static_cast<std::uint32_t>(raw_loop_bytes);
+        return socket_write_all(fd_, &req, sizeof(req)) &&
+               socket_write_all(fd_, raw_loop_packet, raw_loop_bytes);
+    }
+
+    bool finish_tp_call(std::uint32_t * out_tail_us = nullptr) noexcept {
+        if (fd_ < 0) return false;
+        Magi2RpcRespHeader resp{};
+        if (!socket_read_all(fd_, &resp, sizeof(resp)) ||
+            resp.magic != MAGI2_RPC_RESP_MAGIC || resp.status != 0u) {
+            return false;
+        }
+        if (out_tail_us) *out_tail_us = resp.tail_compute_us;
+        last_tail_us_ = resp.tail_compute_us;
+        return true;
+    }
 
 private:
     int                       fd_           = -1;
@@ -484,6 +576,168 @@ inline bool serve_tail_rpc_connection(
             resp.tail_compute_us = static_cast<std::uint32_t>(dt_us);
             if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
             if (ok && !socket_write_all(client_fd, velocity.data(), resp.payload_bytes)) return false;
+        } else if (req.cmd == MAGI2_RPC_TP_STEP) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::uint32_t T = req.seq_total;
+            const std::uint32_t V = req.seq_valid;
+            const std::uint32_t n_txt = req.wide_hidden & 0xFFFFu;
+            const std::uint32_t c_cols = (req.wide_hidden >> 16u) & 0xFFu;
+            const std::uint32_t t_dim = (req.wide_hidden >> 24u) & 0xFFu;
+            const std::size_t x_b   = static_cast<std::size_t>(T) * 64u * sizeof(float);
+            const std::size_t txt_b = static_cast<std::size_t>(n_txt) * tail_engine.header().text_in_channels * sizeof(float);
+            const std::size_t crd_b = static_cast<std::size_t>(T) * c_cols * sizeof(float);
+            const std::size_t mod_b = static_cast<std::size_t>(T) * sizeof(std::int32_t);
+            const std::size_t tim_b = static_cast<std::size_t>(T) * t_dim * sizeof(float);
+            bool ok = (payload.size() == x_b + txt_b + crd_b + mod_b + tim_b);
+            if (ok) {
+                const std::uint8_t * p = payload.data();
+                const auto * x_seq      = reinterpret_cast<const float *>(p);        p += x_b;
+                const auto * text_rows  = reinterpret_cast<const float *>(p);        p += txt_b;
+                const auto * coords_seq = reinterpret_cast<const float *>(p);        p += crd_b;
+                const auto * mod_seq    = reinterpret_cast<const std::int32_t *>(p); p += mod_b;
+                const auto * time_seq   = reinterpret_cast<const float *>(p);
+                TpCommChannel comm{};
+                comm.exchange   = &fd_tp_exchange_cb;
+                comm.user       = &client_fd;
+                comm.wire_dtype = static_cast<int>(req.wire_dtype);
+                tail_engine.set_tp_comm(comm);
+
+                float * streams_ptr = tail_engine.acquire_streams_ptr(T, hidden_sorted);
+                ok = (streams_ptr != nullptr) &&
+                     tail_engine.run_pre_adapter_and_sort_ptr(
+                         x_seq, text_rows, coords_seq, c_cols, mod_seq, time_seq, t_dim,
+                         T, V, cached_ctx, streams_ptr) &&
+                     tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr);
+                tail_engine.set_tp_comm(TpCommChannel{});
+            }
+            const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (out_tail_us) out_tail_us->store(static_cast<std::uint32_t>(dt_us));
+            if (ok && out_steps_done) out_steps_done->store(req.step_index + 1u);
+            resp.status = ok ? 0u : 5u;
+            resp.tail_compute_us = static_cast<std::uint32_t>(dt_us);
+            if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
+        } else if (req.cmd == MAGI2_RPC_TP_LOOP) {
+            #pragma pack(push, 1)
+            struct TpLoopHdr {
+                char          magic[4];
+                std::uint32_t total;
+                std::uint32_t valid;
+                std::uint32_t video_tokens;
+                std::uint32_t video_t_frames;
+                std::uint32_t audio_tokens;
+                std::uint32_t n_text_rows;
+                std::uint32_t coord_cols;
+                std::uint32_t steps;
+                std::uint32_t has_first_frame;
+                std::uint32_t wire_dtype;
+                float         video_shift;
+                float         audio_shift;
+                std::uint32_t session_id;
+            };
+            #pragma pack(pop)
+            bool ok = (payload.size() >= sizeof(TpLoopHdr));
+            std::uint32_t last_dt_us = 0u;
+            if (ok) {
+                TpLoopHdr lh{};
+                std::memcpy(&lh, payload.data(), sizeof(lh));
+                const std::uint32_t vc = tail_engine.header().video_in_channels;
+                const std::uint32_t ac = tail_engine.header().audio_in_channels;
+                const std::uint32_t tc = tail_engine.header().text_in_channels;
+                const std::uint32_t hw = lh.video_tokens / (lh.video_t_frames > 0u ? lh.video_t_frames : 1u);
+                const std::size_t sx_b  = static_cast<std::size_t>(lh.total) * 64u * sizeof(float);
+                const std::size_t vi_b  = static_cast<std::size_t>(lh.video_tokens) * vc * sizeof(float);
+                const std::size_t ai_b  = static_cast<std::size_t>(lh.audio_tokens) * ac * sizeof(float);
+                const std::size_t ff_b  = lh.has_first_frame ? (static_cast<std::size_t>(hw) * vc * sizeof(float)) : 0u;
+                const std::size_t txt_b = static_cast<std::size_t>(lh.n_text_rows) * tc * sizeof(float);
+                const std::size_t crd_b = static_cast<std::size_t>(lh.total) * lh.coord_cols * sizeof(float);
+                const std::size_t mod_b = static_cast<std::size_t>(lh.total) * sizeof(std::int32_t);
+                ok = (std::memcmp(lh.magic, "MG2L", 4) == 0 && lh.steps > 0u && lh.video_t_frames > 0u &&
+                      payload.size() == sizeof(lh) + sx_b + vi_b + ai_b + ff_b + txt_b + crd_b + mod_b);
+                if (ok) {
+                    if (out_steps_done) out_steps_done->store(0u);
+                    const std::uint8_t * p = payload.data() + sizeof(lh);
+                    const auto * static_x   = reinterpret_cast<const float *>(p);        p += sx_b;
+                    const auto * vid_init   = reinterpret_cast<const float *>(p);        p += vi_b;
+                    const auto * aud_init   = reinterpret_cast<const float *>(p);        p += ai_b;
+                    const auto * ff_tok     = lh.has_first_frame ? reinterpret_cast<const float *>(p) : nullptr; p += ff_b;
+                    const auto * text_rows  = reinterpret_cast<const float *>(p);        p += txt_b;
+                    const auto * coords_seq = reinterpret_cast<const float *>(p);        p += crd_b;
+                    const auto * mod_seq    = reinterpret_cast<const std::int32_t *>(p);
+
+                    std::vector<float> video(vid_init, vid_init + static_cast<std::size_t>(lh.video_tokens) * vc);
+                    std::vector<float> audio(aud_init, aud_init + static_cast<std::size_t>(lh.audio_tokens) * ac);
+                    std::vector<float> x_step(static_cast<std::size_t>(lh.total) * 64u);
+                    std::vector<float> raw_t(lh.total, 0.0f);
+                    std::vector<float> time_feat(static_cast<std::size_t>(lh.total) * 64u);
+                    const std::uint32_t out_dim = std::max(vc, ac);
+
+                    TpCommChannel comm{};
+                    comm.exchange   = &fd_tp_exchange_cb;
+                    comm.user       = &client_fd;
+                    comm.wire_dtype = static_cast<int>(req.wire_dtype);
+                    tail_engine.set_tp_comm(comm);
+
+                    for (std::uint32_t step = 0; step < lh.steps; ++step) {
+                        const auto st0 = std::chrono::steady_clock::now();
+                        const float t_cur  = 1.0f - static_cast<float>(step) / static_cast<float>(lh.steps);
+                        const float t_next = 1.0f - static_cast<float>(step + 1u) / static_cast<float>(lh.steps);
+                        const float vt_cur  = tp_shift_schedule(t_cur, lh.video_shift);
+                        const float vt_next = tp_shift_schedule(t_next, lh.video_shift);
+                        const float at_cur  = tp_shift_schedule(t_cur, lh.audio_shift);
+                        const float at_next = tp_shift_schedule(t_next, lh.audio_shift);
+
+                        if (ff_tok) std::memcpy(video.data(), ff_tok, static_cast<std::size_t>(hw) * vc * sizeof(float));
+                        std::memcpy(x_step.data(), static_x, sx_b);
+                        std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                        for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                            std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
+                                        video.data() + static_cast<std::size_t>(i) * vc, vc * sizeof(float));
+                            raw_t[i] = (ff_tok && (i / hw) == 0u) ? 0.0f : vt_cur;
+                        }
+                        for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                            std::memcpy(x_step.data() + static_cast<std::size_t>(lh.video_tokens + i) * 64u,
+                                        audio.data() + static_cast<std::size_t>(i) * ac, ac * sizeof(float));
+                            raw_t[lh.video_tokens + i] = at_cur;
+                        }
+                        compute_sinusoidal_time_1d(raw_t.data(), lh.total, lh.valid, 64u, time_feat.data());
+
+                        float * streams_ptr = tail_engine.acquire_streams_ptr(lh.total, hidden_sorted);
+                        if (!streams_ptr ||
+                            !tail_engine.run_pre_adapter_and_sort_ptr(
+                                x_step.data(), text_rows, coords_seq, lh.coord_cols, mod_seq,
+                                time_feat.data(), 64u, lh.total, lh.valid, cached_ctx, streams_ptr) ||
+                            !tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
+                            !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity)) {
+                            ok = false;
+                            break;
+                        }
+
+                        const float dt_v = vt_cur - vt_next;
+                        const float dt_a = at_cur - at_next;
+                        for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                            const float * vr = velocity.data() + static_cast<std::size_t>(i) * out_dim;
+                            float * dst = video.data() + static_cast<std::size_t>(i) * vc;
+                            for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
+                        }
+                        if (ff_tok) std::memcpy(video.data(), ff_tok, static_cast<std::size_t>(hw) * vc * sizeof(float));
+                        for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                            const float * ar = velocity.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
+                            float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
+                            for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+                        }
+
+                        last_dt_us = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - st0).count());
+                        if (out_tail_us) out_tail_us->store(last_dt_us);
+                        if (out_steps_done) out_steps_done->store(step + 1u);
+                    }
+                    tail_engine.set_tp_comm(TpCommChannel{});
+                }
+            }
+            resp.status = ok ? 0u : 6u;
+            resp.tail_compute_us = last_dt_us;
+            if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
         } else if (req.cmd == MAGI2_RPC_CLOSE_SESSION) {
             active_session = 0;
             resp.status = 0u;

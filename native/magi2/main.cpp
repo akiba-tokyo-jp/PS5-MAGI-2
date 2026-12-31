@@ -8,11 +8,13 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -25,6 +27,10 @@ namespace {
 std::atomic<bool>          g_shutdown_requested{false};
 std::atomic<std::uint32_t> g_tail_last_compute_us{0u};
 std::atomic<std::uint32_t> g_tail_steps_completed{0u};
+std::atomic<std::uint32_t> g_active_layer{0u};
+std::atomic<std::uint32_t> g_active_step{0u};
+std::atomic<bool>          g_peer_connected{false};
+std::mutex                 g_infer_mtx;
 
 struct ServerConfig {
     std::string role        = "auto"; // "head", "tail", "standalone", or "auto"
@@ -84,6 +90,7 @@ void try_load_role_json(ServerConfig & cfg) {
         std::string wq = extract_json_string(js, "wire_quant");
         if (wq == "q4_0") cfg.wire_dtype = MAGI2_DTYPE_Q4_0;
         else if (wq == "f32") cfg.wire_dtype = MAGI2_DTYPE_F32;
+        else if (wq == "bf16") cfg.wire_dtype = MAGI2_DTYPE_BF16;
         else if (wq == "q8_0") cfg.wire_dtype = MAGI2_DTYPE_Q8_0;
         cfg.http_port = extract_json_int(js, "http_port", cfg.http_port);
         cfg.rpc_port  = extract_json_int(js, "rpc_port", cfg.rpc_port);
@@ -239,6 +246,53 @@ bool execute_single_step(
     std::vector<float> cpu_fallback;
     float * streams_ptr = engine.acquire_streams_ptr(total, cpu_fallback);
     if (!streams_ptr) return false;
+
+    if (engine.is_tp2()) {
+        if (!tail_rpc.is_connected()) {
+            if (cfg.peer_host.empty() || !tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
+                return false;
+            }
+            g_peer_connected.store(true);
+        }
+        const std::size_t x_b   = static_cast<std::size_t>(total) * 64u * sizeof(float);
+        const std::size_t n_txt = [&]() {
+            std::size_t cnt = 0;
+            for (std::uint32_t i = 0; i < total; ++i) if (mod_seq[i] == MAGI2_MOD_TEXT) ++cnt;
+            return cnt;
+        }();
+        const std::size_t txt_b = n_txt * engine.header().text_in_channels * sizeof(float);
+        const std::size_t crd_b = static_cast<std::size_t>(total) * coord_cols * sizeof(float);
+        const std::size_t mod_b = static_cast<std::size_t>(total) * sizeof(std::int32_t);
+        const std::size_t tim_b = static_cast<std::size_t>(total) * time_dim * sizeof(float);
+        std::vector<std::uint8_t> pkt(x_b + txt_b + crd_b + mod_b + tim_b);
+        std::uint8_t * wp = pkt.data();
+        std::memcpy(wp, x_seq, x_b);      wp += x_b;
+        std::memcpy(wp, text_rows, txt_b); wp += txt_b;
+        std::memcpy(wp, coords_seq, crd_b); wp += crd_b;
+        std::memcpy(wp, mod_seq, mod_b);  wp += mod_b;
+        std::memcpy(wp, time_seq, tim_b);
+        if (!tail_rpc.begin_tp_step(session_id, step_idx, wire_dtype, total, valid,
+                                    static_cast<std::uint32_t>(n_txt), coord_cols, time_dim,
+                                    pkt.data(), pkt.size())) {
+            return false;
+        }
+        engine.set_tp_comm(tail_rpc.make_tp_comm(wire_dtype));
+        const bool ok_local =
+            engine.run_pre_adapter_and_sort_ptr(
+                x_seq, text_rows, coords_seq, coord_cols, mod_seq, time_seq, time_dim,
+                total, valid, ctx, streams_ptr) &&
+            engine.run_owned_layers_ptr(ctx, streams_ptr) &&
+            engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, out_velocity);
+        engine.set_tp_comm(magi2::TpCommChannel{});
+        std::uint32_t peer_us = 0u;
+        const bool ok_peer = tail_rpc.finish_tp_call(&peer_us);
+        if (ok_local && ok_peer) {
+            g_tail_last_compute_us.store(peer_us);
+            g_tail_steps_completed.store(step_idx + 1u);
+        }
+        return ok_local && ok_peer;
+    }
+
     if (!engine.run_pre_adapter_and_sort_ptr(
             x_seq, text_rows, coords_seq, coord_cols, mod_seq, time_seq, time_dim,
             total, valid, ctx, streams_ptr)) {
@@ -254,6 +308,7 @@ bool execute_single_step(
         if (cfg.peer_host.empty() || !tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
             return false;
         }
+        g_peer_connected.store(true);
     }
     if (send_session_init) {
         if (!tail_rpc.init_session(session_id, ctx, engine.header().head_dim)) {
@@ -267,6 +322,7 @@ bool execute_single_step(
 
 void handle_http_client(
     int                        client_fd,
+    int                        listen_http_fd,
     magi2::Magi2Engine &       engine,
     magi2::DualTailRpcClient & tail_rpc,
     const ServerConfig &       cfg
@@ -280,10 +336,17 @@ void handle_http_client(
     }
 
     if (method == "GET" && path == "/health") {
-        if (cfg.role == "head" && !tail_rpc.is_connected() && !cfg.peer_host.empty()) {
-            (void)tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port);
+        if ((cfg.role == "head" || cfg.role == "tp0") && !g_peer_connected.load() && !cfg.peer_host.empty()) {
+            if (g_infer_mtx.try_lock()) {
+                if (!tail_rpc.is_connected() && tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
+                    g_peer_connected.store(true);
+                } else if (tail_rpc.is_connected()) {
+                    g_peer_connected.store(true);
+                }
+                g_infer_mtx.unlock();
+            }
         }
-        char json[1024];
+        char json[1280];
         const auto & hdr = engine.header();
         const auto & bud = engine.budget();
         const auto & vk  = engine.vulkan_info();
@@ -294,6 +357,8 @@ void handle_http_client(
             "  \"title_id\": \"PPSA99196\",\n"
             "  \"model_id\": \"sand-ai/MAGI-2\",\n"
             "  \"role\": \"%s\",\n"
+            "  \"tp_degree\": %u,\n"
+            "  \"tp_rank\": %u,\n"
             "  \"http_port\": %d,\n"
             "  \"dual_rpc_port\": %d,\n"
             "  \"layer_start\": %u,\n"
@@ -305,25 +370,31 @@ void handle_http_client(
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
+            "  \"active_step\": %u,\n"
+            "  \"active_layer\": %u,\n"
             "  \"tail_last_compute_us\": %u,\n"
             "  \"tail_steps_completed\": %u,\n"
             "  \"last_error\": \"%s\"\n"
             "}\n",
             engine.is_loaded() ? "ok" : "error",
             cfg.role.c_str(),
+            static_cast<unsigned>(hdr.tp_degree ? hdr.tp_degree : 1u),
+            static_cast<unsigned>(hdr.tp_rank),
             cfg.http_port,
             cfg.rpc_port,
             hdr.layer_start,
             hdr.layer_end_inclusive,
             hdr.dmd2_lora_fused ? "true" : "false",
-            tail_rpc.is_connected() ? "true" : "false",
+            g_peer_connected.load() ? "true" : "false",
             bud.direct_ram_banks,
             static_cast<unsigned long long>(bud.resident_trunk_bytes),
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
-            (cfg.role == "tail") ? g_tail_last_compute_us.load() : tail_rpc.last_tail_us(),
-            g_tail_steps_completed.load(),
+            g_active_step.load(std::memory_order_relaxed),
+            g_active_layer.load(std::memory_order_relaxed),
+            g_tail_last_compute_us.load(std::memory_order_relaxed),
+            g_tail_steps_completed.load(std::memory_order_relaxed),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
@@ -335,10 +406,14 @@ void handle_http_client(
         const char * msg = "{\"status\":\"shutting_down\"}\n";
         send_http_response(client_fd, 200, "OK", "application/json", msg, std::strlen(msg));
         ::close(client_fd);
+        if (listen_http_fd >= 0) {
+            (void)::shutdown(listen_http_fd, SHUT_RDWR);
+        }
         return;
     }
 
     if (method == "POST" && path == "/v1/magi2/denoise_step") {
+        std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
         if (body.size() < sizeof(StepWireHeader)) {
             send_http_response(client_fd, 400, "Bad Request", "text/plain", "short header", 12);
             ::close(client_fd);
@@ -384,6 +459,7 @@ void handle_http_client(
     }
 
     if (method == "POST" && path == "/v1/magi2/denoise_loop") {
+        std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
         if (body.size() < sizeof(LoopWireHeader)) {
             send_http_response(client_fd, 400, "Bad Request", "text/plain", "short header", 12);
             ::close(client_fd);
@@ -438,55 +514,137 @@ void handle_http_client(
         };
 
         bool ok = true;
-        for (std::uint32_t step = 0; step < lh.steps; ++step) {
-            const float t_cur  = 1.0f - static_cast<float>(step) / static_cast<float>(lh.steps);
-            const float t_next = 1.0f - static_cast<float>(step + 1u) / static_cast<float>(lh.steps);
-            const float vt_cur  = shift_schedule(t_cur, lh.video_shift);
-            const float vt_next = shift_schedule(t_next, lh.video_shift);
-            const float at_cur  = shift_schedule(t_cur, lh.audio_shift);
-            const float at_next = shift_schedule(t_next, lh.audio_shift);
-
-            hold_first_frame();
-            std::memcpy(x_step.data(), static_x, sx_b);
-            std::fill(raw_t.begin(), raw_t.end(), 0.0f);
-
-            for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
-                std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
-                            video.data() + static_cast<std::size_t>(i) * vc,
-                            vc * sizeof(float));
-                const std::uint32_t frame_idx = i / hw;
-                raw_t[i] = (ff_tok && frame_idx == 0u) ? 0.0f : vt_cur;
+        g_tail_steps_completed.store(0u);
+        if (engine.is_tp2()) {
+            if (!tail_rpc.is_connected()) {
+                if (cfg.peer_host.empty() || !tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
+                    ok = false;
+                } else {
+                    g_peer_connected.store(true);
+                }
             }
-            for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
-                std::memcpy(x_step.data() + static_cast<std::size_t>(lh.video_tokens + i) * 64u,
-                            audio.data() + static_cast<std::size_t>(i) * ac,
-                            ac * sizeof(float));
-                raw_t[lh.video_tokens + i] = at_cur;
-            }
-            magi2::compute_sinusoidal_time_1d(raw_t.data(), lh.total, lh.valid, 64u, time_feat.data());
-
-            if (!execute_single_step(
-                    engine, tail_rpc, cfg, lh.session_id, step, step == 0u,
-                    static_cast<int>(lh.wire_dtype), x_step.data(), text_rows, coords_seq,
-                    lh.coord_cols, mod_seq, time_feat.data(), 64u, lh.total, lh.valid, vel)) {
+            if (ok && !tail_rpc.begin_tp_loop(lh.session_id, static_cast<int>(lh.wire_dtype),
+                                              lh.total, lh.valid, body.data(), body.size())) {
                 ok = false;
-                break;
             }
+            if (ok) {
+                engine.set_tp_comm(tail_rpc.make_tp_comm(static_cast<int>(lh.wire_dtype)));
+                magi2::ForwardContext ctx;
+                std::vector<float> cpu_fb;
+                for (std::uint32_t step = 0; step < lh.steps; ++step) {
+                    g_active_step.store(step + 1u, std::memory_order_relaxed);
+                    const auto st0 = std::chrono::steady_clock::now();
+                    const float t_cur  = 1.0f - static_cast<float>(step) / static_cast<float>(lh.steps);
+                    const float t_next = 1.0f - static_cast<float>(step + 1u) / static_cast<float>(lh.steps);
+                    const float vt_cur  = shift_schedule(t_cur, lh.video_shift);
+                    const float vt_next = shift_schedule(t_next, lh.video_shift);
+                    const float at_cur  = shift_schedule(t_cur, lh.audio_shift);
+                    const float at_next = shift_schedule(t_next, lh.audio_shift);
 
-            const float dt_v = vt_cur - vt_next;
-            const float dt_a = at_cur - at_next;
-            for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
-                const float * vr = vel.data() + static_cast<std::size_t>(i) * out_dim;
-                float * dst = video.data() + static_cast<std::size_t>(i) * vc;
-                for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
+                    hold_first_frame();
+                    std::memcpy(x_step.data(), static_x, sx_b);
+                    std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                    for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                        std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
+                                    video.data() + static_cast<std::size_t>(i) * vc, vc * sizeof(float));
+                        raw_t[i] = (ff_tok && (i / hw) == 0u) ? 0.0f : vt_cur;
+                    }
+                    for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                        std::memcpy(x_step.data() + static_cast<std::size_t>(lh.video_tokens + i) * 64u,
+                                    audio.data() + static_cast<std::size_t>(i) * ac, ac * sizeof(float));
+                        raw_t[lh.video_tokens + i] = at_cur;
+                    }
+                    magi2::compute_sinusoidal_time_1d(raw_t.data(), lh.total, lh.valid, 64u, time_feat.data());
+
+                    float * streams_ptr = engine.acquire_streams_ptr(lh.total, cpu_fb);
+                    if (!streams_ptr ||
+                        !engine.run_pre_adapter_and_sort_ptr(
+                            x_step.data(), text_rows, coords_seq, lh.coord_cols, mod_seq,
+                            time_feat.data(), 64u, lh.total, lh.valid, ctx, streams_ptr) ||
+                        !engine.run_owned_layers_ptr(ctx, streams_ptr) ||
+                        !engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, vel)) {
+                        ok = false;
+                        break;
+                    }
+
+                    const float dt_v = vt_cur - vt_next;
+                    const float dt_a = at_cur - at_next;
+                    for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                        const float * vr = vel.data() + static_cast<std::size_t>(i) * out_dim;
+                        float * dst = video.data() + static_cast<std::size_t>(i) * vc;
+                        for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
+                    }
+                    hold_first_frame();
+                    for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                        const float * ar = vel.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
+                        float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
+                        for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+                    }
+                    const auto step_us = static_cast<std::uint32_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - st0).count());
+                    g_tail_last_compute_us.store(step_us, std::memory_order_relaxed);
+                    g_tail_steps_completed.store(step + 1u, std::memory_order_relaxed);
+                }
+                engine.set_tp_comm(magi2::TpCommChannel{});
+                std::uint32_t peer_us = 0u;
+                if (!tail_rpc.finish_tp_call(&peer_us)) ok = false;
             }
-            hold_first_frame();
-            for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
-                const float * ar = vel.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
-                float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
-                for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+        } else {
+            for (std::uint32_t step = 0; step < lh.steps; ++step) {
+                g_active_step.store(step + 1u, std::memory_order_relaxed);
+                const float t_cur  = 1.0f - static_cast<float>(step) / static_cast<float>(lh.steps);
+                const float t_next = 1.0f - static_cast<float>(step + 1u) / static_cast<float>(lh.steps);
+                const float vt_cur  = shift_schedule(t_cur, lh.video_shift);
+                const float vt_next = shift_schedule(t_next, lh.video_shift);
+                const float at_cur  = shift_schedule(t_cur, lh.audio_shift);
+                const float at_next = shift_schedule(t_next, lh.audio_shift);
+
+                hold_first_frame();
+                std::memcpy(x_step.data(), static_x, sx_b);
+                std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+
+                for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                    std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
+                                video.data() + static_cast<std::size_t>(i) * vc,
+                                vc * sizeof(float));
+                    const std::uint32_t frame_idx = i / hw;
+                    raw_t[i] = (ff_tok && frame_idx == 0u) ? 0.0f : vt_cur;
+                }
+                for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                    std::memcpy(x_step.data() + static_cast<std::size_t>(lh.video_tokens + i) * 64u,
+                                audio.data() + static_cast<std::size_t>(i) * ac,
+                                ac * sizeof(float));
+                    raw_t[lh.video_tokens + i] = at_cur;
+                }
+                magi2::compute_sinusoidal_time_1d(raw_t.data(), lh.total, lh.valid, 64u, time_feat.data());
+
+                if (!execute_single_step(
+                        engine, tail_rpc, cfg, lh.session_id, step, step == 0u,
+                        static_cast<int>(lh.wire_dtype), x_step.data(), text_rows, coords_seq,
+                        lh.coord_cols, mod_seq, time_feat.data(), 64u, lh.total, lh.valid, vel)) {
+                    ok = false;
+                    break;
+                }
+                g_tail_last_compute_us.store(tail_rpc.last_tail_us(), std::memory_order_relaxed);
+                g_tail_steps_completed.store(step + 1u, std::memory_order_relaxed);
+
+                const float dt_v = vt_cur - vt_next;
+                const float dt_a = at_cur - at_next;
+                for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                    const float * vr = vel.data() + static_cast<std::size_t>(i) * out_dim;
+                    float * dst = video.data() + static_cast<std::size_t>(i) * vc;
+                    for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
+                }
+                hold_first_frame();
+                for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                    const float * ar = vel.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
+                    float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
+                    for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+                }
             }
         }
+        g_active_step.store(0u, std::memory_order_relaxed);
 
         if (!ok) {
             std::string err = std::string("loop failed: ") + engine.last_error();
@@ -528,6 +686,7 @@ int main(int argc, char ** argv) {
             std::string w = argv[++i];
             if (w == "q8_0") cfg.wire_dtype = MAGI2_DTYPE_Q8_0;
             else if (w == "f32") cfg.wire_dtype = MAGI2_DTYPE_F32;
+            else if (w == "bf16") cfg.wire_dtype = MAGI2_DTYPE_BF16;
             else cfg.wire_dtype = MAGI2_DTYPE_Q4_0;
         } else if (std::strcmp(a, "--no-vulkan") == 0) {
             cfg.try_vulkan = false;
@@ -540,11 +699,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    engine.set_active_layer_counter(&g_active_layer);
+
     if (cfg.role == "auto") {
         if (engine.header().role == MAGI2_ROLE_HEAD) cfg.role = "head";
         else if (engine.header().role == MAGI2_ROLE_TAIL) cfg.role = "tail";
+        else if (engine.header().role == MAGI2_ROLE_TP0) cfg.role = "tp0";
+        else if (engine.header().role == MAGI2_ROLE_TP1) cfg.role = "tp1";
         else cfg.role = "standalone";
     }
+
+    const bool serve_rpc_worker = (cfg.role == "tail" || cfg.role == "tp1" || engine.header().role == MAGI2_ROLE_TP1);
 
     std::printf(
         "[PS5-MAGI-2] Loaded Title PPSA99196 role=%s layers=[%u..%u] banks=%u trunk=%llu B http=:%d rpc=:%d\n",
@@ -559,7 +724,7 @@ int main(int argc, char ** argv) {
 
     int rpc_listen_fd = -1;
     std::thread tail_rpc_thread;
-    if (cfg.role == "tail") {
+    if (serve_rpc_worker) {
         rpc_listen_fd = create_listen_socket(cfg.rpc_port);
         if (rpc_listen_fd < 0) {
             std::fprintf(stderr, "[PS5-MAGI-2] Failed to bind Tail RPC port :%d\n", cfg.rpc_port);
@@ -599,7 +764,12 @@ int main(int argc, char ** argv) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_http_client(cfd, engine, tail_rpc, cfg);
+        std::thread([cfd, http_fd, &engine, &tail_rpc, &cfg]() noexcept {
+            handle_http_client(cfd, http_fd, engine, tail_rpc, cfg);
+        }).detach();
+    }
+    {
+        std::lock_guard<std::mutex> wait_lk(g_infer_mtx);
     }
 
     ::close(http_fd);

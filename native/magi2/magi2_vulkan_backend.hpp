@@ -40,7 +40,8 @@ enum Magi2PipeId : std::uint32_t {
     kPipeV3UnpackRot = 4, // ps5_magi2_v3_unpack_rot.comp (6 bindings, 32 B push)
     kPipeV3Gemm      = 5, // ps5_magi2_v3_gemm.comp (6 bindings, 32 B push)
     kPipeV3Attn      = 6, // ps5_magi2_v3_flash_attn.comp (13 bindings, 32 B push)
-    kPipeCount       = 7,
+    kPipeV3Comm      = 7, // ps5_magi2_v3_tp_comm.comp (6 bindings, 32 B push)
+    kPipeCount       = 8,
 };
 
 struct PushMhc {
@@ -154,8 +155,8 @@ inline BufferSpan make_span(const UmaBuffer & b, std::size_t off = 0, std::size_
 
 class Magi2VulkanContext {
 public:
-    static constexpr std::uint32_t kMaxSetsPerPipe = 128u;
-    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u};
+    static constexpr std::uint32_t kMaxSetsPerPipe = 256u;
+    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u, 6u};
 
     Magi2VulkanContext() noexcept = default;
     ~Magi2VulkanContext() noexcept { shutdown(); }
@@ -174,7 +175,8 @@ public:
             sizeof(kSpvPs5Magi2MoeIq2) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2V3UnpackRot) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2V3Gemm) >= MAGI2_MAX_SPIRV_BYTES ||
-            sizeof(kSpvPs5Magi2V3FlashAttn) >= MAGI2_MAX_SPIRV_BYTES) {
+            sizeof(kSpvPs5Magi2V3FlashAttn) >= MAGI2_MAX_SPIRV_BYTES ||
+            sizeof(kSpvPs5Magi2V3TpComm) >= MAGI2_MAX_SPIRV_BYTES) {
             return false;
         }
 
@@ -303,6 +305,7 @@ public:
             kSpvPs5Magi2V3UnpackRot,
             kSpvPs5Magi2V3Gemm,
             kSpvPs5Magi2V3FlashAttn,
+            kSpvPs5Magi2V3TpComm,
         };
         const std::size_t spv_sizes[kPipeCount] = {
             sizeof(kSpvPs5Magi2RmsnormMhc),
@@ -312,6 +315,7 @@ public:
             sizeof(kSpvPs5Magi2V3UnpackRot),
             sizeof(kSpvPs5Magi2V3Gemm),
             sizeof(kSpvPs5Magi2V3FlashAttn),
+            sizeof(kSpvPs5Magi2V3TpComm),
         };
 
         const std::uint32_t v3_first_pipe = info_.shader_fp16 ? kPipeCount : 4u;
@@ -326,7 +330,7 @@ public:
         // Pre-allocate reusable descriptor pool + sets (zero runtime allocations in denoising loop)
         VkDescriptorPoolSize pool_sz{};
         pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u);
+        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u + 6u);
 
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;

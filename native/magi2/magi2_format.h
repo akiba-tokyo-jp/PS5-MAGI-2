@@ -44,8 +44,10 @@ enum Magi2DType {
 // Pipeline roles
 enum Magi2PipelineRole {
     MAGI2_ROLE_STANDALONE = 0,
-    MAGI2_ROLE_HEAD       = 1, // PreAdapter + Layers [0..19]
-    MAGI2_ROLE_TAIL       = 2, // Layers [20..39] + PostAdapter
+    MAGI2_ROLE_HEAD       = 1, // PP=2 PreAdapter + Layers [0..19]
+    MAGI2_ROLE_TAIL       = 2, // PP=2 Layers [20..39] + PostAdapter
+    MAGI2_ROLE_TP0        = 3, // TP=2 Full-40L Tensor+Head-Parallel Rank 0 (HTTP coordinator + rank 0 shard)
+    MAGI2_ROLE_TP1        = 4, // TP=2 Full-40L Tensor+Head-Parallel Rank 1 (RPC lockstep peer + rank 1 shard)
 };
 
 // Modalities matching upstream sand-ai/MAGI-2
@@ -88,7 +90,9 @@ typedef struct Magi2TrunkHeader {
     uint64_t data_section_offset; // 4096-byte aligned start of raw tensor data
     uint64_t total_file_bytes;
     uint8_t  dmd2_lora_fused;     // 1 if 4-6 step DMD2 LoRA is pre-baked
-    uint8_t  reserved[7];
+    uint8_t  tp_degree;           // 0 or 1 = PP/Standalone, 2 = TP=2 full-40L parallel
+    uint8_t  tp_rank;             // 0 or 1 when tp_degree == 2
+    uint8_t  reserved[5];
 } Magi2TrunkHeader;
 
 // 128-byte tensor directory entry inside MG2TRK01
@@ -127,12 +131,14 @@ typedef struct Magi2MoeBundleHeader {
     uint8_t  reserved[4016];      // pad header to exact 4096 B O_DIRECT page
 } Magi2MoeBundleHeader;
 
-// Dual-PS5 Head <-> Tail Binary RPC Commands (:8091 TCP_NODELAY)
+// Dual-PS5 Head <-> Tail / TP0 <-> TP1 Binary RPC Commands (:8091 TCP_NODELAY)
 enum Magi2RpcCommand {
     MAGI2_RPC_PING_STATUS   = 1,
     MAGI2_RPC_INIT_SESSION  = 2, // Uploads static per-generation context (modality, perm, inv_perm, rope, valid)
-    MAGI2_RPC_FORWARD_TAIL  = 3, // Streams quantized [L, 4*hidden] after Layer 19 -> returns [L, out_dim] FP32 velocity
+    MAGI2_RPC_FORWARD_TAIL  = 3, // PP=2: Streams quantized [L, 4*hidden] after Layer 19 -> returns [L, out_dim] FP32 velocity
     MAGI2_RPC_CLOSE_SESSION = 4,
+    MAGI2_RPC_TP_STEP       = 5, // TP=2: Lockstep 40-layer single step with full-duplex Ring All-Reduces
+    MAGI2_RPC_TP_LOOP       = 6, // TP=2: Lockstep 40-layer N-step shifted Euler loop with full-duplex Ring All-Reduces
 };
 
 typedef struct Magi2RpcReqHeader {

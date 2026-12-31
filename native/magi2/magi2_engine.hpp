@@ -11,6 +11,7 @@
 #include "magi2_vulkan_backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,13 @@ struct ForwardContext {
     std::vector<std::int32_t>  inv_perm;   // [total] sorted_idx = inv_perm[seq_idx]
     std::vector<std::int32_t>  mod_sorted; // [total] modality in sorted order
     std::vector<float>         rope_seq;   // [total * head_dim] ([sin | cos]) in seq order
+};
+
+struct TpCommChannel {
+    using ExchangeFn = bool (*)(void * user, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept;
+    ExchangeFn exchange   = nullptr;
+    void *     user       = nullptr;
+    int        wire_dtype = MAGI2_DTYPE_Q8_0;
 };
 
 inline ForwardContext build_forward_context(
@@ -249,13 +257,13 @@ public:
             std::uint64_t trunk_sum = 0;
             for (std::uint64_t b : bank_used_) trunk_sum += b;
             static constexpr std::uint64_t kPs5DirectCap   = 13824ull << 20;
-            static constexpr std::uint64_t kEstV3WsBytes   = 4900ull << 20;
-            static constexpr std::uint64_t kSafeFloorBytes = 1536ull << 20;
+            const std::uint64_t est_v3_ws_bytes = (hdr_.tp_degree == 2u) ? (4350ull << 20) : (4900ull << 20);
+            static constexpr std::uint64_t kSafeFloorBytes = 1408ull << 20;
             if (hdr_.num_layers_total >= 20u && head_ring_bytes > 0u &&
-                trunk_sum + ring_budget + kEstV3WsBytes + kSafeFloorBytes + head_ring_bytes <= kPs5DirectCap) {
-                const std::uint64_t spare = kPs5DirectCap - (trunk_sum + ring_budget + kEstV3WsBytes + kSafeFloorBytes);
+                trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes + head_ring_bytes <= kPs5DirectCap) {
+                const std::uint64_t spare = kPs5DirectCap - (trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes);
                 const std::uint32_t max_heads = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(4u, spare / head_ring_bytes));
+                    std::min<std::uint64_t>(8u, spare / head_ring_bytes));
                 const std::uint32_t heads_per_bank = static_cast<std::uint32_t>(
                     std::max<std::size_t>(1u, std::min<std::size_t>(max_heads, MAGI2_MAX_BANK_BYTES / head_ring_bytes)));
                 std::uint32_t allocated_heads = 0u;
@@ -304,6 +312,13 @@ public:
     const VulkanDeviceInfo &   vulkan_info() const noexcept { return vk_ctx_.info(); }
     const char *               last_error() const noexcept { return last_err_; }
 
+    void set_tp_comm(const TpCommChannel & comm) noexcept { tp_comm_ = comm; }
+    void set_active_layer_counter(std::atomic<std::uint32_t> * ctr) noexcept { active_layer_ctr_ = ctr; }
+    bool is_tp2() const noexcept { return hdr_.tp_degree == 2u; }
+    std::uint32_t global_num_heads_q() const noexcept {
+        return hdr_.num_heads_q * std::max<std::uint32_t>(1u, hdr_.tp_degree);
+    }
+
     float * acquire_streams_ptr(std::uint32_t total, std::vector<float> & cpu_fallback) noexcept {
         if (!loaded_ || total == 0u) return nullptr;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
@@ -334,8 +349,9 @@ public:
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
         out_ctx = build_forward_context(mod_seq, total, valid);
         out_ctx.rope_seq.resize(static_cast<std::size_t>(total) * hdr_.head_dim);
-        const std::uint32_t rope_dim = (hdr_.num_heads_q > 0u && (hdr_.hidden_size % hdr_.num_heads_q) == 0u)
-                                           ? (hdr_.hidden_size / hdr_.num_heads_q)
+        const std::uint32_t g_hq = global_num_heads_q();
+        const std::uint32_t rope_dim = (g_hq > 0u && (hdr_.hidden_size % g_hq) == 0u)
+                                           ? (hdr_.hidden_size / g_hq)
                                            : hdr_.head_dim;
         compute_fourier_rope(
             coords_seq, total, coord_cols, hdr_.head_dim, true, out_ctx.rope_seq.data(), rope_dim);
@@ -494,21 +510,78 @@ public:
         return true;
     }
 
-    // Tail exit (pointer version, 4-thread parallelized)
+    // Tail / TP0 exit (pointer version, GPU-accelerated on v3 with 4-thread vectorized CPU fallback)
     bool run_unsort_and_post_adapter_ptr(
         const ForwardContext & ctx,
         const float *          hidden_sorted_ptr,
         const std::int32_t *   mod_seq_opt,
         std::vector<float> &   out_velocity
-    ) const noexcept {
+    ) noexcept {
         const TensorView * fv = find_tensor("post_adapter.final_linear_video.weight");
         const TensorView * fa = find_tensor("post_adapter.final_linear_audio.weight");
         if (!fv || !fa || !hidden_sorted_ptr) return false;
 
         const std::uint32_t T = ctx.total;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
-        const std::uint32_t out_dim = std::max(hdr_.video_in_channels, hdr_.audio_in_channels);
+        const std::uint32_t vc = hdr_.video_in_channels;
+        const std::uint32_t ac = hdr_.audio_in_channels;
+        const std::uint32_t out_dim = std::max(vc, ac);
         out_velocity.assign(static_cast<std::size_t>(T) * out_dim, 0.0f);
+
+#if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
+        if (use_v3_gpu() && (W % 64u) == 0u && ensure_gpu_workspace(T) &&
+            can_gpu_linear_dtype(fv->meta.dtype, W) && can_gpu_linear_dtype(fa->meta.dtype, W)) {
+            const std::size_t row_w_b = static_cast<std::size_t>(W) * sizeof(float);
+            std::uint32_t chunk = static_cast<std::uint32_t>(ws_scratch_a_.range / row_w_b);
+            if (chunk > 2048u) chunk = 2048u;
+            if (chunk >= 64u) chunk &= ~63u;
+            const std::size_t vid_b = align256(static_cast<std::size_t>( std::max(chunk, 1u) ) * vc * sizeof(float));
+            const std::size_t aud_b = align256(static_cast<std::size_t>( std::max(chunk, 1u) ) * ac * sizeof(float));
+            if (chunk > 0u && (vid_b + aud_b) <= ws_moe_interm_.range) {
+                if (reinterpret_cast<const std::uint8_t *>(hidden_sorted_ptr) != ws_streams_.ptr) {
+                    std::memcpy(ws_streams_.ptr, hidden_sorted_ptr, static_cast<std::size_t>(T) * row_w_b);
+                }
+                std::memcpy(ws_inv_perm_.ptr, ctx.inv_perm.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
+                BufferSpan vid_span{ws_moe_interm_.buffer, ws_moe_interm_.offset, vid_b, ws_moe_interm_.ptr};
+                BufferSpan aud_span{ws_moe_interm_.buffer, ws_moe_interm_.offset + vid_b, aud_b, ws_moe_interm_.ptr + vid_b};
+                bool gpu_pa_ok = true;
+                for (std::uint32_t r0 = 0u; r0 < T; r0 += chunk) {
+                    const std::uint32_t cnt = std::min(chunk, T - r0);
+                    BufferSpan norm_span{ws_scratch_a_.buffer, ws_scratch_a_.offset, static_cast<std::size_t>(cnt) * row_w_b, ws_scratch_a_.ptr};
+                    BufferSpan c_spans[6] = {ws_streams_, ws_dummy_, norm_span, ws_dummy_, ws_inv_perm_, ws_mod_};
+                    PushV3Util cpc{};
+                    cpc.op_mode = 3u;
+                    cpc.rows_or_tokens = cnt;
+                    cpc.cols_or_dim = W;
+                    cpc.param_a = r0;
+                    std::uint32_t gx = 0u, gy = 0u;
+                    split_wg_2d(cnt, gx, gy);
+                    if (!vk_ctx_.begin_batch() ||
+                        !vk_ctx_.record_dispatch(kPipeV3Comm, c_spans, 6u, &cpc, sizeof(cpc), gx, gy, 1u, false) ||
+                        !record_v3_linear(*fv, nullptr, vc, W, cnt, 1u, norm_span, vid_span, 0u, false, false, false, true) ||
+                        !record_v3_linear(*fa, nullptr, ac, W, cnt, 1u, norm_span, aud_span, 0u, false, false, false, false) ||
+                        !vk_ctx_.submit_and_wait()) {
+                        gpu_pa_ok = false;
+                        break;
+                    }
+                    const auto * vp = reinterpret_cast<const float *>(vid_span.ptr);
+                    const auto * ap = reinterpret_cast<const float *>(aud_span.ptr);
+                    for (std::uint32_t i = 0u; i < cnt; ++i) {
+                        const std::uint32_t seq_r = r0 + i;
+                        const std::uint32_t sr = static_cast<std::uint32_t>(ctx.inv_perm[seq_r]);
+                        const std::int32_t m = mod_seq_opt ? mod_seq_opt[seq_r] : ctx.mod_sorted[sr];
+                        float * dst = out_velocity.data() + static_cast<std::size_t>(seq_r) * out_dim;
+                        if (m == MAGI2_MOD_VIDEO) {
+                            std::memcpy(dst, vp + static_cast<std::size_t>(i) * vc, vc * sizeof(float));
+                        } else if (m == MAGI2_MOD_AUDIO) {
+                            std::memcpy(dst, ap + static_cast<std::size_t>(i) * ac, ac * sizeof(float));
+                        }
+                    }
+                }
+                if (gpu_pa_ok) return true;
+            }
+        }
+#endif
 
         const std::uint32_t n_thr = (T >= 128u) ? 4u : 1u;
         auto worker = [&](std::uint32_t r0, std::uint32_t r1) {
@@ -527,9 +600,9 @@ public:
 
                 float * dst = out_velocity.data() + static_cast<std::size_t>(seq_r) * out_dim;
                 if (m == MAGI2_MOD_VIDEO) {
-                    linear_one_row(*fv, hdr_.video_in_channels, W, normed.data(), dst, nullptr, scratch_w);
+                    linear_one_row(*fv, vc, W, normed.data(), dst, nullptr, scratch_w);
                 } else {
-                    linear_one_row(*fa, hdr_.audio_in_channels, W, normed.data(), dst, nullptr, scratch_w);
+                    linear_one_row(*fa, ac, W, normed.data(), dst, nullptr, scratch_w);
                 }
             }
         };
@@ -552,7 +625,7 @@ public:
         const std::vector<float> & hidden_sorted,
         const std::int32_t *       mod_seq_opt,
         std::vector<float> &       out_velocity
-    ) const noexcept {
+    ) noexcept {
         return run_unsort_and_post_adapter_ptr(ctx, hidden_sorted.data(), mod_seq_opt, out_velocity);
     }
 
@@ -803,6 +876,7 @@ private:
             align256(T * QKVsz * eb),
             align256(T * F * eb),
             align256(T * mid * eb) + (v3 ? align256(T * K * d_head * 2u) : 0u) + align256(T * K * d_head * 4u),
+            align256(T * mid * eb) + align256(T * f_shr * eb) + align256(T * f_mod * eb),
             align256(T * f_shr * eb),
             align256(T * f_mod * eb),
             align256(std::min<std::size_t>(T, 512u) * static_cast<std::size_t>(hdr_.text_in_channels) * 4u),
@@ -866,11 +940,14 @@ private:
             const std::size_t cap_rotx = align256(T * max_rot_cols * 2u);
             const std::size_t cap_reid = align256(T * H * K * 4u);
             const std::size_t cap_rprb = align256(T * H * K * 4u);
+            const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? align256(((T * C) / 64u) * 64u) : 256u;
             const std::size_t o_wi8  = off_v3; off_v3 += cap_wi8;
             const std::size_t o_wsc  = off_v3; off_v3 += cap_wsc;
             const std::size_t o_rotx = off_v3; off_v3 += cap_rotx;
             const std::size_t o_reid = off_v3; off_v3 += cap_reid;
             const std::size_t o_rprb = off_v3; off_v3 += cap_rprb;
+            const std::size_t o_wtx  = off_v3; off_v3 += cap_wire;
+            const std::size_t o_wrx  = off_v3; off_v3 += cap_wire;
             if (off_v3 > MAGI2_MAX_BANK_BYTES || !vk_ctx_.alloc_uma_buffer(off_v3, ws_v3_buf_)) {
                 return false;
             }
@@ -879,6 +956,8 @@ private:
             ws_rot_x_        = make_span(ws_v3_buf_, o_rotx, cap_rotx);
             ws_router_eids_  = make_span(ws_v3_buf_, o_reid, cap_reid);
             ws_router_probs_ = make_span(ws_v3_buf_, o_rprb, cap_rprb);
+            ws_wire_tx_      = make_span(ws_v3_buf_, o_wtx,  cap_wire);
+            ws_wire_rx_      = make_span(ws_v3_buf_, o_wrx,  cap_wire);
         }
 
         ws_streams_    = make_span(ws_streams_buf_, 0u,      T * W * 4u);
@@ -1612,7 +1691,8 @@ private:
         const std::uint32_t Qsz = Hq * D;
         const std::uint32_t KVsz = Hkv * D;
         const std::uint32_t QKVsz = Qsz + 2u * KVsz;
-        const std::uint32_t rope_dim = (Hq > 0u && (C % Hq) == 0u) ? (C / Hq) : D;
+        const std::uint32_t g_hq = global_num_heads_q();
+        const std::uint32_t rope_dim = (g_hq > 0u && (C % g_hq) == 0u) ? (C / g_hq) : D;
         const std::uint32_t rope_half = rope_dim >> 1u;
 
         // Partition ws_scratch_d_ into [k_seq (FP16) | v_seq (FP16) | g_sorted (FP32)]
@@ -1678,8 +1758,106 @@ private:
         }
 
         if (!record_v3_linear(*prj_w, nullptr, C, Qsz, T, num_modality, ws_moe_interm_, ws_branch_out_, 0u, true, true, true, true)) return false;
-        if (!record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, ws_branch_out_, 1u | 2u, true)) return false;
+        if (!record_v3_tp2_allreduce_and_mhc_post(ws_branch_out_, T, C, num_modality)) return false;
         return true;
+    }
+
+    bool record_v3_tp2_allreduce_and_mhc_post(
+        BufferSpan &  branch_bf16,
+        std::uint32_t T,
+        std::uint32_t C,
+        std::uint32_t num_modality
+    ) noexcept {
+        if (!is_tp2()) {
+            return record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, true);
+        }
+        if (!tp_comm_.exchange) return false;
+
+        const std::uint32_t total_blocks = (T * C) >> 5u;
+        const std::uint32_t half_blocks  = total_blocks >> 1u;
+        const std::uint32_t half_u32     = half_blocks * 16u;
+        const std::uint32_t own_u32      = (hdr_.tp_rank == 0u) ? 0u : half_u32;
+        const std::uint32_t send_u32     = (hdr_.tp_rank == 0u) ? half_u32 : 0u;
+
+        // Lossless BF16 zero-copy UMA Ring All-Reduce when wire_dtype is BF16 or F32
+        if (tp_comm_.wire_dtype == MAGI2_DTYPE_BF16 || tp_comm_.wire_dtype == MAGI2_DTYPE_F32) {
+            const std::size_t pkt_bytes = static_cast<std::size_t>(half_u32) * sizeof(std::uint32_t);
+            if (!vk_ctx_.submit_and_wait()) return false;
+            if (!tp_comm_.exchange(tp_comm_.user, branch_bf16.ptr + send_u32 * 4u, ws_wire_rx_.ptr, pkt_bytes)) {
+                return false;
+            }
+            BufferSpan sum_spans[6] = {ws_wire_rx_, branch_bf16, branch_bf16, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util spc{};
+            spc.op_mode        = 2u;
+            spc.rows_or_tokens = half_u32;
+            spc.param_a        = own_u32;
+            std::uint32_t sgx = 0u, sgy = 0u;
+            split_wg_2d((half_u32 + 255u) >> 8u, sgx, sgy);
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, sum_spans, 6u, &spc, sizeof(spc), sgx, sgy, 1u, false) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+            if (!tp_comm_.exchange(tp_comm_.user, branch_bf16.ptr + own_u32 * 4u, branch_bf16.ptr + send_u32 * 4u, pkt_bytes)) {
+                return false;
+            }
+            return vk_ctx_.begin_batch() &&
+                   record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, false);
+        }
+
+        // Fast GPU Aligned-Q8 (36 B / 32 elems) Full-Duplex Ring All-Reduce with 100% bit-identical TP0/TP1 sync
+        const std::size_t pkt_bytes = static_cast<std::size_t>(half_blocks) * 36u;
+        std::uint32_t bgx = 0u, bgy = 0u;
+        split_wg_2d((half_blocks + 255u) >> 8u, bgx, bgy);
+
+        // Phase 1a: Fuse send-half Q8 encode onto current open batch before submit
+        {
+            BufferSpan enc_spans[6] = {branch_bf16, ws_dummy_, ws_wire_tx_, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util epc{};
+            epc.op_mode        = 0u;
+            epc.rows_or_tokens = half_blocks;
+            epc.param_a        = send_u32;
+            if (!vk_ctx_.record_dispatch(kPipeV3Comm, enc_spans, 6u, &epc, sizeof(epc), bgx, bgy, 1u, true) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+        // Phase 1b: Full-duplex Reduce-Scatter TCP exchange
+        if (!tp_comm_.exchange(tp_comm_.user, ws_wire_tx_.ptr, ws_wire_rx_.ptr, pkt_bytes)) {
+            return false;
+        }
+        // Phase 1c: Single-dispatch GPU Decode + BF16 Sum + Re-Encode tx Q8 + Exact Local BF16 Writeback
+        {
+            BufferSpan rs_spans[6] = {ws_wire_rx_, branch_bf16, branch_bf16, ws_wire_tx_, ws_inv_perm_, ws_mod_};
+            PushV3Util rpc{};
+            rpc.op_mode        = 1u;
+            rpc.rows_or_tokens = half_blocks;
+            rpc.param_a        = own_u32;
+            rpc.param_b        = 1u;
+            rpc.param_c        = 1u;
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc, sizeof(rpc), bgx, bgy, 1u, false) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+        // Phase 2a: Full-duplex All-Gather TCP exchange
+        if (!tp_comm_.exchange(tp_comm_.user, ws_wire_tx_.ptr, ws_wire_rx_.ptr, pkt_bytes)) {
+            return false;
+        }
+        // Phase 2b: Fuse recv-half Q8 decode + mHC.post into next open batch
+        {
+            BufferSpan ag_spans[6] = {ws_wire_rx_, ws_dummy_, branch_bf16, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util apc{};
+            apc.op_mode        = 1u;
+            apc.rows_or_tokens = half_blocks;
+            apc.param_a        = send_u32;
+            apc.param_b        = 0u;
+            apc.param_c        = 0u;
+            return vk_ctx_.begin_batch() &&
+                   vk_ctx_.record_dispatch(kPipeV3Comm, ag_spans, 6u, &apc, sizeof(apc), bgx, bgy, 1u, false) &&
+                   record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, true);
+        }
     }
 
     bool record_v3_dense_mlp_block(
@@ -1704,7 +1882,7 @@ private:
         if (!record_v3_mhc(2u, T, C, num_modality, ws_branch_in_, pre_n, nullptr, ws_x_norm_, 1u | 2u | 4u, true)) return false;
         if (!record_v3_linear(*gu_w, nullptr, 2u * F, C, T, num_modality, ws_x_norm_, ws_scratch_a_, 1u, true, true, true, true)) return false;
         if (!record_v3_linear(*dn_w, nullptr, C, F, T, num_modality, ws_scratch_a_, ws_branch_out_, 0u, true, true, true, true)) return false;
-        if (!record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, ws_branch_out_, 1u | 2u, true)) return false;
+        if (!record_v3_tp2_allreduce_and_mhc_post(ws_branch_out_, T, C, num_modality)) return false;
         return true;
     }
 
@@ -1810,21 +1988,33 @@ private:
             return false;
         }
 
-        // Rotate ws_x_norm_ -> ws_rot_x_ ONCE when s_gu/m_gu/split_w use ConvRot planar weights!
+        // Rotate ws_x_norm_ -> ws_rot_x_ ONCE and dispatch split_w + s_gu + m_gu into disjoint scratch slices before s_dn/m_dn!
         const bool xnorm_rot = (s_gu->meta.dtype == MAGI2_DTYPE_W3A8 || s_gu->meta.dtype == MAGI2_DTYPE_W4_INT8);
         if (xnorm_rot && !record_v3_convrot256(ws_x_norm_, ws_rot_x_, T * C, false, true)) {
             if (head0_thr.joinable()) head0_thr.join();
             return false;
         }
         const BufferSpan & x_for_s = xnorm_rot ? ws_rot_x_ : ws_x_norm_;
+        const std::size_t s_tmp_bytes = align256(static_cast<std::size_t>(T) * f_shr * 2u);
+        const std::size_t m_tmp_bytes = align256(static_cast<std::size_t>(T) * f_mod * 2u);
+        const BufferSpan s_tmp_span{
+            ws_scratch_a_.buffer,
+            ws_scratch_a_.offset + split_bytes,
+            s_tmp_bytes,
+            ws_scratch_a_.ptr + split_bytes,
+        };
+        const BufferSpan m_tmp_span{
+            ws_scratch_a_.buffer,
+            ws_scratch_a_.offset + split_bytes + s_tmp_bytes,
+            m_tmp_bytes,
+            ws_scratch_a_.ptr + split_bytes + s_tmp_bytes,
+        };
 
-        if (!record_v3_linear(*s_gu, nullptr, 2u * f_shr, C, T, 1u, x_for_s, ws_scratch_a_, 1u, true, true, true, true, xnorm_rot) ||
-            !record_v3_linear(*s_dn, nullptr, C, f_shr, T, 1u, ws_scratch_a_, ws_scratch_c_, 0u, true, true, true, true) ||
-            // Note: s_dn rotated ws_scratch_a_ into ws_rot_x_, so re-rotate ws_x_norm_ once for m_gu + split_w!
-            (xnorm_rot && !record_v3_convrot256(ws_x_norm_, ws_rot_x_, T * C, false, true)) ||
-            !record_v3_linear(*m_gu, nullptr, 2u * f_mod, C, T, MAGI2_NUM_MODALITIES, x_for_s, ws_scratch_a_, 1u, true, true, true, true, xnorm_rot) ||
-            !record_v3_linear(*m_dn, nullptr, C, f_mod, T, MAGI2_NUM_MODALITIES, ws_scratch_a_, ws_scratch_d_, 0u, true, true, true, true) ||
-            !record_v3_linear(*split_w, nullptr, mid, C, T, 1u, ws_x_norm_, split_span, 0u, true, true, true, true) ||
+        if (!record_v3_linear(*split_w, nullptr, mid, C, T, 1u, x_for_s, split_span, 0u, true, true, true, true, xnorm_rot) ||
+            !record_v3_linear(*s_gu, nullptr, 2u * f_shr, C, T, 1u, x_for_s, s_tmp_span, 1u, true, true, true, true, xnorm_rot) ||
+            !record_v3_linear(*m_gu, nullptr, 2u * f_mod, C, T, MAGI2_NUM_MODALITIES, x_for_s, m_tmp_span, 1u, true, true, true, true, xnorm_rot) ||
+            !record_v3_linear(*s_dn, nullptr, C, f_shr, T, 1u, s_tmp_span, ws_scratch_c_, 0u, true, true, true, true) ||
+            !record_v3_linear(*m_dn, nullptr, C, f_mod, T, MAGI2_NUM_MODALITIES, m_tmp_span, ws_scratch_d_, 0u, true, true, true, true) ||
             !record_v3_linear(*rtr_w, nullptr, H * E, d, T, 1u, split_span, ws_moe_interm_, 0u, true, false, false, true, false, H)) {
             if (head0_thr.joinable()) head0_thr.join();
             return false;
@@ -2126,7 +2316,7 @@ private:
                 }
             }
 
-            // (g) Fuse merge_linear + 3-Way BF16 Combine + mHC.post onto final head's submit
+            // (g) Fuse merge_linear + 3-Way BF16 Combine [+ TP=2 Ring All-Reduce] + mHC.post onto final head's submit
             if (h + 1u == H) {
                 if (!record_v3_linear(*merge_w, nullptr, C, mid, T, 1u, ws_scratch_b_, ws_branch_out_, 0u, true, true, true, true)) {
                     if (prefetch_thr.joinable()) prefetch_thr.join();
@@ -2138,9 +2328,12 @@ private:
                 cpc.rows_or_tokens = (T * C) >> 1u;
                 std::uint32_t cgx = 0u, cgy = 0u;
                 split_wg_2d((cpc.rows_or_tokens + 255u) >> 8u, cgx, cgy);
-                if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, cspans, 6u, &cpc, sizeof(cpc), cgx, cgy, 1u, true) ||
-                    !record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, ws_branch_in_, 1u | 2u, true)) {
+                if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, cspans, 6u, &cpc, sizeof(cpc), cgx, cgy, 1u, true)) {
                     if (prefetch_thr.joinable()) prefetch_thr.join();
+                    return false;
+                }
+                if (prefetch_thr.joinable()) prefetch_thr.join();
+                if (!record_v3_tp2_allreduce_and_mhc_post(ws_branch_in_, T, C, num_modality)) {
                     return false;
                 }
             }
@@ -2178,6 +2371,7 @@ private:
         }
 
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
+            if (active_layer_ctr_) active_layer_ctr_->store(l, std::memory_order_relaxed);
             const std::string pfx = "block.layers." + std::to_string(l) + ".";
             const TensorView * mhc_a_w = find_tensor(pfx + "mhc_attn.proj.weight");
             if (!mhc_a_w) return false;
@@ -2296,11 +2490,19 @@ private:
                                    in_features, scratch.data());
                 w_row = scratch.data();
             }
-            double acc = bias ? static_cast<double>(bias[o]) : 0.0;
-            for (std::uint32_t j = 0; j < in_features; ++j) {
-                acc += static_cast<double>(x[j]) * static_cast<double>(w_row[j]);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            std::uint32_t j = 0;
+            for (; j + 3u < in_features; j += 4u) {
+                acc0 += x[j + 0u] * w_row[j + 0u];
+                acc1 += x[j + 1u] * w_row[j + 1u];
+                acc2 += x[j + 2u] * w_row[j + 2u];
+                acc3 += x[j + 3u] * w_row[j + 3u];
             }
-            y[o] = static_cast<float>(acc);
+            float acc = (acc0 + acc1) + (acc2 + acc3) + (bias ? bias[o] : 0.0f);
+            for (; j < in_features; ++j) {
+                acc += x[j] * w_row[j];
+            }
+            y[o] = acc;
         }
     }
 
@@ -2602,7 +2804,8 @@ private:
         std::vector<float> v_seq(static_cast<std::size_t>(T) * KVsz, 0.0f);
         const auto * qnw = reinterpret_cast<const float *>(q_n->data);
         const auto * knw = reinterpret_cast<const float *>(k_n->data);
-        const std::uint32_t rope_dim = (Hq > 0u && (C % Hq) == 0u) ? (C / Hq) : D;
+        const std::uint32_t g_hq = global_num_heads_q();
+        const std::uint32_t rope_dim = (g_hq > 0u && (C % g_hq) == 0u) ? (C / g_hq) : D;
         const std::uint32_t half_r = rope_dim / 2u;
 
         for (std::uint32_t sr = 0; sr < T; ++sr) {
@@ -2960,11 +3163,37 @@ private:
         return true;
     }
 
+    bool cpu_tp2_allreduce_f32(std::vector<float> & branch_out) const noexcept {
+        if (!is_tp2()) return true;
+        if (!tp_comm_.exchange) return false;
+        const std::size_t n = branch_out.size();
+        const std::size_t half = n / 2u;
+        const std::size_t own_off  = (hdr_.tp_rank == 0u) ? 0u : half;
+        const std::size_t send_off = (hdr_.tp_rank == 0u) ? half : 0u;
+
+        std::vector<std::uint16_t> loc_bf16(n);
+        for (std::size_t i = 0; i < n; ++i) loc_bf16[i] = magi2_fp32_to_bf16(branch_out[i]);
+        std::vector<std::uint16_t> rx_bf16(half);
+        if (!tp_comm_.exchange(tp_comm_.user, loc_bf16.data() + send_off, rx_bf16.data(), half * sizeof(std::uint16_t))) {
+            return false;
+        }
+        for (std::size_t i = 0; i < half; ++i) {
+            const float s = magi2_bf16_to_fp32(loc_bf16[own_off + i]) + magi2_bf16_to_fp32(rx_bf16[i]);
+            loc_bf16[own_off + i] = magi2_fp32_to_bf16(s);
+        }
+        if (!tp_comm_.exchange(tp_comm_.user, loc_bf16.data() + own_off, loc_bf16.data() + send_off, half * sizeof(std::uint16_t))) {
+            return false;
+        }
+        for (std::size_t i = 0; i < n; ++i) branch_out[i] = magi2_bf16_to_fp32(loc_bf16[i]);
+        return true;
+    }
+
     bool run_single_layer_cpu(
         std::uint32_t          layer_idx,
         const ForwardContext & ctx,
         std::vector<float> &   streams
     ) noexcept {
+        if (active_layer_ctr_) active_layer_ctr_->store(layer_idx, std::memory_order_relaxed);
         const std::string pfx = "block.layers." + std::to_string(layer_idx) + ".";
         const TensorView * mhc_a_w = find_tensor(pfx + "mhc_attn.proj.weight");
         const TensorView * mhc_a_b = find_tensor(pfx + "mhc_attn.bias");
@@ -2978,6 +3207,7 @@ private:
         std::vector<float> h_post, h_res, branch_in, branch_out;
         mhc_pre(*mhc_a_w, *mhc_a_b, num_modality, ctx, streams.data(), h_post, h_res, branch_in);
         if (!run_attention_cpu(layer_idx, num_modality, ctx, branch_in, branch_out)) return false;
+        if (!cpu_tp2_allreduce_f32(branch_out)) return false;
         mhc_post(ctx.total, branch_out, h_post, h_res, streams);
 
         mhc_pre(*mhc_m_w, *mhc_m_b, num_modality, ctx, streams.data(), h_post, h_res, branch_in);
@@ -2986,6 +3216,7 @@ private:
         } else {
             if (!run_dense_mlp_cpu(layer_idx, num_modality, ctx, branch_in, branch_out)) return false;
         }
+        if (!cpu_tp2_allreduce_f32(branch_out)) return false;
         mhc_post(ctx.total, branch_out, h_post, h_res, streams);
         return true;
     }
@@ -3043,7 +3274,11 @@ private:
     BufferSpan                         ws_rot_x_{};
     BufferSpan                         ws_router_eids_{};
     BufferSpan                         ws_router_probs_{};
+    BufferSpan                         ws_wire_tx_{};
+    BufferSpan                         ws_wire_rx_{};
 #endif
+    TpCommChannel                      tp_comm_{};
+    std::atomic<std::uint32_t> *       active_layer_ctr_ = nullptr;
     MemoryBudgetReport                 budget_{};
     char                               last_err_[192] = {};
     bool                               loaded_ = false;
