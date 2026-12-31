@@ -205,7 +205,7 @@ def run_dual_ps5_denoise_step(
     time_seq: Any,
     valid: int,
     out_channels: int = 64,
-    wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
+    wire_dtype: int = cm.MAGI2_DTYPE_Q4_HYBRID,
     session_id: int = 1,
     step_index: int = 0,
     timeout: float = 600.0,
@@ -257,7 +257,7 @@ def run_dual_ps5_denoise_loop(
     steps: int = 6,
     video_shift: float = 7.0,
     audio_shift: float = 3.0,
-    wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
+    wire_dtype: int = cm.MAGI2_DTYPE_Q4_HYBRID,
     enable_spark: bool = False,
     session_id: int = 1,
     timeout: float = 86400.0,
@@ -632,7 +632,7 @@ def main() -> None:
     parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
     parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
-    parser.add_argument("--wire-quant", choices=("q8_0", "q4_hybrid", "q4_0", "bf16", "f32"), default="q8_0")
+    parser.add_argument("--wire-quant", choices=("q4_hybrid", "q8_0", "q4_0", "bf16", "f32"), default="q4_hybrid")
     parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on mid layers (default: OFF / 100%% exact Full-Attention)")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")

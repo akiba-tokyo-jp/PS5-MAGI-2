@@ -1876,6 +1876,205 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 self.assertGreater(rep["audio"]["cosine"], 0.9999)
                 self.assertEqual(rep["metadata_mismatches"], [])
 
+    def test_10_v9_6layer_6step_overlapped_parity_and_defaults(self) -> None:
+        """Verify q4_hybrid client/stager defaults, 6-layer 6-step BF16 vs v9 overlapped Q8_0 cos (~0.9998), and 4-window wait_async profile."""
+        import inspect
+        import magi2_client_pipeline as client_pipe
+
+        # 1) Verify q4_hybrid is the canonical default across client CLI, client APIs, and stager
+        self.assertEqual(
+            inspect.signature(client_pipe.run_dual_ps5_denoise_step).parameters["wire_dtype"].default,
+            converter.MAGI2_DTYPE_Q4_HYBRID,
+        )
+        self.assertEqual(
+            inspect.signature(client_pipe.run_dual_ps5_denoise_loop).parameters["wire_dtype"].default,
+            converter.MAGI2_DTYPE_Q4_HYBRID,
+        )
+        self.assertEqual(
+            inspect.signature(stager.stage_node).parameters["wire_quant"].default,
+            "q4_hybrid",
+        )
+        help_client = subprocess.check_output(
+            [sys.executable, str(ROOT / "tools/magi2_client_pipeline.py"), "--help"], text=True
+        )
+        self.assertIn("--wire-quant {q4_hybrid,q8_0,q4_0,bf16,f32}", help_client)
+
+        if not Path("/usr/include/vulkan/vulkan.h").is_file() or converter.torch is None:
+            self.skipTest("Vulkan headers or PyTorch not installed on host")
+
+        torch = converter.torch
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_v9_6l6s_") as tmp_s:
+            tmp = Path(tmp_s)
+            build_dir = tmp / "build"
+            embedded_hdr, _ = builder.compile_wave64_shaders(build_dir)
+            host_rec = builder.build_host_server(build_dir, embedded_hdr, enable_host_vulkan=True)
+            server_bin = Path(host_rec["binary"])
+            lib = converter.compile_quantizer_lib(build_dir)
+
+            # 6 layers (0, 5 Dense + 1..4 MoE), 16 heads (8/rank), E=8 == Top-8 (fixed expert selection -> isolates engine parity from discrete Top-8 flips)
+            cfg = {
+                "num_layers": 6,
+                "hidden_size": 512,
+                "head_dim": 128,
+                "num_heads_q": 8,
+                "num_heads_kv": 2,
+                "video_in_channels": 16,
+                "audio_in_channels": 16,
+                "text_in_channels": 256,
+                "intermediate_size": 512,
+                "mm_layers": [0, 5],
+                "mhc_config": {"num_stream": 4},
+                "moe_config": {
+                    "moe_layers": [1, 2, 3, 4],
+                    "num_heads": 16,
+                    "num_experts": 8,
+                    "top_k": 8,
+                    "route_scale": 5.16,
+                    "split_merge_intermediate_size": 4096,
+                    "expert_intermediate_size": 256,
+                    "shared_expert_intermediate_size": 512,
+                    "modality_specific_expert_intermediate_size": 512,
+                },
+            }
+            g = torch.Generator("cpu").manual_seed(42)
+            ut = lambda shape, sc=0.06: (torch.rand(shape, generator=g, dtype=torch.float32) * 2.0 - 1.0) * sc
+            C, W, D, Hq, Hkv = 512, 2048, 128, 8, 2
+            head_t, tail_t = [], []
+
+            def add_tp(name: str, t_full, dt: int, nmod: int = 1):
+                s0, s1 = converter.shard_trunk_tensor_tp2(name, t_full, cfg, nmod)
+                head_t.append((name, dt, tuple(int(x) for x in s0.shape), converter.quantize_tensor_2d(lib, s0, dt)))
+                tail_t.append((name, dt, tuple(int(x) for x in s1.shape), converter.quantize_tensor_2d(lib, s1, dt)))
+
+            add_tp("pre_adapter.video_embedder.weight", ut((W, 16), 0.1), converter.MAGI2_DTYPE_F32)
+            add_tp("pre_adapter.video_embedder.bias", ut((W,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_tp("pre_adapter.audio_embedder.weight", ut((W, 16), 0.1), converter.MAGI2_DTYPE_F32)
+            add_tp("pre_adapter.audio_embedder.bias", ut((W,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_tp("pre_adapter.text_embedder.weight", ut((W, 256), 0.07), converter.MAGI2_DTYPE_BF16)
+            add_tp("pre_adapter.text_embedder.bias", ut((W,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_tp("post_adapter.final_linear_video.weight", ut((16, W), 0.05), converter.MAGI2_DTYPE_F32)
+            add_tp("post_adapter.final_linear_audio.weight", ut((16, W), 0.05), converter.MAGI2_DTYPE_F32)
+
+            head_dir, tail_dir = tmp / "tp0", tmp / "tp1"
+            head_dir.mkdir()
+            tail_dir.mkdir()
+            for l_idx in range(6):
+                nmod = 3 if l_idx in (0, 5) else 1
+                pfx = f"block.layers.{l_idx}."
+                add_tp(f"{pfx}mhc_attn.proj.weight", ut((nmod * 24, W), 0.03), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}mhc_attn.bias", ut((24,), 0.04), converter.MAGI2_DTYPE_F32)
+                add_tp(f"{pfx}mhc_mlp.proj.weight", ut((nmod * 24, W), 0.03), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}mhc_mlp.bias", ut((24,), 0.04), converter.MAGI2_DTYPE_F32)
+                add_tp(f"{pfx}attention.pre_norm.weight", 1.0 + ut((nmod * C,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}attention.linear_g.weight", ut((nmod * Hq, C), 0.06), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}attention.linear_qkv.weight", ut((nmod * (Hq + 2 * Hkv) * D, C), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                add_tp(f"{pfx}attention.linear_proj.weight", ut((nmod * C, Hq * D), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                add_tp(f"{pfx}attention.q_norm.weight", 1.0 + ut((nmod * D,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}attention.k_norm.weight", 1.0 + ut((nmod * D,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_tp(f"{pfx}attention.sinks", ut((Hq,), 0.3), converter.MAGI2_DTYPE_F32)
+                if l_idx in (0, 5):
+                    add_tp(f"{pfx}mlp.pre_norm.weight", 1.0 + ut((nmod * C,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                    add_tp(f"{pfx}mlp.gate_up_proj.weight", ut((nmod * 1024, C), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                    add_tp(f"{pfx}mlp.down_proj.weight", ut((nmod * C, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                else:
+                    add_tp(f"{pfx}mlp.pre_norm.weight", 1.0 + ut((3 * C,), 0.1), converter.MAGI2_DTYPE_F32, 3)
+                    add_tp(f"{pfx}mlp.split_linear.weight", ut((4096, C), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp(f"{pfx}mlp.merge_linear.weight", ut((C, 4096), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp(f"{pfx}mlp.moe_mlp.router.weight", ut((128, 256), 0.4), converter.MAGI2_DTYPE_F32)
+                    add_tp(f"{pfx}mlp.moe_mlp.router.expert_bias", ut((128,), 0.3), converter.MAGI2_DTYPE_F32)
+                    add_tp(f"{pfx}mlp.shared_gate_up_proj.weight", ut((1024, C), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp(f"{pfx}mlp.shared_down_proj.weight", ut((C, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp(f"{pfx}mlp.modality_gate_up_proj.weight", ut((3 * 1024, C), 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
+                    add_tp(f"{pfx}mlp.modality_down_proj.weight", ut((3 * C, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
+                    gu_b = 512 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    dn_b = 256 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    stride = (gu_b + dn_b + 4095) & ~4095
+                    base_off = 8192
+                    mhdr = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 8, 8, 64, 256, 256, gu_b, dn_b, stride, base_off, base_off + 64 * stride)
+                    mhdr += b"\x00" * (4096 - len(mhdr))
+                    for rdir in (head_dir, tail_dir):
+                        recs, cb_gu, cb_dn = [], b"", b""
+                        for _ in range(64):
+                            gp = converter.quantize_tensor_2d(lib, ut((512, 256), 0.06), converter.MAGI2_DTYPE_W3A8)
+                            dp = converter.quantize_tensor_2d(lib, ut((256, 256), 0.06), converter.MAGI2_DTYPE_W3A8)
+                            cb_gu, cb_dn = gp[:32], dp[:32]
+                            recs.append(gp[64:] + dp[64:] + b"\x00" * (stride - gu_b - dn_b))
+                        with (rdir / f"moe_layer_{l_idx:02d}.mg2moe").open("wb") as mf:
+                            mf.write(mhdr + cb_gu + cb_dn + b"\x00" * (4096 - 64))
+                            for rb_i in recs:
+                                mf.write(rb_i)
+
+            tp_cfg = converter.make_tp2_local_cfg(cfg)
+            converter.pack_trunk_file(head_dir / "magi2-head.mg2trk", role=converter.MAGI2_ROLE_TP0, cfg=tp_cfg, layer_start=0, layer_end_inc=5, tensors=head_t, dmd2_fused=True, tp_degree=2, tp_rank=0)
+            converter.pack_trunk_file(tail_dir / "magi2-tail.mg2trk", role=converter.MAGI2_ROLE_TP1, cfg=tp_cfg, layer_start=0, layer_end_inc=5, tensors=tail_t, dmd2_fused=True, tp_degree=2, tp_rank=1)
+
+            th, tr, hh = _free_tcp_port(), _free_tcp_port(), _free_tcp_port()
+            tp = subprocess.Popen([str(server_bin), "--role", "tail", "--runtime-dir", str(tail_dir), "--http-port", str(th), "--rpc-port", str(tr)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            hp = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(head_dir), "--http-port", str(hh), "--peer-host", "127.0.0.1", "--peer-port", str(tr)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                hlth = None
+                for _ in range(200):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{hh}/health", timeout=0.5) as r:
+                            hlth = json.loads(r.read().decode("utf-8"))
+                        if hlth.get("status") == "ok" and hlth.get("peer_connected"):
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                self.assertIsNotNone(hlth)
+                self.assertTrue(hlth.get("peer_connected"))
+                if not hlth["vulkan_initialized"]:
+                    self.skipTest("No runtime Vulkan ICD available in test environment")
+
+                # T=140, T_0=128: exercises v9 SP+TP overlapped 6-layer 6-step loop (10-slot trunk arena + dual MoE banks + Pre-Gather GEMM + Split-Query)
+                tot_l, val_l, vid_l, aud_l = 140, 138, 128, 4
+                n_txt_tot = tot_l - vid_l - aud_l
+                mod_loop = [0] * vid_l + [1] * aud_l + [2] * n_txt_tot
+                txt_l = ut((n_txt_tot, 256), 0.5).reshape(-1).tolist()
+                coords_l = [v for i in range(tot_l) for v in (float(i % 4), float(i % 8), 0.0, 0.0, 4.0, 1.0, 1.0, 8.0, 1.0, 1.0)]
+                vid_i = ut((vid_l * 16,), 0.5).tolist()
+                aud_i = ut((aud_l * 16,), 0.5).tolist()
+
+                outs: dict[int, list[float]] = {}
+                for dt, sid in ((converter.MAGI2_DTYPE_BF16, 951), (converter.MAGI2_DTYPE_Q8_0, 952)):
+                    lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 4, aud_l, n_txt_tot, 10, 6, 0, dt, 7.0, 3.0, sid)
+                    lbody = b"".join([
+                        lhdr,
+                        struct.pack(f"<{tot_l * 64}f", *([0.0] * (tot_l * 64))),
+                        struct.pack(f"<{vid_l * 16}f", *vid_i),
+                        struct.pack(f"<{aud_l * 16}f", *aud_i),
+                        struct.pack(f"<{n_txt_tot * 256}f", *txt_l),
+                        struct.pack(f"<{tot_l * 10}f", *coords_l),
+                        struct.pack(f"<{tot_l}i", *mod_loop),
+                    ])
+                    lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq, timeout=30) as lresp:
+                        outs[dt] = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
+
+                vid_cos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[converter.MAGI2_DTYPE_Q8_0][: vid_l * 16])
+                aud_cos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[converter.MAGI2_DTYPE_Q8_0][vid_l * 16 :])
+                self.assertGreater(vid_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 video parity failed: {vid_cos:.6f}")
+                self.assertGreater(aud_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 audio parity failed: {aud_cos:.6f}")
+
+                # Verify 4-window wait_async & GPU overlap profiler in /health
+                for port_i in (hh, th):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port_i}/health", timeout=2.0) as pr:
+                        pst = json.loads(pr.read().decode("utf-8"))["v5_last_step_profile"]
+                    self.assertEqual(pst["layers"], 6)
+                    for k in ("tr1_rs_gpu_us", "tr1_rs_wait_us", "tr1_ag_gpu_us", "tr1_ag_wait_us", "tr2_rs_gpu_us", "tr2_rs_wait_us", "tr2_ag_gpu_us", "tr2_ag_wait_us", "nvme_wait_us"):
+                        self.assertIn(k, pst)
+            finally:
+                for p in (hh, th):
+                    try:
+                        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{p}/v1/magi2/shutdown", data=b"", method="POST"), timeout=1.0)
+                    except Exception:
+                        pass
+                hp.terminate()
+                tp.terminate()
+                hp.communicate(timeout=5)
+                tp.communicate(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

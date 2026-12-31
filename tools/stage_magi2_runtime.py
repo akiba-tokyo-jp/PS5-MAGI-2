@@ -47,7 +47,7 @@ def stage_node(
     build_dir: Path,
     converted_dir: Path | None,
     peer_host: str,
-    wire_quant: str = "q8_0",
+    wire_quant: str = "q4_hybrid",
 ) -> dict:
     if role not in ("head", "tail"):
         raise ValueError(f"role must be 'head' or 'tail', got {role}")
@@ -122,7 +122,7 @@ def main() -> None:
     parser.add_argument("--build-dir", type=Path, required=True, help="Build directory from build_magi2_ps5_server.py")
     parser.add_argument("--converted-dir", type=Path, default=None, help="Optional converted Head/Tail weights root")
     parser.add_argument("--tail-ip", type=str, default="127.0.0.1", help="Tail PS5 IP address for Head runtime-role.json")
-    parser.add_argument("--wire-quant", choices=("q8_0", "q4_hybrid", "q4_0", "bf16", "f32"), default="q8_0")
+    parser.add_argument("--wire-quant", choices=("q4_hybrid", "q8_0", "q4_0", "bf16", "f32"), default="q4_hybrid")
     args = parser.parse_args()
 
     head_rec = stage_node(

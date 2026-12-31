@@ -37,7 +37,7 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 ### 1. 全40層の 50/50 並列分割（`SP + TP`）と 100% 厳密 Full-Attention デフォルト化
 前半20層と後半20層を別々の PS5 に分けて順番待ちする旧方式ではなく、**全40層の重みを 2台の PS5（`TP0` Head / `TP1` Tail）に半分ずつ配置する Tensor Parallel 構成**を採っています。これにより、2台の GPU（2台合計 **`20.56 TFLOPS (FP32)` ／ `41.12 TFLOPS (FP16)`**・`896 GB/s GDDR6`）と 2台の内蔵 SSD が最初から最後まで同時にフル稼働します。
 
-さらに v9 では、トランク事前展開・デュアル MoE 展開バンク・Pre-Gather 融合の無劣化高速化によって浮いた時間を活かし、**近似スパース Attention（`Spark`）をデフォルトでオフにして全6ステップ・全40層を 100% 厳密な Full-Attention で実行**します（`--enable-spark` 指定時のみ有効化可能）。1レイヤー4回（`Q4` 時合計約 `1.06秒`）発生する全二重 LAN 通信の裏は以下の演算ですべて埋め切っています。
+さらに v9 では、トランク事前展開・デュアル MoE 展開バンク・Pre-Gather 融合の無劣化高速化によって浮いた時間を活かし、**近似スパース Attention（`Spark`）をデフォルトでオフにして全6ステップ・全40層を 100% 厳密な Full-Attention で実行**します（`--enable-spark` 指定時のみ有効化可能）。1レイヤー4回（`Q4` 時合計約 `1.06秒`、`Q8_0` 時合計約 `1.90秒`）発生する全二重 LAN 通信の裏には以下の GPU 演算・事前展開を重ねています（なお、全層 `q8_0` 実行時は `3.80秒 / レイヤー` と `q4_hybrid` 比で約 `+0.99秒 / レイヤー` 増えることから分かるとおり、通信時間はまだ完全には隠蔽し切れておらず `/health` の `v5_last_step_profile` で4区間それぞれの `wait_async` 露出待ち時間を個別計測できます）。
 * **`Transition 1 RS` 裏（順方向完全一致 Split-Query FlashAttention ＋ 全6種 MoE トランク事前展開）**：通信前は `Peer-Half` の FlashAttention のみを計算し、`Own-Half` の Full-Attention（`T <= 16,384` では KV 順序を反転させない順方向一括 Pass 1 で `3.84 GB/step` の中間 GDDR6 読み書きを削減、超長尺時は Split-KV マージ）＋`ConvRot-256(Own)`＋出力射影 `prj_w(Own)` に加え、**既存の `288 MiB` 展開領域を分割した 10スロット・トランク展開アリーナ（追加メモリ `+0 B`）へ当該層の MoE トランク重み6本すべて（`split_w`, `s_gu`, `m_gu`, `s_dn`, `m_dn`, `merge_w`）を事前展開**します。これにより露出したトランク展開と重複再展開を 100% 排除しています。
 * **`Transition 1 AG` / `Transition 2 RS` 裏（デュアル MoE 展開バンク単一展開＆早期 SSD 先読み）**：**`769 MiB × 2面` の MoE 専用展開バンク（`ws_moe_unpack_buf_[0..1]`）** を常駐させ、`Q4` 通信時でも `Tr1 AG` 裏で **2ヘッド（`Head 0 -> bank 0`, `Head 1 -> bank 1`）** を先行実行・保持したまま、空いた `ring[0..1]` へ即座に **`Heads 3, 4` の NVMe SSD DMA を前倒し発行**します。直後に `Heads 0(Peer) + 1(Peer) + 2(Full)` を単一 Vulkan バッチで一括実行し、終盤は `Heads 5, 6` 実行裏で `Head 7` の DMA を完了させつつ `Head 6 (bank 0)` と `Head 7 (bank 1)` の両方を `Tr2 RS` 裏へ再利用することで、**全8ヘッドの重複アンパックと SSD 待ちバブルを完全にゼロ**にしています。
 * **`Transition 2 AG` 裏（次層 Attention 先行計算 ＋ `prj_w` 事前展開）**：次レイヤーの `Own-Half` QKV 射影・RoPE と同時に、**次レイヤーの出力射影 `prj_w` を専用スロットへ事前展開**します（`T > 16,384` の超長尺時は加えて Split-KV Phase A を先行実行します）。
@@ -89,8 +89,8 @@ PS5 の RDNA 2 GPU（`gfx1013`）の特性に合わせ、8種類すべてのコ�
 
 本リポジトリで記載している潜在表現（`v_lat` / `a_lat`）のコサイン類似度・RMSE は、**同一の量子化重み（`W4_INT8` トランク ＋ `W3A8` MoE ＋ 事前融合 DMD2 LoRA・フル `Top-8` MoE）を用いた初期 Full-Attention + `Q8_0` 実行（v3、FP32 累積 GEMM）を基準（`--ref`）とした場合の、ハイブリッド `f16vec2 -> FP32` GEMM 累積・`q4_hybrid` 通信および 4,096 エキスパート離散 `Top-8` ルーティング軌道差を含めた実測比較値**です。
 
-* **離散 `Top-8` MoE ルーティングの軌道感度と無劣化性検証**：MAGI-2 は 36層の MoE 層それぞれに 4,096 個（16ヘッド × 512個）のエキスパートを持ち、6ステップ合計で 1トークンあたり 864,000 回の離散 `Top-8` 選択を行います。エキスパート選択の切り替わりを固定した6層・6ステップ制御実験（`tests/test_ps5_magi2.py` / ローカル GPU 検証）では、v9 のオーバーラップ実行（`Q8_0`）と非オーバーラップ `BF16` 参照実行の潜在一致度は **映像 `cos = 0.9998` ／ 音声 `cos = 0.9998`** と実質ビット一致します。一方、実機40層・4,096 エキスパート環境では `1e-4` 未満の丸め差でも境界順位（8位と9位）のエキスパート選択が分岐し、刀を振る瞬間などのアクション・効果音タイミングが数フレーム前後するため、固定時刻同士の点対点比較では映像 `cos ≈ 0.943`・音声 `cos ≈ 0.9935`（抜刀前の環境音区間 `0〜2秒` では `audio_cos = 0.9982〜0.9992`）となります。
-* **元の無圧縮 `BF16`（482B・約 964 GB）との比較について**：482B 無圧縮 `BF16` モデル単体での推論には約 1 TB クラスの GPU メモリを要するため、本環境（コンシューマ PC + PS5 × 2台）では無圧縮 `BF16` フルモデルの潜在出力との直接比較は行っていません。なお、重み量子化（`W4_INT8` / `W3A8`）自体の単体テンソル復元精度および 4層ミニ構成での `FP32`/`BF16` 参照実装とのエンドツーエンド一致度（`cos > 0.998`）は `tests/test_ps5_magi2.py`（`test_03` / `test_07` / `test_08`）で検証しています。
+* **離散 `Top-8` MoE ルーティングの軌道感度と無劣化性検証**：MAGI-2 は 36層の MoE 層それぞれに 4,096 個（**16ヘッド × 256個**）のエキスパートを持ち、6ステップ合計で 1トークンあたり **3,456 回の離散 `Top-8` 選択（合計 27,648 エキスパート枠）** を行います。エキスパート選択の切り替わりを固定した6層・6ステップ制御実験（`tests/test_ps5_magi2.py` の `test_10_v9_6layer_6step_overlapped_parity_and_defaults`：`E=8, K=8`・16ヘッド）では、v9 のオーバーラップ実行（`Q8_0`）と非オーバーラップ `BF16` 参照実行の潜在一致度は **映像 `cos = 0.9998` ／ 音声 `cos = 0.9998`** と実質一致します。一方、実機40層・4,096 エキスパート環境では `1e-4` 未満の丸め差でも境界順位（8位と9位）のエキスパート選択が分岐し、刀を振る瞬間などのアクション・効果音タイミングが数フレーム前後するため、固定時刻同士の点対点比較では映像 `cos ≈ 0.943`・音声 `cos ≈ 0.9935`（抜刀前の環境音区間 `0〜2秒` では `audio_cos = 0.9982〜0.9992`）となります。
+* **元の無圧縮 `BF16`（482B・約 964 GB）との比較について**：482B 無圧縮 `BF16` モデル単体での推論には約 1 TB クラスの GPU メモリを要するため、本環境（コンシューマ PC + PS5 × 2台）では無圧縮 `BF16` フルモデルの潜在出力との直接比較は行っていません。なお、重み量子化（`W4_INT8` / `W3A8`）自体の単体テンソル復元精度および 4〜6層ミニ構成での `FP32`/`BF16` 参照実装とのエンドツーエンド一致度（`cos > 0.998`）は `tests/test_ps5_magi2.py`（`test_03` / `test_07` / `test_08` / `test_10`）で検証しています。
 * **実機チェックポイント同士の再現測定**：`tools/magi2_client_pipeline.py` は推論完了時に `<出力名>.latents.pt`（`v_lat` `[48, 17, 22, 40]`・`a_lat` `[224, 64]`）を自動保存します。同梱の `tools/compare_magi2_latents.py` で FP64 精度のコサイン類似度・RMSE・MAE・PSNR をそのまま再現できます。
 
 ```bash
@@ -127,21 +127,20 @@ python3 tools/convert_magi2.py \
 # 4. Wave64 SPIR-V シェーダ・ホスト検証サーバー・PS5 用 FSELF (PPSA99196/eboot.bin) のビルド
 python3 tools/build_magi2_ps5_server.py --out /path/to/magi2-build
 
-# 5. Head (TP0) / Tail (TP1) 両 PS5 向けのステージングディレクトリ作成
+# 5. Head (TP0) / Tail (TP1) 両 PS5 向けのステージングディレクトリ作成（既定 --wire-quant q4_hybrid）
 python3 tools/stage_magi2_runtime.py \
   --stage-dir /path/to/magi2-stage \
   --build-dir /path/to/magi2-build \
   --converted-dir /path/to/magi2-packed-w3a8 \
-  --tail-ip <TAIL_PS5_IP> \
-  --wire-quant q4_hybrid
+  --tail-ip <TAIL_PS5_IP>
 
-# 6. PS5 × 2台による音声・映像同時生成（640×352・5.0秒・12.5fps・44.1 kHz ステレオ MP4 出力）
+# 6. PS5 × 2台による音声・映像同時生成（既定: 100% Full-Attention + q4_hybrid、640×352・5.0秒・12.5fps・44.1 kHz ステレオ MP4 出力）
 python3 tools/magi2_client_pipeline.py \
   --head-url http://<HEAD_PS5_IP>:8090 \
   --models-dir /path/to/magi2-models \
   --prompt "2D Japanese anime action scene, cel-shaded sakuga animation, blazing blue katana slash on a rain-soaked neon rooftop at night" \
   --width 640 --height 352 --seconds 5.0 --fps 12.5 --steps 6 \
-  --wire-quant q4_hybrid --host-device auto \
+  --host-device auto \
   --out /path/to/output.mp4
 ```
 
@@ -177,10 +176,10 @@ python3 tools/magi2_client_pipeline.py \
 * **Per-Layer Latency (`100% Exact Full-Attention`)**: **`2.77–2.85s / layer`** (`2.773s / layer` / `110.94s` fastest Full-Attention step, down from `3.36–3.39s / layer` in v7 and `2.87–2.88s / layer` in v8.1) across Steps 1–5, and **`3.13s / layer`** (`125.02s`) on targeted `Q8_0` landing Step 6 (`11m 54.5s` / `714.48s` when upgrading all 40 layers of Step 6 to `Q8_0`).
 * **On-Console Cold NVMe Throughput**: **`2,365.6 MiB/s`** (`~2.31 GiB/s`, `3.85×` faster than 4KiB fallback) across all 36 MoE layers via zero-rewrite `16 KiB`-page `QD=8` `O_DIRECT` DMA into `VkDeviceMemory` (`+8,192 B` `VkBuffer` lead offset) with 3-ring continuous prefetching (early `Heads 3, 4` NVMe DMA launched inside `Tr1 AG` + fused `Heads 5, 6` GPU batch hiding `Head 7` NVMe DMA).
 * **Host Pre/Post Bridge**: **`~11.1s`** with prompt SHA-256 cache (`1m 28.7s` cold) via concurrent GPU `MAGI-2-TurboVAED` + preloaded CPU `EAR_VAE` 44.1 kHz stereo decoding.
-* **Trajectory & Approximation Parity**: With discrete `Top-8` expert switching held fixed, v9's overlapped engine matches lossless non-overlapped `BF16` at **`video_cos = 0.9998` / `audio_cos = 0.9998`** across 6 steps (`tests/test_ps5_magi2.py`). Across the full 40-layer, 4,096-expert/layer (`864,000` discrete `Top-8` decisions/token) Dual-PS5 run, comparing against the initial FP32-accumulated `v3` checkpoint yields **`video_cos = 0.9428`** (`RMSE = 0.3776`) and **`audio_cos = 0.9935`** (`RMSE = 0.0996`, with pre-slash ambient audio chunks matching at `audio_cos = 0.9982–0.9992`), reproducibly measured via `python3 tools/compare_magi2_latents.py`.
+* **Trajectory & Approximation Parity**: With discrete `Top-8` expert switching held fixed (`E=8, K=8`, 16 heads), v9's overlapped engine matches lossless non-overlapped `BF16` at **`video_cos = 0.9998` / `audio_cos = 0.9998`** across 6 layers and 6 steps (`test_10_v9_6layer_6step_overlapped_parity_and_defaults` in `tests/test_ps5_magi2.py`). Across the full 40-layer, 4,096-expert/layer (**16 heads × 256 experts/head**, `3,456` discrete `Top-8` selections = **`27,648` expert slots/token** across 6 steps) Dual-PS5 run, comparing against the initial FP32-accumulated `v3` checkpoint yields **`video_cos = 0.9428`** (`RMSE = 0.3776`) and **`audio_cos = 0.9935`** (`RMSE = 0.0996`, with pre-slash ambient audio chunks matching at `audio_cos = 0.9982–0.9992`), reproducibly measured via `python3 tools/compare_magi2_latents.py`.
 
 ### Core Architecture
 
-1. **40-Layer 50/50 `SP + TP`, 10-Slot Trunk Pre-Unpack Arena (`+0 B` RAM) & Dual Co-Resident MoE Banks**: Shards all 40 layers 50/50 across both PS5 consoles with **100% Exact Full-Attention by default** (`--enable-spark` optional). Pre-unpacks all 6 MoE trunk matrices into a 10-slot partition of `ws_w_i8_` behind `Tr1 RS` alongside forward-order Split-Query `Own-Half` Full-Attention, pre-unpacks Layer `l+1`'s `prj_w` behind `Tr2 AG`, and uses **two `769 MiB` co-resident MoE INT8 banks (`ws_moe_unpack_buf_[0..1]`)** to overlap 2 MoE heads inside `Tr1 AG` (freeing `ring[0..1]` early for `Heads 3, 4` NVMe DMA) and reuse both `Heads 6, 7` across `Tr2 RS` with zero duplicate unpacks.
+1. **40-Layer 50/50 `SP + TP`, 10-Slot Trunk Pre-Unpack Arena (`+0 B` RAM) & Dual Co-Resident MoE Banks**: Shards all 40 layers 50/50 across both PS5 consoles with **100% Exact Full-Attention by default** (`--enable-spark` optional), partially overlapping the 4 full-duplex LAN windows per layer (with per-window `wait_async` vs GPU overlap microseconds exposed in `/health` `v5_last_step_profile`). Pre-unpacks all 6 MoE trunk matrices into a 10-slot partition of `ws_w_i8_` behind `Tr1 RS` alongside forward-order Split-Query `Own-Half` Full-Attention, pre-unpacks Layer `l+1`'s `prj_w` behind `Tr2 AG`, and uses **two `769 MiB` co-resident MoE INT8 banks (`ws_moe_unpack_buf_[0..1]`)** to overlap 2 MoE heads inside `Tr1 AG` (freeing `ring[0..1]` early for `Heads 3, 4` NVMe DMA) and reuse both `Heads 6, 7` across `Tr2 RS` with zero duplicate unpacks.
 2. **Modality-Aware `FWHT-32 Hadamard-NF4` (`q4_hybrid`) with Always-Exact `Q8_0` Audio & Text (`100% Full Top-8 MoE`)**: Applies zero-LDS 32-point Walsh-Hadamard rotation + 16-level symmetric mid-riser `NF4` (`20 B / 32 elems`, `-44.4%` LAN traffic) only to Video prefix blocks on middle MoE layers while keeping **100% of Audio and Text blocks in exact `Q8_0` (`36 B / 32 elems`) across every step and every layer**, plus edge-layer (`0, 1, 38, 39`) and final-step (`0, 1, 30..39`) `Q8_0` video landing.
 3. **Direct `Pre-Gather` Software-Pipelined `128×64` GEMM, Zero-Stall `16 KiB` `QD=8` `O_DIRECT` NVMe Streaming & HTTP Safety**: Fuses MoE `tok_ids` gathering directly into `W_gate_up` (`-118.5 MiB` workspace RAM, `-2.0 GB/layer` GDDR6 R+W), overlaps register-prefetched VMEM loads (`k0 + 32`) with LDS `v_pk_fma_f16` VALU (`k0`) plus divergence-free SGPR 16-row sub-tile skipping, and enforces PS5 memory floors alongside bounded `<= 128 MiB` HTTP/RPC payload checks (`413 Payload Too Large`).

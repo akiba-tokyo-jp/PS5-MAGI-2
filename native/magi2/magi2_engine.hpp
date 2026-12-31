@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -57,7 +58,20 @@ struct TpCommChannel {
     BeginAsyncAsymFn begin_async_asym = nullptr;
     WaitFn           wait_async       = nullptr;
     void *           user             = nullptr;
-    int              wire_dtype       = MAGI2_DTYPE_Q8_0;
+    int              wire_dtype       = MAGI2_DTYPE_Q4_HYBRID;
+};
+
+struct V5TransitionProfile {
+    std::uint64_t tr1_rs_gpu_us  = 0;
+    std::uint64_t tr1_rs_wait_us = 0;
+    std::uint64_t tr1_ag_gpu_us  = 0;
+    std::uint64_t tr1_ag_wait_us = 0;
+    std::uint64_t tr2_rs_gpu_us  = 0;
+    std::uint64_t tr2_rs_wait_us = 0;
+    std::uint64_t tr2_ag_gpu_us  = 0;
+    std::uint64_t tr2_ag_wait_us = 0;
+    std::uint64_t nvme_wait_us   = 0;
+    std::uint32_t layers         = 0;
 };
 
 inline ForwardContext build_forward_context(
@@ -810,6 +824,21 @@ public:
         std::vector<float> &       out_velocity
     ) noexcept {
         return run_unsort_and_post_adapter_ptr(ctx, hidden_sorted.data(), mod_seq_opt, out_velocity);
+    }
+
+    V5TransitionProfile last_v5_profile() const noexcept {
+        V5TransitionProfile p{};
+        p.tr1_rs_gpu_us  = last_tr1_rs_gpu_us_.load(std::memory_order_relaxed);
+        p.tr1_rs_wait_us = last_tr1_rs_wait_us_.load(std::memory_order_relaxed);
+        p.tr1_ag_gpu_us  = last_tr1_ag_gpu_us_.load(std::memory_order_relaxed);
+        p.tr1_ag_wait_us = last_tr1_ag_wait_us_.load(std::memory_order_relaxed);
+        p.tr2_rs_gpu_us  = last_tr2_rs_gpu_us_.load(std::memory_order_relaxed);
+        p.tr2_rs_wait_us = last_tr2_rs_wait_us_.load(std::memory_order_relaxed);
+        p.tr2_ag_gpu_us  = last_tr2_ag_gpu_us_.load(std::memory_order_relaxed);
+        p.tr2_ag_wait_us = last_tr2_ag_wait_us_.load(std::memory_order_relaxed);
+        p.nvme_wait_us   = last_nvme_wait_us_.load(std::memory_order_relaxed);
+        p.layers         = last_prof_layers_.load(std::memory_order_relaxed);
+        return p;
     }
 
 private:
@@ -2502,17 +2531,19 @@ private:
     //   During AG (455 ms): GPU computes mHC.post(Own) + during_ag_own() (including MoE Pre + Routed MoE Heads 0..1 Own-Half!).
     template <typename FnDuringRsOwn, typename FnOnRsDone, typename FnDuringAgOwn, typename FnPostAgPeer>
     bool run_v5_tp2_sp_transition(
-        BufferSpan &     branch_full,
-        std::uint32_t    T,
-        std::uint32_t    T_0,
-        std::uint32_t    C,
-        std::uint32_t    num_modality_cur,
-        std::uint32_t    vid_rows,
-        bool             is_q4,
-        FnDuringRsOwn && during_rs_own,
-        FnOnRsDone &&    on_rs_done,
-        FnDuringAgOwn && during_ag_own,
-        FnPostAgPeer &&  post_ag_peer
+        BufferSpan &          branch_full,
+        std::uint32_t         T,
+        std::uint32_t         T_0,
+        std::uint32_t         C,
+        std::uint32_t         num_modality_cur,
+        std::uint32_t         vid_rows,
+        bool                  is_q4,
+        bool                  is_tr2,
+        V5TransitionProfile & prof,
+        FnDuringRsOwn &&      during_rs_own,
+        FnOnRsDone &&         on_rs_done,
+        FnDuringAgOwn &&      during_ag_own,
+        FnPostAgPeer &&       post_ag_peer
     ) noexcept {
         const std::uint32_t T_1 = T - T_0;
         const std::uint32_t W   = hdr_.num_streams * C;
@@ -2566,11 +2597,27 @@ private:
             std::snprintf(last_err_, sizeof(last_err_), "v5_rs_begin_failed(errno=%d)", errno);
             return false;
         }
+        const auto t_rs0 = std::chrono::steady_clock::now();
         bool gpu_ok = vk_ctx_.begin_batch() && during_rs_own() && vk_ctx_.submit_and_wait();
         if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+        const auto t_rs1 = std::chrono::steady_clock::now();
         errno = 0;
         const bool rs_ok = tp_comm_.wait_async(tp_comm_.user);
-        if (!gpu_ok || !rs_ok || !on_rs_done()) {
+        const auto t_rs2 = std::chrono::steady_clock::now();
+        const bool cb_ok = (gpu_ok && rs_ok) ? on_rs_done() : false;
+        const auto t_rs3 = std::chrono::steady_clock::now();
+        const auto rs_gpu_us  = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs1 - t_rs0).count());
+        const auto rs_wait_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs2 - t_rs1).count());
+        const auto rs_io_us   = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs3 - t_rs2).count());
+        if (is_tr2) {
+            prof.tr2_rs_gpu_us  += rs_gpu_us;
+            prof.tr2_rs_wait_us += rs_wait_us;
+        } else {
+            prof.tr1_rs_gpu_us  += rs_gpu_us;
+            prof.tr1_rs_wait_us += rs_wait_us;
+        }
+        prof.nvme_wait_us += rs_io_us;
+        if (!gpu_ok || !rs_ok || !cb_ok) {
             if (!rs_ok && last_err_[0] == '\0') {
                 std::snprintf(last_err_, sizeof(last_err_), "v5_rs_wait_failed(errno=%d)", errno);
             }
@@ -2601,13 +2648,25 @@ private:
             std::snprintf(last_err_, sizeof(last_err_), "v5_ag_begin_failed(errno=%d)", errno);
             return false;
         }
+        const auto t_ag0 = std::chrono::steady_clock::now();
         gpu_ok = vk_ctx_.begin_batch() &&
                  record_v3_mhc_slice(1u, r_own, T_own, C, num_modality_cur, str_own, nullptr, nullptr, br_own, 1u | 2u, false) &&
                  during_ag_own() &&
                  vk_ctx_.submit_and_wait();
         if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+        const auto t_ag1 = std::chrono::steady_clock::now();
         errno = 0;
         const bool ag_ok = tp_comm_.wait_async(tp_comm_.user);
+        const auto t_ag2 = std::chrono::steady_clock::now();
+        const auto ag_gpu_us  = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag1 - t_ag0).count());
+        const auto ag_wait_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag2 - t_ag1).count());
+        if (is_tr2) {
+            prof.tr2_ag_gpu_us  += ag_gpu_us;
+            prof.tr2_ag_wait_us += ag_wait_us;
+        } else {
+            prof.tr1_ag_gpu_us  += ag_gpu_us;
+            prof.tr1_ag_wait_us += ag_wait_us;
+        }
         if (!gpu_ok || !ag_ok) {
             if (!ag_ok && last_err_[0] == '\0') {
                 std::snprintf(last_err_, sizeof(last_err_), "v5_ag_wait_failed(errno=%d)", errno);
@@ -2924,8 +2983,10 @@ private:
         bool &                 attn_precomputed,
         bool &                 prj_preunpacked,
         bool &                 own_kv_partial_ready,
-        std::uint32_t &        io_prefetched_layer
+        std::uint32_t &        io_prefetched_layer,
+        V5TransitionProfile &  prof
     ) noexcept {
+        ++prof.layers;
         const std::uint32_t T   = ctx.total;
         const std::uint32_t T_1 = T - T_0;
         const bool rank0        = (hdr_.tp_rank == 0u);
@@ -3259,7 +3320,7 @@ private:
             if (moe_plans_own_.size() < n_tr1_ov) moe_plans_own_.resize(n_tr1_ov);
             const Magi2MoeBundleHeader & mhdr = moe_readers_[layer_idx].header();
             tr1_ok = run_v5_tp2_sp_transition(
-                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire,
+                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire, false, prof,
                 during_tr1_rs_own,
                 [&]() -> bool { return moe_prefetcher_.wait(); },
                 [&]() -> bool {
@@ -3304,7 +3365,7 @@ private:
                 });
         } else {
             tr1_ok = run_v5_tp2_sp_transition(
-                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire,
+                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire, false, prof,
                 during_tr1_rs_own,
                 []() -> bool { return true; },
                 [&]() -> bool { return record_v4_dense_mlp_gu_slice(layer_idx, num_modality, r_own, T_own, false, false); },
@@ -3381,7 +3442,7 @@ private:
                 }
             }
             const bool tr2_ok = run_v5_tp2_sp_transition(
-                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire,
+                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire, true, prof,
                 [&]() -> bool {
                     if (dn_rot) {
                         const BufferSpan gu_own = sub_span_rows(ws_scratch_a_, r_own, T_own, f_rb);
@@ -3450,14 +3511,21 @@ private:
             }
         });
 
+        auto wait_nvme_timed = [&]() -> bool {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = moe_prefetcher_.wait();
+            const auto t1 = std::chrono::steady_clock::now();
+            prof.nvme_wait_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            return ok;
+        };
         std::uint32_t io_inflight_h = UINT32_MAX;
         auto ensure_head_io = [&](std::uint32_t h_need) -> bool {
             if (early_io_34_active && h_need >= 3u && h_need < early_io_end) {
-                if (!moe_prefetcher_.wait()) return false;
+                if (!wait_nvme_timed()) return false;
                 early_io_34_active = false;
             }
             if (io_inflight_h == h_need) {
-                if (!moe_prefetcher_.wait()) return false;
+                if (!wait_nvme_timed()) return false;
                 io_inflight_h = UINT32_MAX;
             }
             return true;
@@ -3465,11 +3533,11 @@ private:
         auto start_head_io = [&](std::uint32_t next_h) -> bool {
             if (next_h >= H) return true;
             if (early_io_34_active) {
-                if (!moe_prefetcher_.wait()) return false;
+                if (!wait_nvme_timed()) return false;
                 early_io_34_active = false;
             }
             if (io_inflight_h != UINT32_MAX) {
-                if (!moe_prefetcher_.wait()) return false;
+                if (!wait_nvme_timed()) return false;
                 io_inflight_h = UINT32_MAX;
             }
             const bool force_full = (next_h < early_io_end) || (next_h >= mid_end) || use_stripes_cur;
@@ -3521,7 +3589,7 @@ private:
                 return false;
             }
             if (early_io_34_active) {
-                if (!moe_prefetcher_.wait()) {
+                if (!wait_nvme_timed()) {
                     abort_prefetch();
                     return false;
                 }
@@ -3605,7 +3673,7 @@ private:
                     return false;
                 }
                 // 2) Head H-1 (Head 7) NVMe DMA is now already complete; unpack into bank 1 (leaving Head 6 intact in bank 0!)
-                if (!ensure_head_io(h_last) || !moe_prefetcher_.wait()) {
+                if (!ensure_head_io(h_last) || !wait_nvme_timed()) {
                     abort_prefetch();
                     return false;
                 }
@@ -3642,7 +3710,7 @@ private:
                         return false;
                     }
                 }
-                if (!ensure_head_io(h_last) || !moe_prefetcher_.wait()) {
+                if (!ensure_head_io(h_last) || !wait_nvme_timed()) {
                     abort_prefetch();
                     return false;
                 }
@@ -3674,7 +3742,7 @@ private:
             if (!record_v4_3way_combine_slice(r_peer, T_peer, C, true)) return false;
 
             const bool tr2_ok = run_v5_tp2_sp_transition(
-                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire,
+                ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire, true, prof,
                 [&]() -> bool {
                     for (std::uint32_t k = 0u; k < n_tr2_ov; ++k) {
                         copy_v5_moe_meta(moe_plans_tr2_own_[k], mid_end + k);
@@ -3750,7 +3818,7 @@ private:
         if (!record_v4_3way_combine_slice(r_peer, T_peer, C, true)) return false;
 
         const bool tr2_ok = run_v5_tp2_sp_transition(
-            ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire,
+            ws_branch_out_, T, T_0, C, num_modality, vid_toks, use_q4_wire, true, prof,
             [&]() -> bool {
                 if (merge_rot) {
                     const BufferSpan sb_own = sub_span_rows(ws_scratch_b_, r_own, T_own, mid_rb);
@@ -4289,6 +4357,7 @@ private:
         bool v5_prj_preunpacked = false;
         bool v5_own_kv_partial_ready = false;
         std::uint32_t v5_io_prefetched_layer = UINT32_MAX;
+        V5TransitionProfile step_prof{};
 
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
             if (active_layer_ctr_) active_layer_ctr_->store(l, std::memory_order_relaxed);
@@ -4314,7 +4383,7 @@ private:
                 }
                 if (!run_v5_overlapped_layer(l, num_modality, is_moe, has_next, next_num_modality,
                                              v5_T_0, ctx, v5_attn_precomputed, v5_prj_preunpacked,
-                                             v5_own_kv_partial_ready, v5_io_prefetched_layer)) {
+                                             v5_own_kv_partial_ready, v5_io_prefetched_layer, step_prof)) {
                     (void)moe_prefetcher_.wait();
                     return false;
                 }
@@ -4355,6 +4424,18 @@ private:
             }
         }
 
+        if (v5_ov && step_prof.layers > 0u) {
+            last_tr1_rs_gpu_us_.store(step_prof.tr1_rs_gpu_us, std::memory_order_relaxed);
+            last_tr1_rs_wait_us_.store(step_prof.tr1_rs_wait_us, std::memory_order_relaxed);
+            last_tr1_ag_gpu_us_.store(step_prof.tr1_ag_gpu_us, std::memory_order_relaxed);
+            last_tr1_ag_wait_us_.store(step_prof.tr1_ag_wait_us, std::memory_order_relaxed);
+            last_tr2_rs_gpu_us_.store(step_prof.tr2_rs_gpu_us, std::memory_order_relaxed);
+            last_tr2_rs_wait_us_.store(step_prof.tr2_rs_wait_us, std::memory_order_relaxed);
+            last_tr2_ag_gpu_us_.store(step_prof.tr2_ag_gpu_us, std::memory_order_relaxed);
+            last_tr2_ag_wait_us_.store(step_prof.tr2_ag_wait_us, std::memory_order_relaxed);
+            last_nvme_wait_us_.store(step_prof.nvme_wait_us, std::memory_order_relaxed);
+            last_prof_layers_.store(step_prof.layers, std::memory_order_relaxed);
+        }
         if (!in_place_uma) {
             if (str_bf16) {
                 const auto * src_u16 = reinterpret_cast<const std::uint16_t *>(ws_streams_.ptr);
@@ -5268,6 +5349,16 @@ private:
     std::vector<std::uint32_t>         moe_tok_fill_scratch_[4];
 #endif
     TpCommChannel                      tp_comm_{};
+    std::atomic<std::uint64_t>         last_tr1_rs_gpu_us_{0};
+    std::atomic<std::uint64_t>         last_tr1_rs_wait_us_{0};
+    std::atomic<std::uint64_t>         last_tr1_ag_gpu_us_{0};
+    std::atomic<std::uint64_t>         last_tr1_ag_wait_us_{0};
+    std::atomic<std::uint64_t>         last_tr2_rs_gpu_us_{0};
+    std::atomic<std::uint64_t>         last_tr2_rs_wait_us_{0};
+    std::atomic<std::uint64_t>         last_tr2_ag_gpu_us_{0};
+    std::atomic<std::uint64_t>         last_tr2_ag_wait_us_{0};
+    std::atomic<std::uint64_t>         last_nvme_wait_us_{0};
+    std::atomic<std::uint32_t>         last_prof_layers_{0};
     std::atomic<std::uint32_t> *       active_layer_ctr_ = nullptr;
     MemoryBudgetReport                 budget_{};
     char                               last_err_[192] = {};

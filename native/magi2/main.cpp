@@ -43,7 +43,7 @@ struct ServerConfig {
     int         rpc_port    = 8091;
     std::string peer_host   = "";
     int         peer_port   = 8091;
-    int         wire_dtype  = MAGI2_DTYPE_Q8_0;
+    int         wire_dtype  = MAGI2_DTYPE_Q4_HYBRID;
     bool        try_vulkan  = true;
 };
 
@@ -447,10 +447,11 @@ void handle_http_client(
                 g_infer_mtx.unlock();
             }
         }
-        char json[1792];
-        const auto & hdr = engine.header();
-        const auto & bud = engine.budget();
-        const auto & vk  = engine.vulkan_info();
+        char json[2560];
+        const auto & hdr  = engine.header();
+        const auto & bud  = engine.budget();
+        const auto & vk   = engine.vulkan_info();
+        const auto   prof = engine.last_v5_profile();
         int len = std::snprintf(
             json, sizeof(json),
             "{\n"
@@ -482,6 +483,18 @@ void handle_http_client(
             "  \"active_layer\": %u,\n"
             "  \"tail_last_compute_us\": %u,\n"
             "  \"tail_steps_completed\": %u,\n"
+            "  \"v5_last_step_profile\": {\n"
+            "    \"layers\": %u,\n"
+            "    \"tr1_rs_gpu_us\": %llu,\n"
+            "    \"tr1_rs_wait_us\": %llu,\n"
+            "    \"tr1_ag_gpu_us\": %llu,\n"
+            "    \"tr1_ag_wait_us\": %llu,\n"
+            "    \"tr2_rs_gpu_us\": %llu,\n"
+            "    \"tr2_rs_wait_us\": %llu,\n"
+            "    \"tr2_ag_gpu_us\": %llu,\n"
+            "    \"tr2_ag_wait_us\": %llu,\n"
+            "    \"nvme_wait_us\": %llu\n"
+            "  },\n"
             "  \"last_error\": \"%s\"\n"
             "}\n",
             engine.is_loaded() ? "ok" : "error",
@@ -510,6 +523,16 @@ void handle_http_client(
             g_active_layer.load(std::memory_order_relaxed),
             g_tail_last_compute_us.load(std::memory_order_relaxed),
             g_tail_steps_completed.load(std::memory_order_relaxed),
+            prof.layers,
+            static_cast<unsigned long long>(prof.tr1_rs_gpu_us),
+            static_cast<unsigned long long>(prof.tr1_rs_wait_us),
+            static_cast<unsigned long long>(prof.tr1_ag_gpu_us),
+            static_cast<unsigned long long>(prof.tr1_ag_wait_us),
+            static_cast<unsigned long long>(prof.tr2_rs_gpu_us),
+            static_cast<unsigned long long>(prof.tr2_rs_wait_us),
+            static_cast<unsigned long long>(prof.tr2_ag_gpu_us),
+            static_cast<unsigned long long>(prof.tr2_ag_wait_us),
+            static_cast<unsigned long long>(prof.nvme_wait_us),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
