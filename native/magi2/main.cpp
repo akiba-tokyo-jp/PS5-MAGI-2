@@ -16,10 +16,14 @@
 #include <cstring>
 #include <mutex>
 #include <netinet/in.h>
+#include <new>
+#include <pthread.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -107,6 +111,9 @@ int create_listen_socket(int port) noexcept {
 #ifdef SO_REUSEPORT
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
+#ifdef SO_NOSIGPIPE
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -117,6 +124,38 @@ int create_listen_socket(int port) noexcept {
         return -1;
     }
     return fd;
+}
+
+// Explicit 8 MiB stack pthread launcher (PS5 Orbis OS default child pthread stack is only 64 KiB).
+template <typename Fn>
+bool spawn_pthread_8m(pthread_t * out_thr, bool detach, Fn && fn) noexcept {
+    using DecayFn = typename std::decay<Fn>::type;
+    auto * heap_fn = new (std::nothrow) DecayFn(std::forward<Fn>(fn));
+    if (!heap_fn) return false;
+    pthread_attr_t attr;
+    if (::pthread_attr_init(&attr) != 0) {
+        delete heap_fn;
+        return false;
+    }
+    (void)::pthread_attr_setstacksize(&attr, 8u << 20);
+    if (detach) {
+        (void)::pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    }
+    pthread_t tid{};
+    auto entry = +[](void * arg) -> void * {
+        auto * f = static_cast<DecayFn *>(arg);
+        (*f)();
+        delete f;
+        return nullptr;
+    };
+    const int rc = ::pthread_create(&tid, &attr, entry, heap_fn);
+    (void)::pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        delete heap_fn;
+        return false;
+    }
+    if (out_thr) *out_thr = tid;
+    return true;
 }
 
 #pragma pack(push, 1)
@@ -727,14 +766,15 @@ int main(int argc, char ** argv) {
     std::fflush(stdout);
 
     int rpc_listen_fd = -1;
-    std::thread tail_rpc_thread;
+    pthread_t tail_rpc_tid{};
+    bool tail_rpc_started = false;
     if (serve_rpc_worker) {
         rpc_listen_fd = create_listen_socket(cfg.rpc_port);
         if (rpc_listen_fd < 0) {
             std::fprintf(stderr, "[PS5-MAGI-2] Failed to bind Tail RPC port :%d\n", cfg.rpc_port);
             return 2;
         }
-        tail_rpc_thread = std::thread([&]() {
+        tail_rpc_started = spawn_pthread_8m(&tail_rpc_tid, false, [&]() noexcept {
             while (!g_shutdown_requested.load()) {
                 sockaddr_in caddr{};
                 socklen_t clen = sizeof(caddr);
@@ -743,19 +783,28 @@ int main(int argc, char ** argv) {
                     if (g_shutdown_requested.load()) break;
                     continue;
                 }
+                magi2::enable_tcp_nodelay(cfd);
                 (void)magi2::serve_tail_rpc_connection(
                     cfd, engine, &g_tail_last_compute_us, &g_tail_steps_completed);
                 ::close(cfd);
             }
         });
+        if (!tail_rpc_started) {
+            std::fprintf(stderr, "[PS5-MAGI-2] Failed to spawn 8 MiB Tail RPC worker thread\n");
+            ::close(rpc_listen_fd);
+            return 2;
+        }
     }
 
     int http_fd = create_listen_socket(cfg.http_port);
     if (http_fd < 0) {
         std::fprintf(stderr, "[PS5-MAGI-2] Failed to bind HTTP port :%d\n", cfg.http_port);
         g_shutdown_requested.store(true);
-        if (rpc_listen_fd >= 0) ::close(rpc_listen_fd);
-        if (tail_rpc_thread.joinable()) tail_rpc_thread.join();
+        if (rpc_listen_fd >= 0) {
+            ::shutdown(rpc_listen_fd, SHUT_RDWR);
+            ::close(rpc_listen_fd);
+        }
+        if (tail_rpc_started) (void)::pthread_join(tail_rpc_tid, nullptr);
         return 3;
     }
 
@@ -768,9 +817,11 @@ int main(int argc, char ** argv) {
             if (errno == EINTR) continue;
             break;
         }
-        std::thread([cfd, http_fd, &engine, &tail_rpc, &cfg]() noexcept {
+        if (!spawn_pthread_8m(nullptr, true, [cfd, http_fd, &engine, &tail_rpc, &cfg]() noexcept {
+                handle_http_client(cfd, http_fd, engine, tail_rpc, cfg);
+            })) {
             handle_http_client(cfd, http_fd, engine, tail_rpc, cfg);
-        }).detach();
+        }
     }
     {
         std::lock_guard<std::mutex> wait_lk(g_infer_mtx);
@@ -781,8 +832,8 @@ int main(int argc, char ** argv) {
         ::shutdown(rpc_listen_fd, SHUT_RDWR);
         ::close(rpc_listen_fd);
     }
-    if (tail_rpc_thread.joinable()) {
-        tail_rpc_thread.join();
+    if (tail_rpc_started) {
+        (void)::pthread_join(tail_rpc_tid, nullptr);
     }
     return 0;
 }

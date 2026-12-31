@@ -13,6 +13,7 @@ while executing the brief entry/exit steps on the host:
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import wave
@@ -517,63 +519,14 @@ def mux_video_and_audio_mp4(
     return out_mp4
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--head-url", type=str, required=True, help="Head PS5 HTTP endpoint (e.g. http://<HEAD_IP>:8090)")
-    parser.add_argument("--models-dir", type=Path, required=True, help="Downloaded MAGI-2 encoders/decoders root")
-    parser.add_argument("--prompt", type=str, required=True, help="Text prompt for joint audio-video generation")
-    parser.add_argument("--out", type=Path, required=True, help="Output MP4 path outside Git repository")
-    parser.add_argument("--width", type=int, default=640, help="Video width (multiple of 16, default: 640)")
-    parser.add_argument("--height", type=int, default=352, help="Video height (multiple of 16, default: 352)")
-    parser.add_argument("--seconds", type=float, default=5.0, help="Clip duration in seconds (default: 5.0)")
-    parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
-    parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
-    parser.add_argument("--wire-quant", choices=("q8_0", "q4_0", "f32"), default="q8_0")
-    parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu or cuda)")
-    args = parser.parse_args()
-
-    health = check_ps5_head_health(args.head_url)
-    print(f"[PS5-MAGI-2] Connected to Head PS5: {json.dumps(health)}", flush=True)
-
-    print("[1/4] Encoding prompt on host via streaming W4A8 Qwen3.5-27B...", flush=True)
-    text_feat = encode_prompt_qwen35_w4a8(args.prompt, args.models_dir, device=args.host_device)
-
-    v_t, a_t = latent_lengths(args.seconds, fps=args.fps, stride=4)
-    h_lat, w_lat = args.height // 16, args.width // 16
-    seq_in = build_magi2_sequence_inputs(
-        grid=(v_t, h_lat, w_lat),
-        fps=args.fps,
-        stride=4,
-        audio_len=a_t,
-        text_features=text_feat,
-    )
-    v_noise = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
-    a_noise = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
-
-    wmap = {"q4_0": cm.MAGI2_DTYPE_Q4_0, "q8_0": cm.MAGI2_DTYPE_Q8_0, "f32": cm.MAGI2_DTYPE_F32}
-    print(
-        f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens) to Dual-PS5...",
-        flush=True,
-    )
-    v_lat, a_lat = run_dual_ps5_denoise_loop(
-        args.head_url,
-        seq_inputs=seq_in,
-        video_init=v_noise,
-        audio_init=a_noise,
-        steps=args.steps,
-        wire_dtype=wmap[args.wire_quant],
-    )
-
-    print("[3/4] Decoding video (MAGI-2-TurboVAED) and 44.1 kHz stereo audio (EAR_VAE)...", flush=True)
-    from ear_vae_standalone import AudioVAE
+def _decode_video_tiled(
+    v_lat: Any,
+    models_dir: Path,
+    dec_dev: Any,
+    tile_px: int,
+) -> Any:
+    import torch
     from turbo_vaed_standalone import get_turbo_vaed
-
-    dec_dev = torch.device(args.host_device)
-    if dec_dev.type == "cuda":
-        torch.cuda.empty_cache()
-    vae_dtype = torch.bfloat16 if dec_dev.type == "cuda" else torch.float32
-    tvae = get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=vae_dtype)
 
     def _tile_w1d(length: int, overlap: int, is_first: bool, is_last: bool) -> Any:
         w = torch.ones(length, dtype=torch.float32)
@@ -585,13 +538,17 @@ def main() -> None:
                 w[-overlap:] = ramp.flip(0)
         return w
 
-    with torch.no_grad():
-        z_in = v_lat.unsqueeze(0)
-        _, _, _, h_l, w_l = z_in.shape
-        tile_px = 384 if dec_dev.type == "cuda" else 0
-        if tile_px <= 0 or (h_l * 16 <= tile_px and w_l * 16 <= tile_px):
-            vid_dec = tvae.decode(z_in.to(device=dec_dev, dtype=vae_dtype)).float().squeeze(0).detach().cpu()
-        else:
+    if dec_dev.type == "cuda":
+        torch.cuda.empty_cache()
+    vae_dtype = torch.bfloat16 if dec_dev.type == "cuda" else torch.float32
+    tvae = get_turbo_vaed(str(models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=vae_dtype)
+    try:
+        with torch.no_grad():
+            z_in = v_lat.unsqueeze(0)
+            _, _, _, h_l, w_l = z_in.shape
+            if tile_px <= 0 or (h_l * 16 <= tile_px and w_l * 16 <= tile_px):
+                return tvae.decode(z_in.to(device=dec_dev, dtype=vae_dtype)).float().squeeze(0).detach().cpu()
+
             t_lat = max(4, tile_px // 16)
             ov_lat = max(2, t_lat // 8)
             st_lat = max(1, t_lat - ov_lat)
@@ -616,27 +573,169 @@ def main() -> None:
                         w_acc = torch.zeros(1, 1, h_l * 16, w_l * 16, dtype=torch.float32)
                     accum[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(pch * w2d)
                     w_acc[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(w2d)
-            vid_dec = accum / w_acc.clamp_min(1e-6)
-    del tvae
-    if dec_dev.type == "cuda":
-        torch.cuda.empty_cache()
+                    if dec_dev.type == "cuda":
+                        torch.cuda.empty_cache()
+            return accum / w_acc.clamp_min(1e-6)
+    finally:
+        del tvae
+        gc.collect()
+        if dec_dev.type == "cuda":
+            torch.cuda.empty_cache()
 
-    n_tail = tail_frames(args.fps)
+
+def main() -> None:
+    import torch
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--head-url", type=str, default="", help="Head PS5 HTTP endpoint (e.g. http://<HEAD_IP>:8090)")
+    parser.add_argument("--models-dir", type=Path, required=True, help="Downloaded MAGI-2 encoders/decoders root")
+    parser.add_argument("--prompt", type=str, default="", help="Text prompt for joint audio-video generation")
+    parser.add_argument("--out", type=Path, required=True, help="Output MP4 path outside Git repository")
+    parser.add_argument("--from-latents", type=Path, default=None, help="Decode directly from saved .latents.pt checkpoint")
+    parser.add_argument("--width", type=int, default=640, help="Video width (multiple of 16, default: 640)")
+    parser.add_argument("--height", type=int, default=352, help="Video height (multiple of 16, default: 352)")
+    parser.add_argument("--seconds", type=float, default=5.0, help="Clip duration in seconds (default: 5.0)")
+    parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
+    parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
+    parser.add_argument("--wire-quant", choices=("q8_0", "q4_0", "f32"), default="q8_0")
+    parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu or cuda)")
+    args = parser.parse_args()
+
+    out_resolved = args.out.resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.from_latents is not None:
+        ckpt = torch.load(args.from_latents, map_location="cpu", weights_only=True)
+        v_lat = ckpt["v_lat"].float()
+        a_lat = ckpt["a_lat"].float()
+        fps_val = float(ckpt.get("fps", args.fps))
+        print(f"[RELOAD] Loaded saved latents from {args.from_latents} (video={tuple(v_lat.shape)}, audio={tuple(a_lat.shape)})", flush=True)
+    else:
+        if not args.head_url or not args.prompt:
+            raise ValueError("--head-url and --prompt are required unless --from-latents is set")
+        health = check_ps5_head_health(args.head_url)
+        print(f"[PS5-MAGI-2] Connected to Head PS5: {json.dumps(health)}", flush=True)
+
+        print("[1/4] Encoding prompt on host via streaming W4A8 Qwen3.5-27B...", flush=True)
+        text_feat = encode_prompt_qwen35_w4a8(args.prompt, args.models_dir, device=args.host_device)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        v_t, a_t = latent_lengths(args.seconds, fps=args.fps, stride=4)
+        h_lat, w_lat = args.height // 16, args.width // 16
+        seq_in = build_magi2_sequence_inputs(
+            grid=(v_t, h_lat, w_lat),
+            fps=args.fps,
+            stride=4,
+            audio_len=a_t,
+            text_features=text_feat,
+        )
+        v_noise = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
+        a_noise = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
+
+        wmap = {"q4_0": cm.MAGI2_DTYPE_Q4_0, "q8_0": cm.MAGI2_DTYPE_Q8_0, "f32": cm.MAGI2_DTYPE_F32}
+        t_ps5 = time.monotonic()
+        print(
+            f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens) to Dual-PS5...",
+            flush=True,
+        )
+        v_lat, a_lat = run_dual_ps5_denoise_loop(
+            args.head_url,
+            seq_inputs=seq_in,
+            video_init=v_noise,
+            audio_init=a_noise,
+            steps=args.steps,
+            wire_dtype=wmap[args.wire_quant],
+        )
+        ps5_elapsed = time.monotonic() - t_ps5
+        fps_val = float(args.fps)
+
+        lat_ckpt = out_resolved.with_suffix(".latents.pt")
+        lat_tmp = lat_ckpt.with_name(lat_ckpt.name + ".tmp")
+        torch.save(
+            {
+                "v_lat": v_lat.detach().cpu(),
+                "a_lat": a_lat.detach().cpu(),
+                "width": args.width,
+                "height": args.height,
+                "seconds": args.seconds,
+                "fps": fps_val,
+                "steps": args.steps,
+                "seed": args.seed,
+                "prompt": args.prompt,
+                "ps5_denoise_seconds": round(ps5_elapsed, 3),
+            },
+            lat_tmp,
+        )
+        lat_tmp.replace(lat_ckpt)
+        print(
+            f"[2.5/4] Dual-PS5 denoising finished in {ps5_elapsed:.2f}s ({ps5_elapsed / max(1, args.steps):.2f}s/step); "
+            f"saved checkpoint -> {lat_ckpt}",
+            flush=True,
+        )
+
+    print("[3/4] Decoding video (MAGI-2-TurboVAED) and 44.1 kHz stereo audio (EAR_VAE)...", flush=True)
+    from ear_vae_standalone import AudioVAE
+
+    req_dev = torch.device(args.host_device)
+    if req_dev.type == "cuda":
+        attempts: list[tuple[Any, int]] = [(req_dev, 192), (req_dev, 128), (torch.device("cpu"), 192)]
+    else:
+        attempts = [(torch.device("cpu"), 192)]
+
+    vid_dec = None
+    last_err: Exception | None = None
+    for cand_dev, cand_tile in attempts:
+        try:
+            vid_dec = _decode_video_tiled(v_lat, args.models_dir, cand_dev, cand_tile)
+            break
+        except RuntimeError as exc:
+            last_err = exc
+            if "out of memory" not in str(exc).lower():
+                raise
+            print(
+                f"[WARN] TurboVAED OOM on {cand_dev} (tile_px={cand_tile}px); retrying smaller tile / CPU fallback...",
+                flush=True,
+            )
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    if vid_dec is None:
+        raise RuntimeError(f"TurboVAED failed across all device/tile fallbacks: {last_err}")
+
+    n_tail = tail_frames(fps_val)
     if n_tail > 0:
         vid_dec = torch.cat([vid_dec, vid_dec[:, -1:].repeat(1, n_tail, 1, 1)], dim=1)
     frames_u8 = ((vid_dec.clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+    del vid_dec
+    gc.collect()
 
-    avae = AudioVAE(
-        str(args.models_dir / "vae/ear_vae"),
-        str(args.models_dir / "dit/audio_latent_stats.safetensors"),
-        dec_dev,
-    )
-    wav_stereo = avae.decode(a_lat.to(dec_dev)).float().detach().cpu()
-    target_samples = round(frames_u8.shape[0] * int(avae.sample_rate) / float(args.fps))
-    wav_stereo = wav_stereo[..., :target_samples].contiguous()
-    del avae
+    audio_devs = [req_dev, torch.device("cpu")] if req_dev.type == "cuda" else [torch.device("cpu")]
+    wav_stereo = None
+    for adev in audio_devs:
+        try:
+            avae = AudioVAE(
+                str(args.models_dir / "vae/ear_vae"),
+                str(args.models_dir / "dit/audio_latent_stats.safetensors"),
+                adev,
+            )
+            with torch.no_grad():
+                wav_stereo = avae.decode(a_lat.to(adev)).float().detach().cpu()
+            target_samples = round(frames_u8.shape[0] * int(avae.sample_rate) / fps_val)
+            wav_stereo = wav_stereo[..., :target_samples].contiguous()
+            del avae
+            break
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower() or adev.type == "cpu":
+                raise
+            print("[WARN] EAR_VAE OOM on CUDA; falling back to CPU...", flush=True)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-    out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, args.out.resolve(), fps=args.fps)
+    out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, out_resolved, fps=fps_val)
     print(f"[4/4] Rendered 44.1 kHz stereo joint audio-video MP4 -> {out_mp4}", flush=True)
 
 

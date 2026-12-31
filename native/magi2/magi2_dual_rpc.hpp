@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -26,9 +28,13 @@ namespace magi2 {
 
 inline bool socket_write_all(int fd, const void * buf, std::size_t len) noexcept {
     const auto * p = static_cast<const std::uint8_t *>(buf);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
     std::size_t sent = 0;
     while (sent < len) {
-        const ssize_t n = ::send(fd, p + sent, len - sent, 0);
+        const ssize_t n = ::send(fd, p + sent, len - sent, flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -56,6 +62,9 @@ inline bool socket_read_all(int fd, void * buf, std::size_t len) noexcept {
 
 inline void enable_tcp_nodelay(int fd) noexcept {
     int one = 1;
+#ifdef SO_NOSIGPIPE
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int sndbuf = 8 << 20;
     int rcvbuf = 8 << 20;
@@ -63,17 +72,72 @@ inline void enable_tcp_nodelay(int fd) noexcept {
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 }
 
-// Deadlock-free full-duplex bidirectional TCP exchange for TP=2 Ring All-Reduce
+// Deadlock-free, zero-thread-spawn full-duplex bidirectional TCP exchange for TP=2 Ring All-Reduce
 inline bool socket_exchange_fullduplex(int fd, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
     if (nbytes == 0u) return true;
     if (fd < 0 || !tx_buf || !rx_buf) return false;
-    bool tx_ok = false;
-    std::thread tx_thr([&]() noexcept {
-        tx_ok = socket_write_all(fd, tx_buf, nbytes);
-    });
-    const bool rx_ok = socket_read_all(fd, rx_buf, nbytes);
-    tx_thr.join();
-    return tx_ok && rx_ok;
+    const int orig_fl = ::fcntl(fd, F_GETFL, 0);
+    if (orig_fl < 0) return false;
+    const bool was_nonblock = (orig_fl & O_NONBLOCK) != 0;
+    if (!was_nonblock && ::fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK) != 0) {
+        return false;
+    }
+    struct RestoreFl {
+        int  s;
+        int  fl;
+        bool active;
+        ~RestoreFl() noexcept {
+            if (active) (void)::fcntl(s, F_SETFL, fl);
+        }
+    } guard{fd, orig_fl, !was_nonblock};
+
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    const auto * tx = static_cast<const std::uint8_t *>(tx_buf);
+    auto *       rx = static_cast<std::uint8_t *>(rx_buf);
+    std::size_t sent = 0u;
+    std::size_t got  = 0u;
+    while (sent < nbytes || got < nbytes) {
+        while (sent < nbytes) {
+            const ssize_t n = ::send(fd, tx + sent, nbytes - sent, send_flags);
+            if (n > 0) {
+                sent += static_cast<std::size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        while (got < nbytes) {
+            const ssize_t n = ::recv(fd, rx + got, nbytes - got, 0);
+            if (n > 0) {
+                got += static_cast<std::size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        if (sent < nbytes || got < nbytes) {
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = static_cast<short>((sent < nbytes ? POLLOUT : 0) | (got < nbytes ? POLLIN : 0));
+            const int prc = ::poll(&pfd, 1, 600000);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (prc == 0) return false;
+            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
+        }
+    }
+    return true;
 }
 
 inline bool fd_tp_exchange_cb(void * user, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
