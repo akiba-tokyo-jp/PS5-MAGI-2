@@ -261,15 +261,18 @@ public:
                 }
             }
 
-            // Optional persistent Direct-RAM MoE Head Cache across denoising steps when spare Direct-RAM permits
+            // Optional persistent Direct-RAM MoE Head Cache across denoising steps ONLY when total Direct-RAM stays <= 10.0 GiB
             std::uint64_t trunk_sum = 0;
             for (std::uint64_t b : bank_used_) trunk_sum += b;
-            static constexpr std::uint64_t kPs5DirectCap   = 13824ull << 20;
-            const std::uint64_t est_v3_ws_bytes = (hdr_.tp_degree == 2u) ? (4350ull << 20) : (4900ull << 20);
-            static constexpr std::uint64_t kSafeFloorBytes = 1408ull << 20;
+            static constexpr std::uint64_t kPs5SafeDirectBudget = 10240ull << 20; // Proven 10.0 GiB PS5 BigApp Direct-RAM ceiling
+            const std::uint64_t hw_heap = vk_ctx_.device_local_heap_bytes();
+            const std::uint64_t eff_cap = (hw_heap > 0u) ? std::min<std::uint64_t>(hw_heap, kPs5SafeDirectBudget)
+                                                         : kPs5SafeDirectBudget;
+            const std::uint64_t est_v3_ws_bytes = (hdr_.tp_degree == 2u) ? (3900ull << 20) : (4600ull << 20);
+            static constexpr std::uint64_t kSafeFloorBytes = 512ull << 20;
             if (hdr_.num_layers_total >= 20u && head_ring_bytes > 0u &&
-                trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes + head_ring_bytes <= kPs5DirectCap) {
-                const std::uint64_t spare = kPs5DirectCap - (trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes);
+                trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes + head_ring_bytes <= eff_cap) {
+                const std::uint64_t spare = eff_cap - (trunk_sum + ring_budget + est_v3_ws_bytes + kSafeFloorBytes);
                 const std::uint32_t max_heads = static_cast<std::uint32_t>(
                     std::min<std::uint64_t>(8u, spare / head_ring_bytes));
                 const std::uint32_t heads_per_bank = static_cast<std::uint32_t>(
@@ -282,6 +285,7 @@ public:
                         break;
                     }
                     gpu_moe_cache_banks_.push_back(cbuf);
+                    ring_budget += cbuf.size;
                     const std::uint32_t bank_id = static_cast<std::uint32_t>(gpu_moe_cache_banks_.size() - 1u);
                     for (std::uint32_t s = 0; s < cnt; ++s) {
                         MoeCacheSlot slot{};
@@ -292,7 +296,6 @@ public:
                     }
                     allocated_heads += cnt;
                 }
-                // Assign immutable cached (layer, head=0) targets across the first allocated_heads MoE layers
                 std::uint32_t c_cursor = 0u;
                 for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive && c_cursor < gpu_moe_cache_slots_.size(); ++l) {
                     if (l < moe_readers_.size() && moe_readers_[l].is_open()) {
@@ -300,6 +303,12 @@ public:
                         gpu_moe_cache_slots_[c_cursor].head_idx  = 0u;
                         ++c_cursor;
                     }
+                }
+            }
+            // Pre-allocate full 15,360-token (640x352 5s @ 12.5fps) GPU workspace upfront on 482B runtime load!
+            if (hdr_.num_layers_total >= 20u && can_use_gpu_layers()) {
+                if (!ensure_gpu_workspace(15360u)) {
+                    return false;
                 }
             }
         }
@@ -331,8 +340,12 @@ public:
         if (!loaded_ || total == 0u) return nullptr;
         const std::uint32_t W = hdr_.num_streams * hdr_.hidden_size;
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
-        if (can_use_gpu_layers() && ensure_gpu_workspace(total) && ws_streams_.ptr != nullptr) {
-            return reinterpret_cast<float *>(ws_streams_.ptr);
+        if (can_use_gpu_layers()) {
+            if (ensure_gpu_workspace(total) && ws_streams_.ptr != nullptr) {
+                return reinterpret_cast<float *>(ws_streams_.ptr);
+            }
+            std::snprintf(last_err_, sizeof(last_err_), "gpu_workspace_failed(T=%u):%s", total, vk_ctx_.last_error());
+            return nullptr;
         }
 #endif
         cpu_fallback.resize(static_cast<std::size_t>(total) * W);
@@ -880,6 +893,9 @@ private:
         const std::size_t o_rope     = off_br; off_br += align256(T * hdr_.head_dim * 4u);
         const std::size_t o_dummy    = off_br; off_br += align256(4096u);
 
+        const std::size_t cap_wire_pair = (v3 && hdr_.tp_degree == 2u)
+                                              ? (2u * align256(((T * C) / 64u) * 64u))
+                                              : 0u;
         const std::size_t cap_a = std::max({
             align256(T * QKVsz * eb),
             align256(T * F * eb),
@@ -888,6 +904,7 @@ private:
             align256(T * f_shr * eb),
             align256(T * f_mod * eb),
             align256(std::min<std::size_t>(T, 512u) * static_cast<std::size_t>(hdr_.text_in_channels) * 4u),
+            cap_wire_pair,
         });
         const std::size_t cap_b = align256(T * std::max(Qsz, mid) * eb);
         const std::size_t cap_c = align256(T * C * eb);
@@ -921,11 +938,22 @@ private:
             cap_a > MAGI2_MAX_BANK_BYTES || off_bcd > MAGI2_MAX_BANK_BYTES || off_moe > MAGI2_MAX_BANK_BYTES) {
             return false;
         }
+        auto free_ws_only = [&]() noexcept {
+            vk_ctx_.free_uma_buffer(ws_streams_buf_);
+            vk_ctx_.free_uma_buffer(ws_branch_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_a_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_bcd_buf_);
+            vk_ctx_.free_uma_buffer(ws_moe_buf_);
+            vk_ctx_.free_uma_buffer(ws_v3_buf_);
+            ws_cap_tokens_ = 0;
+        };
+        free_ws_only();
         if (!vk_ctx_.alloc_uma_buffer(sz_streams, ws_streams_buf_) ||
             !vk_ctx_.alloc_uma_buffer(off_br, ws_branch_buf_) ||
             !vk_ctx_.alloc_uma_buffer(cap_a, ws_scratch_a_buf_) ||
             !vk_ctx_.alloc_uma_buffer(off_bcd, ws_scratch_bcd_buf_) ||
             !vk_ctx_.alloc_uma_buffer(off_moe, ws_moe_buf_)) {
+            free_ws_only();
             return false;
         }
 
@@ -948,7 +976,7 @@ private:
             const std::size_t cap_rotx = align256(T * max_rot_cols * 2u);
             const std::size_t cap_reid = align256(T * H * K * 4u);
             const std::size_t cap_rprb = align256(T * H * K * 4u);
-            const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? align256(((T * C) / 64u) * 64u) : 256u;
+            const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? align256(((T * C) / 64u) * 64u) : 0u;
             const std::size_t gqa_r    = (hdr_.num_heads_kv > 0u) ? (hdr_.num_heads_q / hdr_.num_heads_kv) : 1u;
             const std::size_t bm_q     = std::max<std::size_t>(1u, 64u / std::max<std::size_t>(1u, gqa_r));
             const std::size_t max_vblk = (T + 63u) / 64u + 2u;
@@ -960,11 +988,10 @@ private:
             const std::size_t o_rotx = off_v3; off_v3 += cap_rotx;
             const std::size_t o_reid = off_v3; off_v3 += cap_reid;
             const std::size_t o_rprb = off_v3; off_v3 += cap_rprb;
-            const std::size_t o_wtx  = off_v3; off_v3 += cap_wire;
-            const std::size_t o_wrx  = off_v3; off_v3 += cap_wire;
             const std::size_t o_kcnt = off_v3; off_v3 += cap_kcnt;
             const std::size_t o_spkt = off_v3; off_v3 += cap_spkt;
             if (off_v3 > MAGI2_MAX_BANK_BYTES || !vk_ctx_.alloc_uma_buffer(off_v3, ws_v3_buf_)) {
+                free_ws_only();
                 return false;
             }
             ws_w_i8_         = make_span(ws_v3_buf_, o_wi8,  cap_wi8);
@@ -972,8 +999,14 @@ private:
             ws_rot_x_        = make_span(ws_v3_buf_, o_rotx, cap_rotx);
             ws_router_eids_  = make_span(ws_v3_buf_, o_reid, cap_reid);
             ws_router_probs_ = make_span(ws_v3_buf_, o_rprb, cap_rprb);
-            ws_wire_tx_      = make_span(ws_v3_buf_, o_wtx,  cap_wire);
-            ws_wire_rx_      = make_span(ws_v3_buf_, o_wrx,  cap_wire);
+            if (cap_wire > 0u) {
+                // Alias TP=2 Ring All-Reduce wire buffers onto ws_scratch_a_buf_ (100% idle during branch All-Reduce), saving 179 MiB Direct-RAM
+                ws_wire_tx_  = make_span(ws_scratch_a_buf_, 0u,       cap_wire);
+                ws_wire_rx_  = make_span(ws_scratch_a_buf_, cap_wire, cap_wire);
+            } else {
+                ws_wire_tx_  = make_span(ws_scratch_a_buf_, 0u, 256u);
+                ws_wire_rx_  = make_span(ws_scratch_a_buf_, 0u, 256u);
+            }
             ws_k_cent_       = make_span(ws_v3_buf_, o_kcnt, cap_kcnt);
             ws_spark_tbl_    = make_span(ws_v3_buf_, o_spkt, cap_spkt);
         }

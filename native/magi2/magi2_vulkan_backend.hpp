@@ -434,6 +434,16 @@ public:
     const VulkanDeviceInfo & info() const noexcept { return info_; }
     const char *             last_error() const noexcept { return last_err_; }
 
+    std::uint64_t device_local_heap_bytes() const noexcept {
+        std::uint64_t best = 0;
+        for (std::uint32_t i = 0; i < mem_props_.memoryHeapCount; ++i) {
+            if ((mem_props_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u) {
+                if (mem_props_.memoryHeaps[i].size > best) best = mem_props_.memoryHeaps[i].size;
+            }
+        }
+        return best;
+    }
+
     bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out) noexcept {
         free_uma_buffer(out);
         if (!info_.initialized || nbytes == 0) return false;
@@ -481,6 +491,7 @@ public:
             }
         }
         if (!allocated) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkAllocateMemory_failed(%zu_MiB)", aligned >> 20u);
             pfn_destroy_buffer_(device_, out.buffer, nullptr);
             out.buffer = VK_NULL_HANDLE;
             return false;
