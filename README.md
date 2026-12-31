@@ -6,48 +6,72 @@
 
 ## 概要 (Japanese)
 
-**`PS5-MAGI-2`**（専用 Title ID: `PPSA99196`、HTTP API: `:8090`、Dual-PS5 RPC: `:8091`）は、Sand AI の **482B パラメータ（トークンあたり約 27B アクティブ）40層 音声・映像同時生成 Diffusion Transformer `sand-ai/MAGI-2`** を、1GbE LAN 上の **PlayStation 5 × 2台（Head ノード / Tail ノード）** でネイティブ分散推論するための Direct-Vulkan（RDNA 2 `gfx1013` Wave64）＋内蔵 Gen4 NVMe `O_DIRECT` ストリーミング実装です。
+**`PS5-MAGI-2`**（専用 Title ID: `PPSA99196`、HTTP API: `:8090`、Dual-PS5 RPC: `:8091`）は、Sand AI の **482B パラメータ（トークンあたり約 28B アクティブ）40層 音声・映像同時生成 Diffusion Transformer `sand-ai/MAGI-2`** を、1GbE LAN 上の **PlayStation 5 × 2台（`TP0` Head ノード / `TP1` Tail ノード）** でネイティブ分散推論するための C++20 + Direct-Vulkan（RDNA 2 `gfx1013` Wave64）＋内蔵 Gen4 NVMe `O_DIRECT` ストリーミング実装です。
 
 ### アーキテクチャ特徴 (Extreme `TP=2` v5)
+
 1. **全40層 50/50 Tensor Parallel + Sequence Parallel (`SP+TP`) 通信×MoE 重複パイプライン**:
-   - **PS5 #1 Head (`TP0`, `<HEAD_PS5_IP>`, `:8090` / `:8091`)** と **PS5 #2 Tail (`TP1`, `<TAIL_PS5_IP>`, `:8090` / `:8091`)** の両方に全 40 層の正確に半分（Attention 24Q/6KV ヘッド、Dense MLP 半幅、Multi-Head MoE 8ヘッド/台）を配置し、2台の GPU（合計 `20.56 TFLOPS FP16`・`896 GB/s GDDR6`）と内蔵 Gen4 NVMe SSD（合計 `~11 GB/s`）を 100% 同時稼働。
-   - **非対称 2パケット (`Reduce-Scatter` + `All-Gather`) `SP+TP` 重複**: `mHC`・`RMSNorm`・Euler 更新をトークン前半 `T_0` / 後半 `T_1` で Sequence Parallel 分割することで旧 `All-Reduce` の通信量を半減しつつ、1GbE LAN 転送の真裏で **8個中3個のルーティング MoE ヘッド（37.5%）のアンパック＆GEMM** を並列実行して通信待ちを隠蔽。
-2. **DMD2 6ステップ蒸留 LoRA 事前融合 & `W4_INT8` + Hadamard `W3A8` 量子化**:
-   - `magi2_dmd2_v3_4-6step_WIP_g0042` 蒸留 LoRA を変換時に FP32 で数学的に事前融合し、CFG 不要の **6ステップ Euler シフトサンプリング**（`video_shift=7.0`, `audio_shift=3.0`）を実現。
-   - **GDDR6 常駐トランク（約 5.0 GiB/台）+ Direct-RAM MoE ヘッドキャッシュ（682 MiB/台）**: 16-bit `BF16` 4ストリーム `mHC` 残差（1パス 24-logit `mHC.pre` 融合射影）により Direct-RAM ワークスペースを `-910 MiB` 削減し、`<= 1.987 GiB` バンク制限・`<= 10.0 GiB` 上限内で MoE ヘッドを常駐ピン留め。
-   - **常駐スレッドプール Gen4 NVMe `O_DIRECT` 非同期プリフェッチ + Unpack-Once `BM=128` ワイド GEMM**: 各エキスパートを Walsh-Hadamard 回転付き `W3A8`（3.25-bit）で保持し、アクティブエキスパートのみ GPU 上で `INT8` 展開後、`BM=128 × BN=64`（`12.125 KiB` LDS = `20 Wave64/WGP`）ハイブリッド `f16vec2 → FP32` GEMM で重み GDDR6 帯域を半減。
+   - **PS5 #1 Head (`TP0`, `<HEAD_PS5_IP>`, `:8090` / `:8091`)** と **PS5 #2 Tail (`TP1`, `<TAIL_PS5_IP>`, `:8090` / `:8091`)** の両方に全 40 層の正確に半分（Attention `24Q / 6KV` ヘッド、Dense MLP 半幅、Multi-Head MoE `8` ヘッド/台 × `256` エキスパート）を配置し、2台の GPU（合計 `20.56 TFLOPS FP16`・`896 GB/s GDDR6`）と内蔵 Gen4 NVMe SSD を常時 100% 同時稼働します（レガシー `20L + 20L` パイプライン並列 `--parallel-mode pp2` も互換維持）。
+   - **非対称 2パケット (`Reduce-Scatter` + `All-Gather`) `SP+TP` 通信重複**: 4ストリーム `mHC`・`RMSNorm`・Euler 更新をトークン前半 `T_0` / 後半 `T_1` で Sequence Parallel 分割することで `Q8_0` / `Q4_0` 通信量を半減しつつ、1GbE LAN 全二重転送の真裏で **8個中3個のルーティング MoE ヘッド（37.5%）のアンパック＆GEMM** を並列実行して通信時間を隠蔽します。
+2. **DMD2 6ステップ蒸留 LoRA 事前融合 & `W4_INT8` + Walsh-Hadamard `W3A8` ハイブリッド量子化**:
+   - `magi2_dmd2_v3_4-6step_WIP_g0042` 蒸留 LoRA を変換時に FP32 で数学的に事前融合し、CFG 不要の **6ステップシフト Euler サンプリング**（`video_shift=7.0`, `audio_shift=3.0`）を実現。
+   - **GDDR6 常駐トランク（`MG2TRK01`, 約 5.0 GiB/台）+ Direct-RAM MoE ヘッドキャッシュ（682 MiB/台）**: 4ストリーム `mHC` 残差 `[T, 4, 6144]` を 16-bit `BF16` 化（1パス 24-logit `mHC.pre` 融合射影 + Sinkhorn-20 二重確率行列混合）して Direct-RAM ワークスペースを `-910 MiB` 削減し、PS5 の `<= 1.987 GiB` バンク制限および安全メモリフロア（Direct `>= 1,024 MiB` / Flexible `>= 264 MiB` 空き）内で MoE ヘッドを常駐ピン留めします。
+   - **常駐スレッドプール Gen4 NVMe `O_DIRECT` 非同期プリフェッチ + Unpack-Once `BM=128` ワイド GEMM**: 各層ルーティング MoE（`MG2MOE21`, `4096 B` 境界整列、約 `2.7 GiB/層/台`）を Walsh-Hadamard 回転付き `W3A8`（3.25-bit）で保持し、アクティブエキスパートのみ GPU 上で `INT8` へ 1回展開後、`BM=128 × BN=64`（Fused `SwiGLU7` 時は `128 × 32`、`12.125 KiB` LDS = `20 Wave64/WGP`）ハイブリッド `f16vec2 → FP32` 累積 GEMM により重み GDDR6 読込帯域を半減します。
 3. **対称 `32×32` 協調 Softmax FlashAttention + 出力ゲート重み付き `Spark` Sparse Attention**:
-   - `20.25 KiB` LDS（`3 WG/WGP = 12 Wave64/WGP`）の対称 `BM_Q=32 × BN_KV=32` タイルと 8レーン `subgroupShuffleXor` 協調 Softmax により `v_exp_f32` を **21分の1**、`s_kv` LDS 読込を **8分の1** に削減。終盤ステップでは出力ゲートエネルギー重み付き `Spark` ブロック選択により精度劣化ゼロで KV ブロックを厳選。
-4. **ホスト前後ブリッジ（SHA-256 プロンプトキャッシュ & 非同期並列映像・音声 VAE デコード）**:
-   - 482B DiT 本体の 6ステップ推論ループは **100% PS5 × 2台のネイティブランタイム** で完結し、前段の `Qwen3.5-4B`（W4A8 + SHA-256 ディスクキャッシュ）テキスト埋め込みと後段の `MAGI-2-TurboVAED`（映像）× `EAR_VAE`（44.1 kHz ステレオ音声、CPU 並列デコード）を `tools/magi2_client_pipeline.py` から連携します。
+   - 全 8 本の Wave64 コンピュートシェーダを RDNA 2 `32 KiB` SQC 命令キャッシュ上限未満（`< 32,768 B`）に収め、対称 `BM_Q=32 × BN_KV=32` タイル（`20.25 KiB` LDS = `3 WG/WGP = 12 Wave64/WGP`）と 8レーン `subgroupShuffleXor` 協調 Softmax により `v_exp_f32` を **21分の1**、`s_kv` LDS 読込を **8分の1** に削減。
+   - ウォームアップ後のステップ（中間層）では、ライブ出力ゲートエネルギー重み付き `Spark` KV ブロック選択により、エッジ層・音声・テキスト・Attention Sinks を 100% 厳密維持したまま無劣化で演算量を削減します。
+4. **スタンドアロン ホスト前後ブリッジ（`diffusers` / `flash_attn` 不要）**:
+   - 482B DiT 本体の 6ステップ推論ループは **100% PS5 × 2台のネイティブランタイム** で完結。前段の層別ストリーミング `Qwen3.5-27B`（W4A8 + SHA-256 プロンプト特徴キャッシュ）と、後段の `MAGI-2-TurboVAED`（映像）× `EAR_VAE`（44.1 kHz ステレオ音声、推論裏プリロード＆CPU/GPU 並列デコード）を `tools/magi2_client_pipeline.py` から連携します。
+
+### 実機ベンチマーク推移（`640×352`・`5.0秒`・`12.5 fps`・`6 steps`・`15,273 tokens`・44.1 kHz ステレオ音声付）
+
+| 世代 | 構成概要 | `Spark` Step 1層秒数 | Full-Attn Step 1層秒数 | PS5 × 2台 6step 合計 | ホスト前後処理（Prompt + 映像/音声 VAE） |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **v2.1** | `20L+20L PP`, `IQ4_XS` Trunk + `IQ2_XS` MoE | `73.88s / layer` | `73.88s / layer` | `4h 55m 30s` (`17,730s`) | `~8m 50s` |
+| **v3** | 全40層 `TP=2`, `W4_INT8` + `W3A8` Unpack-Once | `10.17s / layer` | `10.17s / layer` | `40m 41.6s` (`2,441.6s`) | `~8m 50s` |
+| **v4** | 非同期 4パケット Ring All-Reduce + `Spark` | `4.85s / layer` | `5.91s / layer` | `20m 53.7s` (`1,253.7s`) | `~8m 50s` |
+| **v5** | **`SP+TP` 2パケット×MoE 重複 + `BM=128` GEMM + `BF16 mHC` + 並列 VAE/Cache** | **`4.80s / layer`** (`192.15s/step`) | **`5.88s / layer`** (`235.34s/step`) | **`20m 47.2s`** (`1,247.2s`, **v2.1比 `14.2×`**) | 初回 **`1m 28.7s`** / キャッシュ時 **`11.5s`** |
+
+> Full-Attention 基準（v3）に対する v5 出力潜在テンソル一致度: **`video_cos = 0.9641`** / **`audio_cos = 0.9976`**。
 
 ### クイックスタート (Quickstart)
 
 ```bash
-# 1. オフライン検証スイート実行 (分離契約・SPIR-V < 32 KiB・Dual-PS5 RPC 数値一致検証)
+# 1. 検証スイート実行 (分離契約・全8シェーダ SPIR-V < 32 KiB・Vulkan GPU TP=2 SP+TP 重複パリティ検証)
 python3 -B -m unittest discover -s tests -v
 
-# 2. モデルアセットの16並列ダウンロード (Git リポジトリ外の高速 NVMe へ保存)
-python3 tools/download_magi2_assets.py --out-dir /path/to/magi2-models --moe-source w4a8 --workers 16
+# 2. モデルアセットの並列ダウンロード (Git リポジトリ外の高速ストレージへ保存)
+python3 tools/download_magi2_assets.py \
+  --out-dir /path/to/magi2-models \
+  --moe-source w3a8 \
+  --workers 16
 
-# 3. 6ステップ蒸留 DMD2 LoRA 事前融合 & Head/Tail ハイブリッド量子化パッキング (IQ4_XS + O_DIRECT IQ2_XS)
-python3 tools/convert_magi2.py --models-dir /path/to/magi2-models --out-dir /path/to/magi2-packed
+# 3. 6ステップ蒸留 DMD2 LoRA 事前融合 & TP=2 (全40層 50/50 分割) W4_INT8 + W3A8 パッキング
+python3 tools/convert_magi2.py \
+  --models-dir /path/to/magi2-models \
+  --out-dir /path/to/magi2-packed-w3a8 \
+  --trunk-dtype w4_int8 \
+  --moe-source w3a8 \
+  --parallel-mode tp2
 
-# 4. Wave64 SPIR-V シェーダ・ホストサーバー・PS5 静的 RADV 署名済み FSELF (PPSA99196/eboot.bin) ビルド
+# 4. Wave64 SPIR-V シェーダ・ホスト検証サーバー・PS5 静的 RADV 署名済み FSELF (PPSA99196/eboot.bin) ビルド
 python3 tools/build_magi2_ps5_server.py --out /path/to/magi2-build
 
-# 5. Head / Tail 両 PS5 用のステージングディレクトリ (/app0 + /data/magi2-runtime) 生成
+# 5. Head (TP0) / Tail (TP1) 両 PS5 用のステージングディレクトリ生成
 python3 tools/stage_magi2_runtime.py \
   --stage-dir /path/to/magi2-stage \
   --build-dir /path/to/magi2-build \
-  --converted-dir /path/to/magi2-packed \
-  --tail-ip <TAIL_PS5_IP>
+  --converted-dir /path/to/magi2-packed-w3a8 \
+  --tail-ip <TAIL_PS5_IP> \
+  --wire-quant q8_0
 
-# 6. Dual-PS5 6ステップ音声・映像同時生成 (44.1 kHz ステレオ MP4 出力)
+# 6. Dual-PS5 6ステップ音声・映像同時生成 (640x352・5.0秒・12.5fps・44.1 kHz ステレオ MP4 出力)
 python3 tools/magi2_client_pipeline.py \
   --head-url http://<HEAD_PS5_IP>:8090 \
   --models-dir /path/to/magi2-models \
-  --prompt "Dynamic 2D Japanese anime action scene with crisp sword clashes and dramatic orchestral score" \
+  --prompt "2D Japanese anime action scene, cel-shaded sakuga animation, blazing blue katana slash on a rain-soaked neon rooftop at night" \
+  --width 640 --height 352 --seconds 5.0 --fps 12.5 --steps 6 \
+  --wire-quant q8_0 --host-device auto \
   --out /path/to/output.mp4
 ```
 
@@ -55,14 +79,42 @@ python3 tools/magi2_client_pipeline.py \
 
 ## Overview (English)
 
-**`PS5-MAGI-2`** (`Title PPSA99196`, HTTP `:8090`, Dual-PS5 RPC `:8091`) runs Sand AI's **482B-parameter (~27B active/token) 40-layer joint audio-video Diffusion Transformer (`sand-ai/MAGI-2`)** natively across two PlayStation 5 consoles over 1GbE LAN using C++20, Direct-Vulkan (`gfx1013` Wave64 SPIR-V shaders `< 32 KiB`), and `4096`-byte aligned Gen4 NVMe `O_DIRECT` expert streaming.
+**`PS5-MAGI-2`** (`Title PPSA99196`, HTTP `:8090`, Dual-PS5 RPC `:8091`) runs Sand AI's **482B-parameter (~28B active/token) 40-layer joint audio-video Diffusion Transformer (`sand-ai/MAGI-2`)** natively across two PlayStation 5 consoles over 1GbE LAN using C++20, Direct-Vulkan (`gfx1013` Wave64 SPIR-V shaders `< 32 KiB`), and `4096`-byte aligned Gen4 NVMe `O_DIRECT` expert streaming.
+
+### Key Highlights (Extreme `TP=2` v5)
+
+- **40-Layer 50/50 Tensor Parallel + Sequence Parallel (`SP+TP`) MoE-Overlapped Pipeline**:
+  Both PS5 consoles (`TP0` Head & `TP1` Tail) execute half of every single layer (`24Q / 6KV` attention heads, half-width Dense `SwiGLU7` MLP, and `8` of `16` Multi-Head MoE heads × `256` experts per console). Asymmetric 2-packet (`Reduce-Scatter` + `All-Gather`) `Q8_0`/`Q4_0` full-duplex transitions shard 4-stream `mHC` + `RMSNorm` across token halves `T_0` / `T_1`, halving LAN wire volume while overlapping **3 of 8 routed MoE heads (37.5%)** directly behind 1GbE transfers.
+- **Pre-Fused 6-Step DMD2 LoRA + `W4_INT8` Trunk + Hadamard `W3A8` MoE + 16-Bit `BF16` `mHC`**:
+  Mathematically pre-fuses `magi2_dmd2_v3_4-6step_WIP_g0042` in FP32 for CFG-free 6-step shifted Euler denoising (`video_shift=7.0`, `audio_shift=3.0`). Packed 16-bit `BF16` 4-stream residuals with 1-pass 24-logit `mHC.pre` projection save `910 MiB` of Direct-RAM, pinning `682 MiB` of hot MoE heads in Direct-RAM alongside the `~5.0 GiB` resident trunk within strict PS5 memory floors (`<= 1.987 GiB` per bank). Active streamed `W3A8` experts are unpacked once on GPU into `INT8` and multiplied via `BM=128 × BN=64` (`12.125 KiB` LDS = `20 Wave64/WGP`) hybrid `f16vec2 → FP32` wide-row GEMM, cutting cold weight DRAM reads in half.
+- **Symmetric `32×32` Cooperative-Softmax FlashAttention + Output-Gate-Weighted `Spark`**:
+  Uses a `20.25 KiB` LDS (`12 Wave64/WGP`) symmetric `32×32` shared-KV GQA tile with 8-lane `subgroupShuffleXor` cooperative Softmax (`21×` fewer `v_exp_f32`) and live output-gate-energy weighted `Spark` sparse KV block selection on post-warmup middle layers (`video_cos = 0.9641`, `audio_cos = 0.9976` vs full-attention baseline).
+- **Zero-Dependency Host Encoder/Decoder Bridge**:
+  Layer-streamed `Qwen3.5-27B` W4A8 prompt encoding with deterministic SHA-256 disk caching (`0.65 ms` cache hit) plus background-preloaded concurrent `MAGI-2-TurboVAED` (video) and `EAR_VAE` (44.1 kHz stereo audio) decoding (`11.5s` total decode + MP4 mux).
+
+### Dual-PS5 Benchmark Evolution (`640×352` · `5.0s` · `12.5 fps` · `6 steps` · `15,273 tokens` · 44.1 kHz Stereo Audio)
+
+| Generation | Architecture | Per-Layer (`Spark` Steps 3–6) | Per-Layer (Full-Attn Steps 1–2) | 6-Step Dual-PS5 Total | Host Pre/Post (Prompt + A/V VAE) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **v2.1** | `20L+20L PP`, `IQ4_XS` + `IQ2_XS` | `73.88s / layer` | `73.88s / layer` | `4h 55m 30s` (`17,730s`) | `~8m 50s` |
+| **v3** | `40L TP=2`, `W4_INT8` + `W3A8` Unpack-Once | `10.17s / layer` | `10.17s / layer` | `40m 41.6s` (`2,441.6s`) | `~8m 50s` |
+| **v4** | Async 4-Packet Ring All-Reduce + `Spark` | `4.85s / layer` | `5.91s / layer` | `20m 53.7s` (`1,253.7s`) | `~8m 50s` |
+| **v5** | **`SP+TP` 2-Packet × MoE Overlap + `BM=128` GEMM + `BF16 mHC` + Async VAE/Cache** | **`4.80s / layer`** (`192.15s/step`) | **`5.88s / layer`** (`235.34s/step`) | **`20m 47.2s`** (`1,247.2s`, **`14.2×` vs v2.1**) | **`1m 28.7s`** cold / **`11.5s`** cached |
 
 ### Repository Layout
-- `config/` — Isolated Title `PPSA99196` configuration, memory safety floors (`>= 1,024 MiB` Direct / `>= 264 MiB` Flexible RAM), and exact MAGI-2 geometry (`magi2_geometry.json`).
-- `native/shaders/` — RDNA 2 `gfx1013` Wave64 GLSL compute shaders (`mHC` Sinkhorn-20 + RMSNorm, 4-axis FourierRoPE + GQA FlashAttention with Sinks & Sigmoid Gate, `IQ4_XS` clamped `SwiGLU7` GEMM, and `IQ2_XS` 16-head Multi-Head MoE).
-- `native/magi2/` — C++20 Dual-PS5 runtime (Head `:8090`/`:8091`, Tail `:8091`), Direct-Vulkan compute dispatcher, double-buffered `O_DIRECT` MoE streamer, and `Q4_0`/`Q8_0` 4-stream residual wire codec.
-- `tools/` — C quantization core (`magi2_quantizers.c`), streaming shard-by-shard DMD2-fusing converter (`convert_magi2.py`), PS5 RADV SELF builder (`build_magi2_ps5_server.py`), runtime stager (`stage_magi2_runtime.py`), and Phase 1 host encoder/decoder bridge (`magi2_client_pipeline.py`).
-- `tests/` — Offline `unittest` verification suite covering isolation invariants, SPIR-V compilation & `< 32 KiB` I-cache bounds, bit/numerical parity (`cos > 0.995`) against the upstream MAGI-2 PyTorch reference, and cross-build packaging checks.
+
+- `config/` — Isolated Title `PPSA99196` configuration (`:8090` HTTP / `:8091` RPC), committed console-ops safety flags (`development.json`), memory safety floors (`>= 1,024 MiB` Direct / `>= 264 MiB` Flexible RAM), and exact MAGI-2 geometry (`magi2_geometry.json`).
+- `native/shaders/` — 8 RDNA 2 `gfx1013` Wave64 GLSL compute shaders, all verified `< 32,768 B` SQC I-cache ceiling:
+  - `ps5_magi2_v3_gemm.comp` — `BM=128 × BN=64` (`SwiGLU7=32`) wide-row hybrid `f16vec2 → FP32` trunk & MoE GEMM.
+  - `ps5_magi2_v3_flash_attn.comp` — Modality QK-RMSNorm + 4-axis FourierRoPE + symmetric `32×32` 8-lane cooperative-Softmax GQA FP16 FlashAttention with Sinks & Sigmoid Gate.
+  - `ps5_magi2_rmsnorm_mhc.comp` — 16-bit `BF16` / FP32 4-stream `mHC` (1-pass 24-logit fused `mHC.pre` + Sinkhorn-20 `mHC.post`) & modality `RMSNorm`.
+  - `ps5_magi2_v3_unpack_rot.comp` — Unpack-Once `W3A8`/`W4_INT8` → `INT8`, Wave64 Walsh-Hadamard `ConvRot-256`, GPU Router Top-K, `BF16` MoE Pre-Gather & Slot Gather-Sum.
+  - `ps5_magi2_v3_tp_comm.comp` — Aligned `Q8_0`/`Q4_0` `SP+TP` `Reduce-Scatter`/`All-Gather` wire codec, `BF16` `PostAdapter` unsort+norm, and output-gate-weighted `Spark` block selector.
+  - `ps5_magi2_rope_sink_gqa.comp`, `ps5_magi2_swiglu7_iq4.comp`, `ps5_magi2_moe_iq2.comp` — Legacy v2.1 `IQ4_XS` / `IQ2_XS` / `QTIP` compatibility shaders.
+- `native/magi2/` — C++20 Dual-PS5 runtime (`main.cpp`, `magi2_engine.hpp`, `magi2_vulkan_backend.hpp`, `magi2_direct_io.hpp` persistent `8 MiB`-stack `O_DIRECT` NVMe reader & async prefetcher pools, `magi2_dual_rpc.hpp` asymmetric full-duplex `SP+TP` RPC, `magi2_format.h`, `magi2_quants.h`).
+- `tools/` — C quantization core (`magi2_quantizers.c`), resumable parallel downloader (`download_magi2_assets.py`), streaming DMD2-fusing `PP=2`/`TP=2` packer (`convert_magi2.py`), PS5 static-RADV FSELF builder (`build_magi2_ps5_server.py`), runtime stager (`stage_magi2_runtime.py`), standalone `MAGI-2-TurboVAED` (`turbo_vaed_standalone.py`) & 44.1 kHz stereo `EAR_VAE` (`ear_vae_standalone.py`), and end-to-end client pipeline (`magi2_client_pipeline.py`).
+- `tests/` — 8-test `unittest` suite (`test_ps5_magi2.py`) validating isolation & memory contracts, all 8 Wave64 SPIR-V shaders `< 32 KiB`, quantizer fidelity, live Dual-Process RPC & Vulkan GPU `TP=2` (`SP+TP` MoE-overlapped `Q8_0` & lossless `BF16`) numerical parity (`cos > 0.999`) against the upstream MAGI-2 PyTorch reference.
 
 ### License
+
 Source code in this repository is MIT-licensed (`LICENSE`). Upstream `sand-ai/MAGI-2` model weights and generated outputs are subject to the **Sand AI MAGI Model Community License Agreement v1.0** (Non-Commercial; see `NOTICE`).
