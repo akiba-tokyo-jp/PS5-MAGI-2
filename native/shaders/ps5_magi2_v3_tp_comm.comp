@@ -4,6 +4,8 @@
 //   op_mode 1: Fused Aligned-Q8 Decode [+ BF16 Sum] -> BF16 [+ Re-Encode Summed Q8 + Exact Local BF16 Sync]
 //   op_mode 2: Lossless BF16 Ring Sum (local_bf16 + peer_bf16 -> round_bf16)
 //   op_mode 3: Wide 4-Stream Unsort + RMSNorm (streams_sorted [T, W] -> normed_seq_f32 [T, W]) for GPU PostAdapter
+//   op_mode 4: Spark 64-Token Key Centroid Pooler (k_seq_fp16 -> k_centroids_fp16 [n_vblks, Hkv, 128])
+//   op_mode 5: Spark GQA Query-Tile Top-Block Selector (exact Audio/Text + local window + Top-K video blocks)
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 
@@ -27,7 +29,8 @@ layout(push_constant) uniform Push {
     uint param_e;
 } pc;
 
-shared float s_sum[256];
+shared float s_sum[512];
+shared uint  s_keep[576];
 
 uint f32_to_bf16_u16(float f) {
     uint b = floatBitsToUint(f);
@@ -172,6 +175,128 @@ void main() {
         const uint dst_base = wg_flat * W;
         for (uint j = tid; j < W; j += 256u) {
             dst_a[dst_base + j] = floatBitsToUint(uintBitsToFloat(src_a[src_base + j]) * inv_rms);
+        }
+        return;
+    }
+
+    // op_mode 4: Spark 64-Token Key Centroid Pooler (gl_WorkGroupID.x = vblk, gl_WorkGroupID.y = kv_head)
+    if (pc.op_mode == 4u) {
+        const uint vblk = gl_WorkGroupID.x;
+        const uint kvh  = gl_WorkGroupID.y;
+        const uint n_vblks = pc.dim >> 6u;
+        const uint hkv     = pc.param_b;
+        if (vblk >= n_vblks || kvh >= hkv) return;
+
+        const uint sub  = tid >> 6u;   // 0..3
+        const uint pair = tid & 63u;   // 0..63 (2 FP16 dims)
+        vec2 acc = vec2(0.0);
+        const uint k0 = vblk * 64u + sub * 16u;
+        for (uint i = 0u; i < 16u; ++i) {
+            acc += unpackHalf2x16(src_a[((k0 + i) * hkv + kvh) * 64u + pair]);
+        }
+        s_sum[sub * 128u + 2u * pair + 0u] = acc.x;
+        s_sum[sub * 128u + 2u * pair + 1u] = acc.y;
+        barrier();
+
+        if (sub == 0u) {
+            vec2 tot = vec2(0.0);
+            for (uint s = 0u; s < 4u; ++s) {
+                tot.x += s_sum[s * 128u + 2u * pair + 0u];
+                tot.y += s_sum[s * 128u + 2u * pair + 1u];
+            }
+            dst_a[(vblk * hkv + kvh) * 64u + pair] = packHalf2x16(tot * (1.0 / 64.0));
+        }
+        return;
+    }
+
+    // op_mode 5: Spark GQA Query-Tile Top-Block Selector (gl_WorkGroupID.x = q_wg, gl_WorkGroupID.y = kv_head)
+    if (pc.op_mode == 5u) {
+        const uint q_wg = gl_WorkGroupID.x;
+        const uint kvh  = gl_WorkGroupID.y;
+        const uint hq   = pc.param_a;
+        const uint hkv  = pc.param_b;
+        const uint keep_vblks = pc.param_c;
+        const uint row_off    = pc.param_d;
+        if (kvh >= hkv) return;
+
+        const uint gqa = hq / hkv;
+        const uint bm_q = 64u / gqa;
+        const uint seq_row0 = row_off + q_wg * bm_q;
+        if (seq_row0 >= pc.count) return;
+
+        const uint total_blks = (pc.count + 63u) >> 6u;
+        const uint n_vblks    = pc.dim >> 6u;
+        const uint out_base   = (q_wg * hkv + kvh) * 512u;
+
+        // Audio/Text queries or short sequences: keep 100% of blocks exact
+        if (seq_row0 >= pc.dim || n_vblks <= keep_vblks || total_blks > 510u) {
+            if (tid == 0u) dst_a[out_base] = total_blks * 4u;
+            for (uint b = tid; b < total_blks; b += 256u) {
+                dst_a[out_base + 1u + b] = b;
+            }
+            return;
+        }
+
+        // 1. Mean query across the 64 GQA Q-rows of this query tile (stored in s_keep[0..63] as packed FP16 pairs)
+        if (tid < 64u) {
+            vec2 qsum = vec2(0.0);
+            float qcnt = 0.0;
+            const uint qh0 = kvh * gqa;
+            for (uint ql = 0u; ql < bm_q; ++ql) {
+                const uint sr = seq_row0 + ql;
+                if (sr < pc.count) {
+                    for (uint g = 0u; g < gqa; ++g) {
+                        qsum += unpackHalf2x16(src_a[(sr * hq + qh0 + g) * 64u + tid]);
+                    }
+                    qcnt += float(gqa);
+                }
+            }
+            s_keep[tid] = packHalf2x16(qsum / max(qcnt, 1.0));
+        }
+        barrier();
+
+        // Cache mean query in registers? No, read 64 packed u32s from s_keep[0..63] while scoring each video block `b`
+        vec2 qm0 = vec2(0.0);
+        const int q_blk = int(seq_row0 >> 6u);
+        for (uint b = tid; b < n_vblks; b += 256u) {
+            float sc = 1.0e20;
+            if (abs(int(b) - q_blk) > 2) {
+                sc = 0.0;
+                const uint cb = (b * hkv + kvh) * 64u;
+                for (uint u = 0u; u < 64u; ++u) {
+                    qm0 = unpackHalf2x16(s_keep[u]);
+                    sc += dot(qm0, unpackHalf2x16(src_b[cb + u]));
+                }
+            }
+            s_sum[b] = sc;
+        }
+        barrier();
+
+        for (uint b = tid; b < n_vblks; b += 256u) {
+            const float my_s = s_sum[b];
+            uint rnk = 0u;
+            for (uint j = 0u; j < n_vblks; ++j) {
+                const float js = s_sum[j];
+                if (js > my_s || (js == my_s && j < b)) ++rnk;
+            }
+            s_keep[64u + b] = (rnk < keep_vblks) ? 1u : 0u;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint wr = 0u;
+            for (uint b = 0u; b < n_vblks; ++b) {
+                if (s_keep[64u + b] != 0u) {
+                    dst_a[out_base + 1u + wr] = b;
+                    ++wr;
+                }
+            }
+            // Unconditionally append all remaining blocks (boundary video tail + 100% of Audio & Text keys!)
+            for (uint b = n_vblks; b < total_blks; ++b) {
+                dst_a[out_base + 1u + wr] = b;
+                ++wr;
+            }
+            dst_a[out_base] = wr * 4u;
         }
     }
 }

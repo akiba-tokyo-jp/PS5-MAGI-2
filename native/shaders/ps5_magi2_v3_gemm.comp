@@ -97,7 +97,8 @@ void load_w_tile8(uint tid, uint w_row_idx, bool w_valid, uint k0) {
         for (uint h = 0u; h < 2u; ++h) {
             const int wi = int(w_u32[u_base + h]);
             for (uint b = 0u; b < 4u; ++b) {
-                s_w[wk + h * 4u + b][wc] = float16_t(bitfieldExtract(wi, int(b << 3u), 8));
+                // Exact 2^-6 (1/64) binary16 exponent shift prevents any BK=32 f16vec2 overflow while losing 0 mantissa bits!
+                s_w[wk + h * 4u + b][wc] = float16_t(bitfieldExtract(wi, int(b << 3u), 8)) * float16_t(0.015625);
             }
         }
     } else if (pc.weight_dtype == 1u) {
@@ -158,33 +159,35 @@ void run_tile_64(
         memoryBarrierShared();
         barrier();
 
+        f16vec2 t0_lo = f16vec2(0.0), t0_hi = f16vec2(0.0);
+        f16vec2 t1_lo = f16vec2(0.0), t1_hi = f16vec2(0.0);
+        f16vec2 t2_lo = f16vec2(0.0), t2_hi = f16vec2(0.0);
+        f16vec2 t3_lo = f16vec2(0.0), t3_hi = f16vec2(0.0);
         for (uint k = 0u; k < 32u; ++k) {
-            const vec4 rw_lo = vec4(
-                float(s_w[k][n0 + 0u]),
-                float(s_w[k][n0 + 1u]),
-                float(s_w[k][n0 + 2u]),
-                float(s_w[k][n0 + 3u]));
-            const float rx0 = float(s_x[k][m0 + 0u]);
-            const float rx1 = float(s_x[k][m0 + 1u]);
+            const f16vec2 w_lo0 = f16vec2(s_w[k][n0 + 0u], s_w[k][n0 + 1u]);
+            const f16vec2 w_lo1 = f16vec2(s_w[k][n0 + 2u], s_w[k][n0 + 3u]);
+            const f16vec2 x0 = f16vec2(s_x[k][m0 + 0u]);
+            const f16vec2 x1 = f16vec2(s_x[k][m0 + 1u]);
             if (!is_swiglu) {
-                const float rx2 = float(s_x[k][m0 + 2u]);
-                const float rx3 = float(s_x[k][m0 + 3u]);
-                acc0 = fma(vec4(rx0), rw_lo, acc0);
-                acc1 = fma(vec4(rx1), rw_lo, acc1);
-                acc2 = fma(vec4(rx2), rw_lo, acc2);
-                acc3 = fma(vec4(rx3), rw_lo, acc3);
+                const f16vec2 x2 = f16vec2(s_x[k][m0 + 2u]);
+                const f16vec2 x3 = f16vec2(s_x[k][m0 + 3u]);
+                t0_lo = fma(x0, w_lo0, t0_lo); t0_hi = fma(x0, w_lo1, t0_hi);
+                t1_lo = fma(x1, w_lo0, t1_lo); t1_hi = fma(x1, w_lo1, t1_hi);
+                t2_lo = fma(x2, w_lo0, t2_lo); t2_hi = fma(x2, w_lo1, t2_hi);
+                t3_lo = fma(x3, w_lo0, t3_lo); t3_hi = fma(x3, w_lo1, t3_hi);
             } else {
-                const vec4 rw_hi = vec4(
-                    float(s_w[k][32u + n0 + 0u]),
-                    float(s_w[k][32u + n0 + 1u]),
-                    float(s_w[k][32u + n0 + 2u]),
-                    float(s_w[k][32u + n0 + 3u]));
-                acc0 = fma(vec4(rx0), rw_lo, acc0);
-                acc1 = fma(vec4(rx0), rw_hi, acc1);
-                acc2 = fma(vec4(rx1), rw_lo, acc2);
-                acc3 = fma(vec4(rx1), rw_hi, acc3);
+                const f16vec2 w_hi0 = f16vec2(s_w[k][32u + n0 + 0u], s_w[k][32u + n0 + 1u]);
+                const f16vec2 w_hi1 = f16vec2(s_w[k][32u + n0 + 2u], s_w[k][32u + n0 + 3u]);
+                t0_lo = fma(x0, w_lo0, t0_lo); t0_hi = fma(x0, w_lo1, t0_hi);
+                t1_lo = fma(x0, w_hi0, t1_lo); t1_hi = fma(x0, w_hi1, t1_hi);
+                t2_lo = fma(x1, w_lo0, t2_lo); t2_hi = fma(x1, w_lo1, t2_hi);
+                t3_lo = fma(x1, w_hi0, t3_lo); t3_hi = fma(x1, w_hi1, t3_hi);
             }
         }
+        acc0 += vec4(vec2(t0_lo), vec2(t0_hi));
+        acc1 += vec4(vec2(t1_lo), vec2(t1_hi));
+        acc2 += vec4(vec2(t2_lo), vec2(t2_hi));
+        acc3 += vec4(vec2(t3_lo), vec2(t3_hi));
         barrier();
     }
 
@@ -194,8 +197,8 @@ void run_tile_64(
     for (uint j = 0u; j < 4u; ++j) {
         const uint c = sc0 + n0 + j;
         if (is_i8 && c < sc1) {
-            sc_lo[j] = w_sc[w_row_base + c];
-            if (is_swiglu) sc_hi[j] = w_sc[w_row_base + half_rows + c];
+            sc_lo[j] = w_sc[w_row_base + c] * 64.0;
+            if (is_swiglu) sc_hi[j] = w_sc[w_row_base + half_rows + c] * 64.0;
         }
         if (has_bias && c < sc1) bi_v[j] = uintBitsToFloat(aux_u32[c]);
     }

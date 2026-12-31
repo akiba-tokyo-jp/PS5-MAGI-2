@@ -37,6 +37,8 @@ struct ForwardContext {
     std::uint32_t              total = 0;
     std::uint32_t              valid = 0;
     std::uint32_t              sizes[MAGI2_NUM_MODALITIES] = {0, 0, 0};
+    bool                       video_prefix_contiguous = true;
+    bool                       use_spark_step = false;
     std::vector<std::int32_t>  perm;       // [total] seq_idx = perm[sorted_idx]
     std::vector<std::int32_t>  inv_perm;   // [total] sorted_idx = inv_perm[seq_idx]
     std::vector<std::int32_t>  mod_sorted; // [total] modality in sorted order
@@ -66,6 +68,12 @@ inline ForwardContext build_forward_context(
         const std::int32_t m = modality_seq[i];
         if (m >= 0 && m < MAGI2_NUM_MODALITIES) {
             ctx.sizes[m] += 1u;
+        }
+    }
+    for (std::uint32_t i = 0; i < ctx.sizes[MAGI2_MOD_VIDEO] && i < total; ++i) {
+        if (modality_seq[i] != MAGI2_MOD_VIDEO) {
+            ctx.video_prefix_contiguous = false;
+            break;
         }
     }
     std::stable_sort(ctx.perm.begin(), ctx.perm.end(), [&](std::int32_t a, std::int32_t b) {
@@ -941,6 +949,12 @@ private:
             const std::size_t cap_reid = align256(T * H * K * 4u);
             const std::size_t cap_rprb = align256(T * H * K * 4u);
             const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? align256(((T * C) / 64u) * 64u) : 256u;
+            const std::size_t gqa_r    = (hdr_.num_heads_kv > 0u) ? (hdr_.num_heads_q / hdr_.num_heads_kv) : 1u;
+            const std::size_t bm_q     = std::max<std::size_t>(1u, 64u / std::max<std::size_t>(1u, gqa_r));
+            const std::size_t max_vblk = (T + 63u) / 64u + 2u;
+            const std::size_t max_qwgs = (std::min<std::size_t>(T, 4096u) + bm_q - 1u) / bm_q + 2u;
+            const std::size_t cap_kcnt = align256(max_vblk * std::max<std::size_t>(1u, hdr_.num_heads_kv) * 64u * 4u);
+            const std::size_t cap_spkt = align256(max_qwgs * std::max<std::size_t>(1u, hdr_.num_heads_kv) * 512u * 4u);
             const std::size_t o_wi8  = off_v3; off_v3 += cap_wi8;
             const std::size_t o_wsc  = off_v3; off_v3 += cap_wsc;
             const std::size_t o_rotx = off_v3; off_v3 += cap_rotx;
@@ -948,6 +962,8 @@ private:
             const std::size_t o_rprb = off_v3; off_v3 += cap_rprb;
             const std::size_t o_wtx  = off_v3; off_v3 += cap_wire;
             const std::size_t o_wrx  = off_v3; off_v3 += cap_wire;
+            const std::size_t o_kcnt = off_v3; off_v3 += cap_kcnt;
+            const std::size_t o_spkt = off_v3; off_v3 += cap_spkt;
             if (off_v3 > MAGI2_MAX_BANK_BYTES || !vk_ctx_.alloc_uma_buffer(off_v3, ws_v3_buf_)) {
                 return false;
             }
@@ -958,6 +974,8 @@ private:
             ws_router_probs_ = make_span(ws_v3_buf_, o_rprb, cap_rprb);
             ws_wire_tx_      = make_span(ws_v3_buf_, o_wtx,  cap_wire);
             ws_wire_rx_      = make_span(ws_v3_buf_, o_wrx,  cap_wire);
+            ws_k_cent_       = make_span(ws_v3_buf_, o_kcnt, cap_kcnt);
+            ws_spark_tbl_    = make_span(ws_v3_buf_, o_spkt, cap_spkt);
         }
 
         ws_streams_    = make_span(ws_streams_buf_, 0u,      T * W * 4u);
@@ -1742,17 +1760,64 @@ private:
         const std::uint32_t gqa_ratio = Hq / Hkv;
         const std::uint32_t bm_q = 64u / gqa_ratio;
         static constexpr std::uint32_t kV3AttnRowChunk = 4096u;
+
+        // Spark Sparse Attention: active after warmup steps on middle layers (edge layers + Audio/Text + Sinks stay 100% exact!)
+        const std::uint32_t vid_toks   = ctx.sizes[MAGI2_MOD_VIDEO];
+        const std::uint32_t n_vblks    = vid_toks >> 6u;
+        const std::uint32_t total_blks = (ctx.valid + 63u) >> 6u;
+        const bool is_mid_layer = (hdr_.num_layers_total >= 8u)
+                                      ? (layer_idx >= 2u && layer_idx + 2u < hdr_.num_layers_total)
+                                      : (layer_idx > 0u && layer_idx + 1u < hdr_.num_layers_total);
+        const std::uint32_t keep_vblks = std::max<std::uint32_t>(3u, (n_vblks * 2u + 4u) / 5u); // Top 40% + local +-2 window
+        const bool run_spark = ctx.use_spark_step && ctx.video_prefix_contiguous &&
+                               is_mid_layer && n_vblks > keep_vblks && total_blks <= 510u;
+
+        if (run_spark) {
+            BufferSpan pool_spans[6] = {k_span, ws_dummy_, ws_k_cent_, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util ppc{};
+            ppc.op_mode        = 4u;
+            ppc.rows_or_tokens = ctx.valid;
+            ppc.cols_or_dim    = vid_toks;
+            ppc.param_b        = Hkv;
+            if (!vk_ctx_.record_dispatch(kPipeV3Comm, pool_spans, 6u, &ppc, sizeof(ppc), n_vblks, Hkv, 1u, true)) {
+                return false;
+            }
+            attn_spans[0] = ws_spark_tbl_;
+            pca.num_modality |= 0x10000u;
+        }
+
+        auto record_pass1_chunk = [&](std::uint32_t r0, std::uint32_t r_cnt, bool need_bar) -> bool {
+            const std::uint32_t q_wgs = (r_cnt + bm_q - 1u) / bm_q;
+            if (run_spark) {
+                BufferSpan sel_spans[6] = {ws_scratch_b_, ws_k_cent_, ws_spark_tbl_, ws_dummy_, ws_inv_perm_, ws_mod_};
+                PushV3Util spc{};
+                spc.op_mode        = 5u;
+                spc.rows_or_tokens = ctx.valid;
+                spc.cols_or_dim    = vid_toks;
+                spc.param_a        = Hq;
+                spc.param_b        = Hkv;
+                spc.param_c        = keep_vblks;
+                spc.param_d        = r0;
+                if (!vk_ctx_.record_dispatch(kPipeV3Comm, sel_spans, 6u, &spc, sizeof(spc), q_wgs, Hkv, 1u, need_bar)) {
+                    return false;
+                }
+                need_bar = true;
+            }
+            pca.pass_mode = 1u | (r0 << 8u);
+            return vk_ctx_.record_dispatch(kPipeV3Attn, attn_spans, 13u, &pca, sizeof(pca), q_wgs, Hkv, 1u, need_bar);
+        };
+
         if (T <= kV3AttnRowChunk) {
-            pca.pass_mode = 1u;
-            if (!vk_ctx_.record_dispatch(kPipeV3Attn, attn_spans, 13u, &pca, sizeof(pca), (T + bm_q - 1u) / bm_q, Hkv, 1u, true)) return false;
+            if (!record_pass1_chunk(0u, T, true)) return false;
         } else {
             if (!vk_ctx_.submit_and_wait()) return false;
             for (std::uint32_t r0 = 0u; r0 < T; r0 += kV3AttnRowChunk) {
                 const std::uint32_t r_cnt = std::min(kV3AttnRowChunk, T - r0);
-                if (!vk_ctx_.begin_batch()) return false;
-                pca.pass_mode = 1u | (r0 << 8u);
-                if (!vk_ctx_.record_dispatch(kPipeV3Attn, attn_spans, 13u, &pca, sizeof(pca), (r_cnt + bm_q - 1u) / bm_q, Hkv, 1u, false)) return false;
-                if (!vk_ctx_.submit_and_wait()) return false;
+                if (!vk_ctx_.begin_batch() ||
+                    !record_pass1_chunk(r0, r_cnt, false) ||
+                    !vk_ctx_.submit_and_wait()) {
+                    return false;
+                }
             }
             if (!vk_ctx_.begin_batch()) return false;
         }
@@ -3276,6 +3341,8 @@ private:
     BufferSpan                         ws_router_probs_{};
     BufferSpan                         ws_wire_tx_{};
     BufferSpan                         ws_wire_rx_{};
+    BufferSpan                         ws_k_cent_{};
+    BufferSpan                         ws_spark_tbl_{};
 #endif
     TpCommChannel                      tp_comm_{};
     std::atomic<std::uint32_t> *       active_layer_ctr_ = nullptr;

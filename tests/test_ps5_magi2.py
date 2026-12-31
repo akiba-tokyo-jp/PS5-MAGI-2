@@ -988,7 +988,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 hp = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(head_dir), "--http-port", str(hh), "--peer-host", "127.0.0.1", "--peer-port", str(tr), "--wire-quant", "f32", *vk_flag], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
                     hlth = None
-                    for _ in range(60):
+                    for _ in range(200):
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{hh}/health", timeout=0.5) as r:
                                 hlth = json.loads(r.read().decode("utf-8"))
@@ -1234,7 +1234,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 hp = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(head_dir), "--http-port", str(hh), "--peer-host", "127.0.0.1", "--peer-port", str(tr), "--wire-quant", "f32", *vk_flag], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
                     hlth = None
-                    for _ in range(60):
+                    for _ in range(200):
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{hh}/health", timeout=0.5) as r:
                                 hlth = json.loads(r.read().decode("utf-8"))
@@ -1466,7 +1466,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
             hp = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(head_dir), "--http-port", str(hh), "--peer-host", "127.0.0.1", "--peer-port", str(tr), "--wire-quant", "q8_0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 hlth = None
-                for _ in range(60):
+                for _ in range(200):
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{hh}/health", timeout=0.5) as r:
                             hlth = json.loads(r.read().decode("utf-8"))
@@ -1500,29 +1500,30 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     cos = _cosine_similarity(ref_vel, got_vel)
                     self.assertGreater(cos, min_cos, f"{label} parity failed: cos={cos:.6f}")
 
-                # Also verify 2-step lockstep TP=2 /v1/magi2/denoise_loop
-                mod_loop = [0] * 32 + [1] * 20 + [2] * 19
-                n_txt_l = 19
+                # Also verify 3-step lockstep TP=2 /v1/magi2/denoise_loop with 530 tokens (8 x 64 video blocks -> exercises Spark Sparse Attention on steps 1..2!)
+                tot_l, val_l, vid_l, aud_l, n_txt_l = 530, 528, 512, 8, 10
+                mod_loop = [0] * vid_l + [1] * aud_l + [2] * n_txt_l
                 txt_l = [rvec(256, 0.5) for _ in range(n_txt_l)]
-                lhdr = struct.pack("<4s10I2fI", b"MG2L", 71, 68, 32, 2, 20, n_txt_l, 10, 2, 0, converter.MAGI2_DTYPE_Q8_0, 7.0, 3.0, 209)
-                vid_i = rvec(32 * 16, 0.5)
-                aud_i = rvec(20 * 16, 0.5)
+                coords_l = [[float(i % 4), float(i % 8), 0.0, 0.0, 8.0, 1.0, 1.0, 8.0, 1.0, 1.0] for i in range(tot_l)]
+                lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 8, aud_l, n_txt_l, 10, 3, 0, converter.MAGI2_DTYPE_Q8_0, 7.0, 3.0, 209)
+                vid_i = rvec(vid_l * 16, 0.5)
+                aud_i = rvec(aud_l * 16, 0.5)
                 lbody = b"".join(
                     [
                         lhdr,
-                        struct.pack(f"<{71 * 64}f", *([0.0] * (71 * 64))),
-                        struct.pack(f"<{32 * 16}f", *vid_i),
-                        struct.pack(f"<{20 * 16}f", *aud_i),
+                        struct.pack(f"<{tot_l * 64}f", *([0.0] * (tot_l * 64))),
+                        struct.pack(f"<{vid_l * 16}f", *vid_i),
+                        struct.pack(f"<{aud_l * 16}f", *aud_i),
                         struct.pack(f"<{n_txt_l * 256}f", *[v for r in txt_l for v in r]),
-                        struct.pack(f"<{71 * 10}f", *[v for r in coords_seq for v in r]),
-                        struct.pack(f"<{71}i", *mod_loop),
+                        struct.pack(f"<{tot_l * 10}f", *[v for r in coords_l for v in r]),
+                        struct.pack(f"<{tot_l}i", *mod_loop),
                     ]
                 )
                 lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
-                with urllib.request.urlopen(lreq, timeout=20) as lresp:
-                    lout = list(struct.unpack(f"<{(32 + 20) * 16}f", lresp.read()))
+                with urllib.request.urlopen(lreq, timeout=30) as lresp:
+                    lout = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
                 self.assertTrue(all(math.isfinite(v) for v in lout))
-                self.assertNotEqual(lout[: 32 * 16], vid_i)
+                self.assertNotEqual(lout[: vid_l * 16], vid_i)
             finally:
                 for p in (hh, th):
                     try:

@@ -560,8 +560,12 @@ void handle_http_client(
                     if (!streams_ptr ||
                         !engine.run_pre_adapter_and_sort_ptr(
                             x_step.data(), text_rows, coords_seq, lh.coord_cols, mod_seq,
-                            time_feat.data(), 64u, lh.total, lh.valid, ctx, streams_ptr) ||
-                        !engine.run_owned_layers_ptr(ctx, streams_ptr) ||
+                            time_feat.data(), 64u, lh.total, lh.valid, ctx, streams_ptr)) {
+                        ok = false;
+                        break;
+                    }
+                    ctx.use_spark_step = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                    if (!engine.run_owned_layers_ptr(ctx, streams_ptr) ||
                         !engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, vel)) {
                         ok = false;
                         break;

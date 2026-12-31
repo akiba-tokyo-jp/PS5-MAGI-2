@@ -706,8 +706,12 @@ inline bool serve_tail_rpc_connection(
                         if (!streams_ptr ||
                             !tail_engine.run_pre_adapter_and_sort_ptr(
                                 x_step.data(), text_rows, coords_seq, lh.coord_cols, mod_seq,
-                                time_feat.data(), 64u, lh.total, lh.valid, cached_ctx, streams_ptr) ||
-                            !tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
+                                time_feat.data(), 64u, lh.total, lh.valid, cached_ctx, streams_ptr)) {
+                            ok = false;
+                            break;
+                        }
+                        cached_ctx.use_spark_step = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                        if (!tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
                             !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity)) {
                             ok = false;
                             break;
