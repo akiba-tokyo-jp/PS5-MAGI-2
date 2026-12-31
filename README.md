@@ -8,18 +8,18 @@
 
 **`PS5-MAGI-2`**（専用 Title ID: `PPSA99196`、HTTP API: `:8090`、Dual-PS5 RPC: `:8091`）は、Sand AI の **482B パラメータ（トークンあたり約 27B アクティブ）40層 音声・映像同時生成 Diffusion Transformer `sand-ai/MAGI-2`** を、1GbE LAN 上の **PlayStation 5 × 2台（Head ノード / Tail ノード）** でネイティブ分散推論するための Direct-Vulkan（RDNA 2 `gfx1013` Wave64）＋内蔵 Gen4 NVMe `O_DIRECT` ストリーミング実装です。
 
-### アーキテクチャ特徴
-1. **非対称 20L + 20L Dual-PS5 パイプライン分割**:
-   - **PS5 #1 Head (`<HEAD_PS5_IP>`, `:8090` / `:8091`)**: `PreAdapter` + Layers `0–1`（3モダリティ Dense SwiGLU7）+ Layers `2–19`（16ヘッド × 256エキスパート Multi-Head MoE）。
-   - **PS5 #2 Tail (`<TAIL_PS5_IP>`, `:8091`)**: Layers `20–37`（Multi-Head MoE）+ Layers `38–39`（3モダリティ Dense SwiGLU7）+ `PostAdapter`（映像・音声同時速度場出力）。
-2. **DMD2 6ステップ蒸留 LoRA 事前融合 & ハイブリッド量子化（1台あたり約 68 GiB）**:
+### アーキテクチャ特徴 (Extreme `TP=2` v5)
+1. **全40層 50/50 Tensor Parallel + Sequence Parallel (`SP+TP`) 通信×MoE 重複パイプライン**:
+   - **PS5 #1 Head (`TP0`, `<HEAD_PS5_IP>`, `:8090` / `:8091`)** と **PS5 #2 Tail (`TP1`, `<TAIL_PS5_IP>`, `:8090` / `:8091`)** の両方に全 40 層の正確に半分（Attention 24Q/6KV ヘッド、Dense MLP 半幅、Multi-Head MoE 8ヘッド/台）を配置し、2台の GPU（合計 `20.56 TFLOPS FP16`・`896 GB/s GDDR6`）と内蔵 Gen4 NVMe SSD（合計 `~11 GB/s`）を 100% 同時稼働。
+   - **非対称 2パケット (`Reduce-Scatter` + `All-Gather`) `SP+TP` 重複**: `mHC`・`RMSNorm`・Euler 更新をトークン前半 `T_0` / 後半 `T_1` で Sequence Parallel 分割することで旧 `All-Reduce` の通信量を半減しつつ、1GbE LAN 転送の真裏で **8個中3個のルーティング MoE ヘッド（37.5%）のアンパック＆GEMM** を並列実行して通信待ちを隠蔽。
+2. **DMD2 6ステップ蒸留 LoRA 事前融合 & `W4_INT8` + Hadamard `W3A8` 量子化**:
    - `magi2_dmd2_v3_4-6step_WIP_g0042` 蒸留 LoRA を変換時に FP32 で数学的に事前融合し、CFG 不要の **6ステップ Euler シフトサンプリング**（`video_shift=7.0`, `audio_shift=3.0`）を実現。
-   - **GDDR6 常駐トランク（`MG2TRK01`, 約 5.6 GiB/台）**: `Pre/PostAdapter`・4ストリーム `mHC`（Sinkhorn-20 二重確率行列混合）・`RMSNorm`・`sinks`・`linear_g`・MoE ルータは **無劣化 FP32/BF16**、Attention QKV/Proj・Dense MLP・Split/Merge・Shared/Modality エキスパートは **Wave64 0-LDS `IQ4_XS`（4.25-bit）** として `<= 1.987 GiB` 境界の Direct-RAM バンクに常駐。
-   - **NVMe `O_DIRECT` ストリーミング MoE（`MG2MOE21`, 62.44 GiB/台）**: 各層 4,096 個のルーティングエキスパート（`W_gate_up [4096, 512]`, `W_down [512, 2048]`）を **`IQ2_XS`（2.31-bit）** に量子化。1エキスパートあたり **`909,312 B` ＝ 厳密に `222 × 4096 B` セクタ（パディング無駄 0 バイト）** に整列し、内蔵 Gen4 NVMe SSD からダブルバッファ `O_DIRECT` で並列プリフェッチします。
-3. **1GbE LAN `Q8_0` / `Q4_0` 量子化 4ストリーム残差 RPC**:
-   - 層19→層20境界の 4ストリーム `mHC` 残差 `[T, 4, 6144]`（`24,576` 次元）をデフォルト `Q8_0`（FP32比 **-73.4%**、数値一致 **`cos = 0.999973`**）または `Q4_0`（**-85.9%**）に圧縮し、`TCP_NODELAY` パイプラインで GPU 演算の裏に通信時間を隠蔽します。
-4. **Phase 1 ホスト前後ブリッジ（`diffusers` / `flash_attn` 不要）**:
-   - 482B DiT 本体の 6ステップ推論ループは **100% PS5 × 2台のネイティブランタイム** で完結し、前段のストリーミング `Qwen3.5-27B`（W4A8）テキスト埋め込みと後段のスタンドアロン `MAGI-2-TurboVAED`（映像）＋ `EAR_VAE`（44.1 kHz ステレオ音声）デコード・MP4合成を `tools/magi2_client_pipeline.py` から連携します。
+   - **GDDR6 常駐トランク（約 5.0 GiB/台）+ Direct-RAM MoE ヘッドキャッシュ（682 MiB/台）**: 16-bit `BF16` 4ストリーム `mHC` 残差（1パス 24-logit `mHC.pre` 融合射影）により Direct-RAM ワークスペースを `-910 MiB` 削減し、`<= 1.987 GiB` バンク制限・`<= 10.0 GiB` 上限内で MoE ヘッドを常駐ピン留め。
+   - **常駐スレッドプール Gen4 NVMe `O_DIRECT` 非同期プリフェッチ + Unpack-Once `BM=128` ワイド GEMM**: 各エキスパートを Walsh-Hadamard 回転付き `W3A8`（3.25-bit）で保持し、アクティブエキスパートのみ GPU 上で `INT8` 展開後、`BM=128 × BN=64`（`12.125 KiB` LDS = `20 Wave64/WGP`）ハイブリッド `f16vec2 → FP32` GEMM で重み GDDR6 帯域を半減。
+3. **対称 `32×32` 協調 Softmax FlashAttention + 出力ゲート重み付き `Spark` Sparse Attention**:
+   - `20.25 KiB` LDS（`3 WG/WGP = 12 Wave64/WGP`）の対称 `BM_Q=32 × BN_KV=32` タイルと 8レーン `subgroupShuffleXor` 協調 Softmax により `v_exp_f32` を **21分の1**、`s_kv` LDS 読込を **8分の1** に削減。終盤ステップでは出力ゲートエネルギー重み付き `Spark` ブロック選択により精度劣化ゼロで KV ブロックを厳選。
+4. **ホスト前後ブリッジ（SHA-256 プロンプトキャッシュ & 非同期並列映像・音声 VAE デコード）**:
+   - 482B DiT 本体の 6ステップ推論ループは **100% PS5 × 2台のネイティブランタイム** で完結し、前段の `Qwen3.5-4B`（W4A8 + SHA-256 ディスクキャッシュ）テキスト埋め込みと後段の `MAGI-2-TurboVAED`（映像）× `EAR_VAE`（44.1 kHz ステレオ音声、CPU 並列デコード）を `tools/magi2_client_pipeline.py` から連携します。
 
 ### クイックスタート (Quickstart)
 

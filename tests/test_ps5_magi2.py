@@ -1292,9 +1292,9 @@ class TestPS5Magi2Suite(unittest.TestCase):
             server_bin = Path(host_rec["binary"])
             lib = converter.compile_quantizer_lib(build_dir)
 
-            # Global config: Hq=4, Hkv=2, D=128, C=512, F=512, mid=512 (Hm=2, d_head=256), f_shr=512, f_mod=512
-            # => Each TP=2 rank gets Hq=2, Hkv=1, Qsz=256, F=256, mid=256 (Hm=1, d_head=256), f_shr=256, f_mod=256
-            #    AND rope_dim = C / global_Hq = 512 / 4 = 128!
+            # Global config: Hq=4, Hkv=2, D=128, C=512, F=512, mid=2048 (Hm=8, d_head=256), f_shr=512, f_mod=512
+            # => Each TP=2 rank gets Hq=2, Hkv=1, Qsz=256, F=256, mid=1024 (Hm=4, d_head=256), f_shr=256, f_mod=256
+            #    exercising v5 Heads 0..1 Tr1-AG overlap + Head 2 Full-T + Head 3 Tr2-RS split overlap!
             cfg = {
                 "num_layers": 4,
                 "hidden_size": 512,
@@ -1309,11 +1309,11 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 "mhc_config": {"num_stream": 4},
                 "moe_config": {
                     "moe_layers": [1, 2],
-                    "num_heads": 2,
+                    "num_heads": 8,
                     "num_experts": 3,
                     "top_k": 2,
                     "route_scale": 5.16,
-                    "split_merge_intermediate_size": 512,
+                    "split_merge_intermediate_size": 2048,
                     "expert_intermediate_size": 256,
                     "shared_expert_intermediate_size": 512,
                     "modality_specific_expert_intermediate_size": 512,
@@ -1412,27 +1412,27 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     add_tp_tensor(f"{pfx}mlp.down_proj.weight", rmat(nmod * C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
                 else:
                     add_tp_tensor(f"{pfx}mlp.pre_norm.weight", [1.0 + v for v in rvec(3 * C, 0.1)], converter.MAGI2_DTYPE_F32, 3)
-                    add_tp_tensor(f"{pfx}mlp.split_linear.weight", rmat(512, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
-                    add_tp_tensor(f"{pfx}mlp.merge_linear.weight", rmat(C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8)
-                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.weight", rmat(6, 256, 0.1), converter.MAGI2_DTYPE_F32)
-                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.expert_bias", [0.45 * (i % 3) for i in range(6)], converter.MAGI2_DTYPE_F32)
+                    add_tp_tensor(f"{pfx}mlp.split_linear.weight", rmat(2048, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp_tensor(f"{pfx}mlp.merge_linear.weight", rmat(C, 2048, 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.weight", rmat(24, 256, 0.1), converter.MAGI2_DTYPE_F32)
+                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.expert_bias", [0.45 * (i % 3) for i in range(24)], converter.MAGI2_DTYPE_F32)
                     add_tp_tensor(f"{pfx}mlp.shared_gate_up_proj.weight", rmat(1024, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
                     add_tp_tensor(f"{pfx}mlp.shared_down_proj.weight", rmat(C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8)
                     add_tp_tensor(f"{pfx}mlp.modality_gate_up_proj.weight", rmat(3 * 1024, C, 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
                     add_tp_tensor(f"{pfx}mlp.modality_down_proj.weight", rmat(3 * C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
 
-                    # Pack 3 experts (Head 0) on TP0 and 3 experts (Head 1) on TP1!
+                    # Pack 12 experts (Heads 0..3) on TP0 and 12 experts (Heads 4..7) on TP1!
                     gu_b = 512 * (((256 * 3) // 8) + (256 // 16) + 4)
                     dn_b = 256 * (((256 * 3) // 8) + (256 // 16) + 4)
                     stride = (gu_b + dn_b + 4095) & ~4095
                     base_off = 8192
-                    mhdr = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 1, 3, 3, 256, 256, gu_b, dn_b, stride, base_off, base_off + 3 * stride)
+                    mhdr = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 4, 3, 12, 256, 256, gu_b, dn_b, stride, base_off, base_off + 12 * stride)
                     mhdr += b"\x00" * (4096 - len(mhdr))
                     all_deq_gu, all_deq_dn = [], []
                     for rdir in (head_dir, tail_dir):
                         recs = []
                         cb_gu = cb_dn = b""
-                        for _ in range(3):
+                        for _ in range(12):
                             gp, gdq = quant_and_deq_t(torch.tensor(rmat(512, 256, 0.06), dtype=torch.float32), converter.MAGI2_DTYPE_W3A8)
                             dp, ddq = quant_and_deq_t(torch.tensor(rmat(256, 256, 0.06), dtype=torch.float32), converter.MAGI2_DTYPE_W3A8)
                             cb_gu, cb_dn = gp[:32], dp[:32]
@@ -1481,8 +1481,8 @@ class TestPS5Magi2Suite(unittest.TestCase):
 
                 for w_dt, label, min_cos in (
                     (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS", 0.9996),
-                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V4", 0.9995),
-                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V4", 0.9600),
+                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V5", 0.9995),
+                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V5", 0.9600),
                 ):
                     shdr = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, w_dt, 208, 0)
                     req_body = b"".join(

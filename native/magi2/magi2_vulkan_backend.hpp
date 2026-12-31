@@ -427,6 +427,7 @@ public:
             instance_ = VK_NULL_HANDLE;
         }
         recording_ = false;
+        submitted_ = false;
         info_ = VulkanDeviceInfo{};
     }
 
@@ -531,6 +532,7 @@ public:
     bool begin_batch() noexcept {
         if (!info_.initialized) return false;
         if (recording_) return true;
+        if (submitted_ && !wait_submitted()) return false;
         if (pfn_reset_cmd_pool_(device_, cmd_pool_, 0) != VK_SUCCESS) return false;
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -618,8 +620,9 @@ public:
         return true;
     }
 
-    bool submit_and_wait() noexcept {
+    bool submit_async() noexcept {
         if (!recording_) return true;
+        if (submitted_ && !wait_submitted()) return false;
         recording_ = false;
         VkResult r = pfn_end_cmd_(cmd_);
         if (r != VK_SUCCESS) {
@@ -640,16 +643,28 @@ public:
             std::snprintf(last_err_, sizeof(last_err_), "vkQueueSubmit=%d", static_cast<int>(r));
             return false;
         }
+        submitted_ = true;
+        return true;
+    }
+
+    bool wait_submitted() noexcept {
+        if (!submitted_) return true;
         // Avoid UINT64_MAX -> signed int64_t(-1) overflow on FreeBSD/PS5 winsys; poll in safe 2s windows up to 180s
-        r = VK_TIMEOUT;
+        VkResult r = VK_TIMEOUT;
         for (int tries = 0; tries < 90 && r == VK_TIMEOUT; ++tries) {
             r = pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 2000000000ull);
         }
+        submitted_ = false;
         if (r != VK_SUCCESS) {
             std::snprintf(last_err_, sizeof(last_err_), "vkWaitForFences=%d", static_cast<int>(r));
             return false;
         }
         return true;
+    }
+
+    bool submit_and_wait() noexcept {
+        if (!recording_) return submitted_ ? wait_submitted() : true;
+        return submit_async() && wait_submitted();
     }
 
 private:
@@ -855,6 +870,7 @@ private:
     VkCommandBuffer                         cmd_                       = VK_NULL_HANDLE;
     VkFence                                 fence_                     = VK_NULL_HANDLE;
     bool                                    recording_                 = false;
+    bool                                    submitted_                 = false;
     char                                    last_err_[128]             = {};
     VulkanDeviceInfo                        info_{};
 };

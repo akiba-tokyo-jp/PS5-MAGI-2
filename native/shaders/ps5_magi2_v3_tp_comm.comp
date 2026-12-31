@@ -46,6 +46,15 @@ uint pack_bf16x2(float f0, float f1) {
     return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
 }
 
+vec2 ld_str_pair(uint sr, uint W, uint u, bool bf16) {
+    if (bf16) {
+        const uint pk = src_a[sr * (W >> 1u) + u];
+        return vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+    }
+    const uint b = sr * W + 2u * u;
+    return vec2(uintBitsToFloat(src_a[b]), uintBitsToFloat(src_a[b + 1u]));
+}
+
 float deq_qval(int qi, bool is_q4, float d) {
     if (!is_q4) return float(qi) * d;
     const float t = float(qi) * (1.0 / 7.0);
@@ -157,14 +166,14 @@ void main() {
     // op_mode 3: Wide 4-Stream Unsort + RMSNorm (1 workgroup per sequence row `r0 + wg_flat`, dim = W = 24576)
     if (pc.op_mode == 3u) {
         if (wg_flat >= pc.count) return;
-        const uint seq_r = pc.param_a + wg_flat;
         const uint W = pc.dim;
-        const int sr = inv_perm[seq_r];
-        const uint src_base = uint(sr) * W;
+        const uint wp = W >> 1u;
+        const uint sr = uint(inv_perm[pc.param_a + wg_flat]);
+        const bool str_bf16 = (pc.param_e != 0u);
         float sq = 0.0;
-        for (uint j = tid; j < W; j += 256u) {
-            const float v = uintBitsToFloat(src_a[src_base + j]);
-            sq += v * v;
+        for (uint u = tid; u < wp; u += 256u) {
+            const vec2 v = ld_str_pair(sr, W, u, str_bf16);
+            sq += dot(v, v);
         }
         s_sum[tid] = sq;
         barrier();
@@ -174,8 +183,10 @@ void main() {
         }
         const float inv_rms = inversesqrt(s_sum[0] / float(W) + 1.0e-6);
         const uint dst_base = wg_flat * W;
-        for (uint j = tid; j < W; j += 256u) {
-            dst_a[dst_base + j] = floatBitsToUint(uintBitsToFloat(src_a[src_base + j]) * inv_rms);
+        for (uint u = tid; u < wp; u += 256u) {
+            const vec2 v = ld_str_pair(sr, W, u, str_bf16) * inv_rms;
+            dst_a[dst_base + 2u * u + 0u] = floatBitsToUint(v.x);
+            dst_a[dst_base + 2u * u + 1u] = floatBitsToUint(v.y);
         }
         return;
     }
@@ -221,7 +232,7 @@ void main() {
         if (kvh >= hkv) return;
 
         const uint gqa = hq / hkv;
-        const uint bm_q = 64u / gqa;
+        const uint bm_q = 32u / gqa;
         const uint seq_row0 = row_off + q_wg * bm_q;
         if (seq_row0 >= pc.count) return;
 
@@ -229,16 +240,17 @@ void main() {
         const uint n_vblks    = pc.dim >> 6u;
         const uint out_base   = (q_wg * hkv + kvh) * 512u;
 
-        // Audio/Text queries or short sequences: keep 100% of blocks exact
+        // Audio/Text queries or short sequences: keep 100% of blocks exact (2 x 32-key tiles per 64-key block)
         if (seq_row0 >= pc.dim || n_vblks <= keep_vblks || total_blks > 510u) {
-            if (tid == 0u) dst_a[out_base] = total_blks * 4u;
+            if (tid == 0u) dst_a[out_base] = total_blks * 2u;
             for (uint b = tid; b < total_blks; b += 256u) {
                 dst_a[out_base + 1u + b] = b;
             }
             return;
         }
 
-        // 1. Mean query across the 64 GQA Q-rows of this query tile (stored in s_keep[0..63] as packed FP16 pairs)
+        // 1. Live Output-Gate-Weighted Mean Query across the 32 GQA Q-rows of this query tile (HEART / gate_budget)
+        const bool has_gates = (pc.param_e != 0u);
         if (tid < 64u) {
             vec2 qsum = vec2(0.0);
             float qcnt = 0.0;
@@ -246,13 +258,19 @@ void main() {
             for (uint ql = 0u; ql < bm_q; ++ql) {
                 const uint sr = seq_row0 + ql;
                 if (sr < pc.count) {
+                    const uint sorted_r = has_gates ? uint(inv_perm[sr]) : 0u;
                     for (uint g = 0u; g < gqa; ++g) {
-                        qsum += unpackHalf2x16(src_a[(sr * hq + qh0 + g) * 64u + tid]);
+                        float gw = 1.0;
+                        if (has_gates) {
+                            const float gs = 1.0 / (1.0 + exp(-uintBitsToFloat(dst_b[sorted_r * hq + qh0 + g])));
+                            gw = gs * gs + 1.0e-4;
+                        }
+                        qsum += unpackHalf2x16(src_a[(sr * hq + qh0 + g) * 64u + tid]) * gw;
+                        qcnt += gw;
                     }
-                    qcnt += float(gqa);
                 }
             }
-            s_keep[tid] = packHalf2x16(qsum / max(qcnt, 1.0));
+            s_keep[tid] = packHalf2x16(qsum / max(qcnt, 1.0e-6));
         }
         barrier();
 
@@ -297,7 +315,7 @@ void main() {
                 dst_a[out_base + 1u + wr] = b;
                 ++wr;
             }
-            dst_a[out_base] = wr * 4u;
+            dst_a[out_base] = wr * 2u;
         }
     }
 }

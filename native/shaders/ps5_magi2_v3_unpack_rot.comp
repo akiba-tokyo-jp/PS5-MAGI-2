@@ -198,7 +198,7 @@ void main() {
         return;
     }
 
-    // op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (slot_out_f32 -> heads_out_bf16)
+    // op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (slot_out_f32 or slot_out_bf16 [param_c != 0] -> heads_out_bf16)
     if (pc.op_mode == 4u) {
         const uint d_head = pc.cols_or_dim;
         const uint pairs_per_row = d_head >> 1u;
@@ -208,13 +208,24 @@ void main() {
         const uint p = gid - s * pairs_per_row;
         const uint c0 = 2u * p;
         const uint top_k = pc.param_e;
+        const bool slot_bf16 = (pc.param_c != 0u);
         float sum0 = 0.0;
         float sum1 = 0.0;
         const uint sb = s * top_k;
-        for (uint k = 0u; k < top_k; ++k) {
-            const uint base = src_b[sb + k] * d_head + c0;
-            sum0 += uintBitsToFloat(src_a[base + 0u]);
-            sum1 += uintBitsToFloat(src_a[base + 1u]);
+        if (slot_bf16) {
+            for (uint k = 0u; k < top_k; ++k) {
+                const uint slot = src_b[sb + k];
+                const float pr  = dst_b[slot];
+                const uint pk   = src_a[slot * pairs_per_row + p];
+                sum0 += uintBitsToFloat(pk << 16u) * pr;
+                sum1 += uintBitsToFloat(pk & 0xFFFF0000u) * pr;
+            }
+        } else {
+            for (uint k = 0u; k < top_k; ++k) {
+                const uint base = src_b[sb + k] * d_head + c0;
+                sum0 += uintBitsToFloat(src_a[base + 0u]);
+                sum1 += uintBitsToFloat(src_a[base + 1u]);
+            }
         }
         dst_a[((s * pc.param_b + pc.param_a) * pairs_per_row) + p] = pack_bf16x2(sum0, sum1);
         return;

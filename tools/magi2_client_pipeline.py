@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -340,13 +341,36 @@ def encode_prompt_qwen35_w4a8(
     models_dir: Path,
     *,
     device: str = "cpu",
+    use_cache: bool = True,
 ) -> Any:
     """Stream-encode prompt through `qwen3.5_27b_w4a8_int.safetensors` with exact SandAI MAGI-2 chat template."""
+    tok_dir = models_dir / "text_encoders/Qwen3.5-27B"
+    ckpt_path = models_dir / "text_encoders/qwen3.5_27b_w4a8_int.safetensors"
+    cache_path: Path | None = None
+    if use_cache and ckpt_path.is_file():
+        key_src = json.dumps(
+            {
+                "v": 1,
+                "rules": MAGI2_QWEN_RULES,
+                "label": MAGI2_USER_PROMPT_LABEL,
+                "ckpt_name": ckpt_path.name,
+                "ckpt_bytes": int(ckpt_path.stat().st_size),
+                "prompt": prompt,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        digest = hashlib.sha256(key_src).hexdigest()[:24]
+        cache_dir = models_dir / "cache"
+        cache_path = cache_dir / f"prompt_qwen35_w4a8_{digest}.pt"
+        if cache_path.is_file():
+            cached = torch.load(cache_path, map_location="cpu", weights_only=True)
+            if isinstance(cached, torch.Tensor) and cached.ndim == 2:
+                return cached.to(device="cpu", dtype=torch.bfloat16).float()
+
     from safetensors import safe_open
     from transformers import AutoConfig, AutoTokenizer
 
-    tok_dir = models_dir / "text_encoders/Qwen3.5-27B"
-    ckpt_path = models_dir / "text_encoders/qwen3.5_27b_w4a8_int.safetensors"
     tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
     if not getattr(tokenizer, "chat_template", None):
         jinja_path = tok_dir / "chat_template.jinja"
@@ -456,7 +480,16 @@ def encode_prompt_qwen35_w4a8(
             hidden = out[0] if isinstance(out, tuple) else out
             lang.layers[li] = nn.Identity()
 
-    return hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
+    feat = hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
+    if cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+            torch.save(feat.to(torch.bfloat16), tmp_cp)
+            tmp_cp.replace(cache_path)
+        except OSError:
+            pass
+    return feat
 
 
 def mux_video_and_audio_mp4(
@@ -599,11 +632,13 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
     parser.add_argument("--wire-quant", choices=("q8_0", "q4_0", "f32"), default="q8_0")
-    parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu or cuda)")
+    parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
+    parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
 
     out_resolved = args.out.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    preloaded_cpu_avae: list[Any] = [None]
 
     if args.from_latents is not None:
         ckpt = torch.load(args.from_latents, map_location="cpu", weights_only=True)
@@ -617,8 +652,41 @@ def main() -> None:
         health = check_ps5_head_health(args.head_url)
         print(f"[PS5-MAGI-2] Connected to Head PS5: {json.dumps(health)}", flush=True)
 
-        print("[1/4] Encoding prompt on host via streaming W4A8 Qwen3.5-27B...", flush=True)
-        text_feat = encode_prompt_qwen35_w4a8(args.prompt, args.models_dir, device=args.host_device)
+        enc_dev = args.host_device
+        if enc_dev == "auto":
+            enc_dev = "cpu"
+            if torch.cuda.is_available():
+                try:
+                    free_b, _ = torch.cuda.mem_get_info()
+                    if free_b >= (2560 << 20):
+                        enc_dev = "cuda"
+                except Exception:
+                    enc_dev = "cpu"
+
+        t_enc0 = time.monotonic()
+        print(f"[1/4] Encoding prompt on host ({enc_dev}, cache={not args.no_prompt_cache}) via W4A8 Qwen3.5-27B...", flush=True)
+        try:
+            text_feat = encode_prompt_qwen35_w4a8(
+                args.prompt,
+                args.models_dir,
+                device=enc_dev,
+                use_cache=not args.no_prompt_cache,
+            )
+        except RuntimeError as exc:
+            if enc_dev != "cpu" and "out of memory" in str(exc).lower():
+                print("[WARN] Qwen3.5-27B CUDA OOM; falling back to CPU...", flush=True)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                text_feat = encode_prompt_qwen35_w4a8(
+                    args.prompt,
+                    args.models_dir,
+                    device="cpu",
+                    use_cache=not args.no_prompt_cache,
+                )
+            else:
+                raise
+        print(f"[1.5/4] Prompt features ready ({tuple(text_feat.shape)}) in {time.monotonic() - t_enc0:.2f}s", flush=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -635,6 +703,23 @@ def main() -> None:
         v_noise = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
         a_noise = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
 
+        # Preload CPU AudioVAE & decoder modules in background while Dual-PS5 runs denoising (zero host VRAM touched!)
+        def _bg_preload_cpu_avae() -> None:
+            try:
+                import turbo_vaed_standalone  # noqa: F401
+                from ear_vae_standalone import AudioVAE as _AudioVAE
+
+                preloaded_cpu_avae[0] = _AudioVAE(
+                    str(args.models_dir / "vae/ear_vae"),
+                    str(args.models_dir / "dit/audio_latent_stats.safetensors"),
+                    torch.device("cpu"),
+                )
+            except Exception:
+                preloaded_cpu_avae[0] = None
+
+        preload_thr = threading.Thread(target=_bg_preload_cpu_avae, daemon=True)
+        preload_thr.start()
+
         wmap = {"q4_0": cm.MAGI2_DTYPE_Q4_0, "q8_0": cm.MAGI2_DTYPE_Q8_0, "f32": cm.MAGI2_DTYPE_F32}
         t_ps5 = time.monotonic()
         print(
@@ -650,6 +735,7 @@ def main() -> None:
             wire_dtype=wmap[args.wire_quant],
         )
         ps5_elapsed = time.monotonic() - t_ps5
+        preload_thr.join(timeout=30.0)
         fps_val = float(args.fps)
 
         lat_ckpt = out_resolved.with_suffix(".latents.pt")
@@ -679,11 +765,35 @@ def main() -> None:
     print("[3/4] Decoding video (MAGI-2-TurboVAED) and 44.1 kHz stereo audio (EAR_VAE)...", flush=True)
     from ear_vae_standalone import AudioVAE
 
-    req_dev = torch.device(args.host_device)
+    eff_host_dev = "cuda" if (args.host_device == "auto" and torch.cuda.is_available()) else (
+        "cpu" if args.host_device == "auto" else args.host_device
+    )
+    req_dev = torch.device(eff_host_dev)
     if req_dev.type == "cuda":
         attempts: list[tuple[Any, int]] = [(req_dev, 192), (req_dev, 128), (torch.device("cpu"), 192)]
     else:
         attempts = [(torch.device("cpu"), 192)]
+
+    # Decode 44.1 kHz stereo audio on preloaded CPU AudioVAE concurrently while TurboVAED decodes video!
+    bg_audio_res: list[Any] = [None, None]  # [wav_stereo, sample_rate]
+
+    def _bg_decode_audio() -> None:
+        if preloaded_cpu_avae[0] is None:
+            return
+        try:
+            avae_cpu = preloaded_cpu_avae[0]
+            preloaded_cpu_avae[0] = None
+            with torch.no_grad():
+                bg_audio_res[0] = avae_cpu.decode(a_lat.to(torch.device("cpu"))).float().detach().cpu()
+                bg_audio_res[1] = int(avae_cpu.sample_rate)
+            del avae_cpu
+        except Exception:
+            bg_audio_res[0] = None
+
+    aud_thr: threading.Thread | None = None
+    if preloaded_cpu_avae[0] is not None:
+        aud_thr = threading.Thread(target=_bg_decode_audio, daemon=True)
+        aud_thr.start()
 
     vid_dec = None
     last_err: Exception | None = None
@@ -712,28 +822,36 @@ def main() -> None:
     del vid_dec
     gc.collect()
 
-    audio_devs = [req_dev, torch.device("cpu")] if req_dev.type == "cuda" else [torch.device("cpu")]
+    if aud_thr is not None:
+        aud_thr.join()
+
     wav_stereo = None
-    for adev in audio_devs:
-        try:
-            avae = AudioVAE(
-                str(args.models_dir / "vae/ear_vae"),
-                str(args.models_dir / "dit/audio_latent_stats.safetensors"),
-                adev,
-            )
-            with torch.no_grad():
-                wav_stereo = avae.decode(a_lat.to(adev)).float().detach().cpu()
-            target_samples = round(frames_u8.shape[0] * int(avae.sample_rate) / fps_val)
-            wav_stereo = wav_stereo[..., :target_samples].contiguous()
-            del avae
-            break
-        except RuntimeError as exc:
-            if "out of memory" not in str(exc).lower() or adev.type == "cpu":
-                raise
-            print("[WARN] EAR_VAE OOM on CUDA; falling back to CPU...", flush=True)
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+    if bg_audio_res[0] is not None and bg_audio_res[1] is not None:
+        target_samples = round(frames_u8.shape[0] * int(bg_audio_res[1]) / fps_val)
+        wav_stereo = bg_audio_res[0][..., :target_samples].contiguous()
+        bg_audio_res[0] = None
+    else:
+        audio_devs = [req_dev, torch.device("cpu")] if req_dev.type == "cuda" else [torch.device("cpu")]
+        for adev in audio_devs:
+            try:
+                avae = AudioVAE(
+                    str(args.models_dir / "vae/ear_vae"),
+                    str(args.models_dir / "dit/audio_latent_stats.safetensors"),
+                    adev,
+                )
+                with torch.no_grad():
+                    wav_stereo = avae.decode(a_lat.to(adev)).float().detach().cpu()
+                target_samples = round(frames_u8.shape[0] * int(avae.sample_rate) / fps_val)
+                wav_stereo = wav_stereo[..., :target_samples].contiguous()
+                del avae
+                break
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower() or adev.type == "cpu":
+                    raise
+                print("[WARN] EAR_VAE OOM on CUDA; falling back to CPU...", flush=True)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, out_resolved, fps=fps_val)
     print(f"[4/4] Rendered 44.1 kHz stereo joint audio-video MP4 -> {out_mp4}", flush=True)

@@ -90,7 +90,7 @@ def compile_wave64_shaders(out_dir: Path) -> tuple[Path, list[dict]]:
         src = ROOT / "native/shaders" / filename
         spv = spv_dir / (src.stem + ".spv")
         subprocess.run(
-            [glslang, "-V", "--target-env", "vulkan1.2", str(src), "-o", str(spv)],
+            [glslang, "-V", "-g0", "--target-env", "vulkan1.2", str(src), "-o", str(spv)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

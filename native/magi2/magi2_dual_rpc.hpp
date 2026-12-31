@@ -148,15 +148,17 @@ public:
         fd_ = -1;
     }
 
-    bool begin_async(const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
-        if (nbytes == 0u) return true;
-        if (!tx_started_ || !rx_started_ || fd_ < 0 || !tx_buf || !rx_buf) return false;
+    bool begin_async_asym(const void * tx_buf, std::size_t tx_bytes, void * rx_buf, std::size_t rx_bytes) noexcept {
+        if (tx_bytes == 0u && rx_bytes == 0u) return true;
+        if (!tx_started_ || !rx_started_ || fd_ < 0) return false;
+        if ((tx_bytes > 0u && !tx_buf) || (rx_bytes > 0u && !rx_buf)) return false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             if (in_flight_) return false;
             tx_buf_    = tx_buf;
             rx_buf_    = rx_buf;
-            nbytes_    = nbytes;
+            tx_bytes_  = tx_bytes;
+            rx_bytes_  = rx_bytes;
             tx_done_   = false;
             rx_done_   = false;
             tx_ok_     = false;
@@ -166,6 +168,10 @@ public:
         }
         cv_work_.notify_all();
         return true;
+    }
+
+    bool begin_async(const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
+        return begin_async_asym(tx_buf, nbytes, rx_buf, nbytes);
     }
 
     bool wait_async() noexcept {
@@ -183,11 +189,12 @@ public:
 
     TpCommChannel make_channel(int wire_dtype) noexcept {
         TpCommChannel ch{};
-        ch.exchange    = &TpFullDuplexExchanger::cb_exchange;
-        ch.begin_async = &TpFullDuplexExchanger::cb_begin_async;
-        ch.wait_async  = &TpFullDuplexExchanger::cb_wait_async;
-        ch.user        = this;
-        ch.wire_dtype  = wire_dtype;
+        ch.exchange         = &TpFullDuplexExchanger::cb_exchange;
+        ch.begin_async      = &TpFullDuplexExchanger::cb_begin_async;
+        ch.begin_async_asym = &TpFullDuplexExchanger::cb_begin_async_asym;
+        ch.wait_async       = &TpFullDuplexExchanger::cb_wait_async;
+        ch.user             = this;
+        ch.wire_dtype       = wire_dtype;
         return ch;
     }
 
@@ -212,9 +219,9 @@ private:
                 if (stop_ && tx_seen_gen_ == gen_) break;
                 my_gen = gen_;
                 buf    = tx_buf_;
-                len    = nbytes_;
+                len    = tx_bytes_;
             }
-            const bool ok = socket_write_all(fd_, buf, len);
+            const bool ok = (len == 0u) ? true : socket_write_all(fd_, buf, len);
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 tx_seen_gen_ = my_gen;
@@ -236,9 +243,9 @@ private:
                 if (stop_ && rx_seen_gen_ == gen_) break;
                 my_gen = gen_;
                 buf    = rx_buf_;
-                len    = nbytes_;
+                len    = rx_bytes_;
             }
-            const bool ok = socket_read_all(fd_, buf, len);
+            const bool ok = (len == 0u) ? true : socket_read_all(fd_, buf, len);
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 rx_seen_gen_ = my_gen;
@@ -254,6 +261,9 @@ private:
     }
     static bool cb_begin_async(void * u, const void * tx, void * rx, std::size_t n) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->begin_async(tx, rx, n);
+    }
+    static bool cb_begin_async_asym(void * u, const void * tx, std::size_t tx_b, void * rx, std::size_t rx_b) noexcept {
+        return static_cast<TpFullDuplexExchanger *>(u)->begin_async_asym(tx, tx_b, rx, rx_b);
     }
     static bool cb_wait_async(void * u) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->wait_async();
@@ -274,7 +284,8 @@ private:
     std::uint64_t           rx_seen_gen_ = 0u;
     const void *            tx_buf_      = nullptr;
     void *                  rx_buf_      = nullptr;
-    std::size_t             nbytes_      = 0u;
+    std::size_t             tx_bytes_    = 0u;
+    std::size_t             rx_bytes_    = 0u;
     bool                    tx_done_     = true;
     bool                    rx_done_     = true;
     bool                    tx_ok_       = true;
@@ -955,24 +966,27 @@ inline bool serve_tail_rpc_connection(
                             break;
                         }
                         cached_ctx.use_spark_step = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                        const bool need_euler = (step + 1u < lh.steps);
                         if (!tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
-                            !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity)) {
+                            (need_euler && !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity))) {
                             ok = false;
                             break;
                         }
 
-                        const float dt_v = vt_cur - vt_next;
-                        const float dt_a = at_cur - at_next;
-                        for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
-                            const float * vr = velocity.data() + static_cast<std::size_t>(i) * out_dim;
-                            float * dst = video.data() + static_cast<std::size_t>(i) * vc;
-                            for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
-                        }
-                        if (ff_tok) std::memcpy(video.data(), ff_tok, static_cast<std::size_t>(hw) * vc * sizeof(float));
-                        for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
-                            const float * ar = velocity.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
-                            float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
-                            for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+                        if (need_euler) {
+                            const float dt_v = vt_cur - vt_next;
+                            const float dt_a = at_cur - at_next;
+                            for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
+                                const float * vr = velocity.data() + static_cast<std::size_t>(i) * out_dim;
+                                float * dst = video.data() + static_cast<std::size_t>(i) * vc;
+                                for (std::uint32_t c = 0; c < vc; ++c) dst[c] -= vr[c] * dt_v;
+                            }
+                            if (ff_tok) std::memcpy(video.data(), ff_tok, static_cast<std::size_t>(hw) * vc * sizeof(float));
+                            for (std::uint32_t i = 0; i < lh.audio_tokens; ++i) {
+                                const float * ar = velocity.data() + static_cast<std::size_t>(lh.video_tokens + i) * out_dim;
+                                float * dst = audio.data() + static_cast<std::size_t>(i) * ac;
+                                for (std::uint32_t c = 0; c < ac; ++c) dst[c] -= ar[c] * dt_a;
+                            }
                         }
 
                         last_dt_us = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
