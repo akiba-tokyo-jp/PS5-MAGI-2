@@ -258,6 +258,7 @@ def run_dual_ps5_denoise_loop(
     video_shift: float = 7.0,
     audio_shift: float = 3.0,
     wire_dtype: int = cm.MAGI2_DTYPE_Q8_0,
+    enable_spark: bool = False,
     session_id: int = 1,
     timeout: float = 86400.0,
 ) -> tuple[Any, Any]:
@@ -265,7 +266,7 @@ def run_dual_ps5_denoise_loop(
     c_v, t_len, h_len, w_len = video_init.shape
     v_tok = video_init.flatten(1).transpose(0, 1).contiguous().float()  # [V, C_v]
     a_tok = audio_init.contiguous().float()                              # [A, C_a]
-    has_ff = 1 if first_frame is not None else 0
+    has_ff = (1 if first_frame is not None else 0) | (2 if enable_spark else 0)
     ff_bytes = (
         first_frame.flatten(1).transpose(0, 1).contiguous().float().numpy().tobytes()
         if first_frame is not None
@@ -632,6 +633,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
     parser.add_argument("--wire-quant", choices=("q8_0", "q4_hybrid", "q4_0", "bf16", "f32"), default="q8_0")
+    parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on mid layers (default: OFF / 100%% exact Full-Attention)")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
@@ -739,6 +741,7 @@ def main() -> None:
             audio_init=a_noise,
             steps=args.steps,
             wire_dtype=wmap[args.wire_quant],
+            enable_spark=args.enable_spark,
         )
         ps5_elapsed = time.monotonic() - t_ps5
         preload_thr.join(timeout=30.0)
@@ -756,6 +759,7 @@ def main() -> None:
                 "fps": fps_val,
                 "steps": args.steps,
                 "seed": args.seed,
+                "spark_enabled": bool(args.enable_spark),
                 "prompt": args.prompt,
                 "ps5_denoise_seconds": round(ps5_elapsed, 3),
             },

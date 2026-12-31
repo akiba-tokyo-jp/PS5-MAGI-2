@@ -75,14 +75,9 @@ void store_x_bf16_lds(uint xr, uint kp4_0, uvec4 v0, uvec4 v1) {
     s_x[kp4_0 + 3u][xr] = unpack_bf16x4(v1.z, v1.w);
 }
 
-void store_w_i8_lds(uint wc, uint kp4_0, uvec2 wu, bool w_valid) {
-    if (w_valid) {
-        s_w[kp4_0 + 0u][wc] = unpack_i8x4_scaled(int(wu.x));
-        s_w[kp4_0 + 1u][wc] = unpack_i8x4_scaled(int(wu.y));
-    } else {
-        s_w[kp4_0 + 0u][wc] = f16vec4(0.0);
-        s_w[kp4_0 + 1u][wc] = f16vec4(0.0);
-    }
+void store_w_i8_lds(uint wc, uint kp4_0, uvec2 wu) {
+    s_w[kp4_0 + 0u][wc] = unpack_i8x4_scaled(int(wu.x));
+    s_w[kp4_0 + 1u][wc] = unpack_i8x4_scaled(int(wu.y));
 }
 
 void load_x_tile_generic(uint tid, uint row0, uint seg_rows, uint r_cap, uint x_col_off, uint x_stride, uint k0, bool x_bf16) {
@@ -103,7 +98,7 @@ void load_x_tile_generic(uint tid, uint row0, uint seg_rows, uint r_cap, uint x_
             }
         }
     } else if (xr < r_cap) {
-        for (uint u = 0u; u < 4u; ++u) s_x[kp4_0 + u][xr] = f16vec4(0.0);
+        store_x_bf16_lds(xr, kp4_0, uvec4(0u), uvec4(0u));
     }
 }
 
@@ -111,13 +106,12 @@ void load_w_tile_generic(uint tid, uint w_row_idx, bool w_valid, uint k0) {
     const uint wc    = tid >> 2u;
     const uint kp4_0 = (tid & 3u) * 2u;
     if (!w_valid) {
-        s_w[kp4_0 + 0u][wc] = f16vec4(0.0);
-        s_w[kp4_0 + 1u][wc] = f16vec4(0.0);
+        store_w_i8_lds(wc, kp4_0, uvec2(0u));
         return;
     }
     const uint elem_base = w_row_idx * pc.in_features + k0 + kp4_0 * 4u;
     if (pc.weight_dtype == 0u) {
-        store_w_i8_lds(wc, kp4_0, w_u2[elem_base >> 3u], true);
+        store_w_i8_lds(wc, kp4_0, w_u2[elem_base >> 3u]);
     } else if (pc.weight_dtype == 2u) {
         const uint u2_base = elem_base >> 2u;
         const uvec2 p0 = w_u2[u2_base + 0u];
@@ -202,16 +196,18 @@ void run_tile_128x64(
         const uint xr    = tid >> 1u;
         const uint x_kp4 = (tid & 1u) * 4u;
         const uint w_kp4 = (tid & 3u) * 2u;
-        const uint x_eb0 = (sr0 + xr) * x_stride + x_col_off + x_kp4 * 4u;
+        const uint x_row = (((pc.flags & 16u) != 0u) && xr < seg_rows) ? aux_u32[pc.num_rows * 4u + sr0 + xr] : (sr0 + xr);
+        const uint x_eb0 = x_row * x_stride + x_col_off + x_kp4 * 4u;
         const uint w_eb0 = w_row_idx * pc.in_features + w_kp4 * 4u;
 
+        uvec4 ix0 = uvec4(0u), ix1 = uvec4(0u);
         if (xr < seg_rows) {
             const uint u4b = x_eb0 >> 3u;
-            store_x_bf16_lds(xr, x_kp4, x_u4[u4b + 0u], x_u4[u4b + 1u]);
-        } else if (xr < r_cap) {
-            for (uint u = 0u; u < 4u; ++u) s_x[x_kp4 + u][xr] = f16vec4(0.0);
+            ix0 = x_u4[u4b + 0u];
+            ix1 = x_u4[u4b + 1u];
         }
-        store_w_i8_lds(wc, w_kp4, w_valid ? w_u2[w_eb0 >> 3u] : uvec2(0u), w_valid);
+        if (xr < r_cap) store_x_bf16_lds(xr, x_kp4, ix0, ix1);
+        store_w_i8_lds(wc, w_kp4, w_valid ? w_u2[w_eb0 >> 3u] : uvec2(0u));
         memoryBarrierShared();
         barrier();
 
@@ -228,12 +224,8 @@ void run_tile_128x64(
             eval_lds_bk32(lane_m, n_grp, seg_rows, acc);
             barrier();
 
-            if (xr < seg_rows) {
-                store_x_bf16_lds(xr, x_kp4, nx0, nx1);
-            } else if (xr < r_cap) {
-                for (uint u = 0u; u < 4u; ++u) s_x[x_kp4 + u][xr] = f16vec4(0.0);
-            }
-            store_w_i8_lds(wc, w_kp4, nwu, w_valid);
+            if (xr < r_cap) store_x_bf16_lds(xr, x_kp4, nx0, nx1);
+            store_w_i8_lds(wc, w_kp4, nwu);
             memoryBarrierShared();
             barrier();
         }
@@ -322,15 +314,16 @@ void main() {
     }
     if (r0 >= r_end) return;
 
+    const bool dir_gath = (pc.flags & 16u) != 0u;
     const uint h_blks = is_moe ? 1u : max(1u, pc.flags >> 8u);
-    const uint x_stride = pc.in_features * h_blks;
+    const uint x_stride = dir_gath ? (pc.in_features * ((pc.flags >> 8u) & 0xFFu)) : (pc.in_features * h_blks);
     const uint cols_per_blk = (h_blks > 1u) ? (target_cols / h_blks) : target_cols;
 
     uint sc0 = col0;
     while (sc0 < col_end) {
         const uint hb = (!is_moe && h_blks > 1u) ? (sc0 / cols_per_blk) : 0u;
         const uint sc1 = (!is_moe && h_blks > 1u) ? min(col_end, (hb + 1u) * cols_per_blk) : col_end;
-        const uint x_col_off = hb * pc.in_features;
+        const uint x_col_off = dir_gath ? (pc.in_features * ((pc.flags >> 16u) & 0xFFu)) : (hb * pc.in_features);
         uint cur = r0;
         while (cur < r_end) {
             uint mod_id = 0u;

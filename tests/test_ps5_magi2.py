@@ -1561,16 +1561,22 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     cos = _cosine_similarity(ref_vel, got_vel)
                     self.assertGreater(cos, min_cos, f"{label} parity failed: cos={cos:.6f}")
 
-                # Also verify 3-step lockstep TP=2 /v1/magi2/denoise_loop with Q4_HYBRID vs Q8_0 (530 tokens -> Spark on steps 2..3 + Hadamard-NF4 on steps 1..2 -> exact Q8_0 on final step 3!)
+                # Also verify 3-step lockstep TP=2 /v1/magi2/denoise_loop with Q4_HYBRID vs Q8_0:
+                #   - Default (has_first_frame=0): 100% Exact Full-Attention + Modality-Aware Hybrid Wire (Video=Hadamard-NF4, Audio/Text=Always Q8_0!)
+                #   - Optional Spark (has_first_frame=2): Spark Sparse Attention on steps 2..3 + Modality-Aware Hybrid Wire!
                 tot_l, val_l, vid_l, aud_l, n_txt_l = 530, 528, 512, 8, 10
                 mod_loop = [0] * vid_l + [1] * aud_l + [2] * n_txt_l
                 txt_l = [rvec(256, 0.5) for _ in range(n_txt_l)]
                 coords_l = [[float(i % 4), float(i % 8), 0.0, 0.0, 8.0, 1.0, 1.0, 8.0, 1.0, 1.0] for i in range(tot_l)]
                 vid_i = rvec(vid_l * 16, 0.5)
                 aud_i = rvec(aud_l * 16, 0.5)
-                loop_outs: dict[int, list[float]] = {}
-                for loop_dt, sid in ((converter.MAGI2_DTYPE_Q8_0, 209), (converter.MAGI2_DTYPE_Q4_HYBRID, 210)):
-                    lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 8, aud_l, n_txt_l, 10, 3, 0, loop_dt, 7.0, 3.0, sid)
+                loop_outs: dict[tuple[int, int], list[float]] = {}
+                for loop_dt, loop_ff, sid in (
+                    (converter.MAGI2_DTYPE_Q8_0, 0, 209),
+                    (converter.MAGI2_DTYPE_Q4_HYBRID, 0, 210),
+                    (converter.MAGI2_DTYPE_Q4_HYBRID, 2, 211),
+                ):
+                    lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 8, aud_l, n_txt_l, 10, 3, loop_ff, loop_dt, 7.0, 3.0, sid)
                     lbody = b"".join(
                         [
                             lhdr,
@@ -1587,9 +1593,16 @@ class TestPS5Magi2Suite(unittest.TestCase):
                         lout = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
                     self.assertTrue(all(math.isfinite(v) for v in lout))
                     self.assertNotEqual(lout[: vid_l * 16], vid_i)
-                    loop_outs[loop_dt] = lout
-                cos_hybrid_loop = _cosine_similarity(loop_outs[converter.MAGI2_DTYPE_Q8_0], loop_outs[converter.MAGI2_DTYPE_Q4_HYBRID])
-                self.assertGreater(cos_hybrid_loop, 0.9980, f"3-step Q4_HYBRID vs Q8_0 loop parity failed: cos={cos_hybrid_loop:.6f}")
+                    loop_outs[(loop_dt, loop_ff)] = lout
+                ref_q8_full = loop_outs[(converter.MAGI2_DTYPE_Q8_0, 0)]
+                cnd_q4_full = loop_outs[(converter.MAGI2_DTYPE_Q4_HYBRID, 0)]
+                cnd_q4_spk  = loop_outs[(converter.MAGI2_DTYPE_Q4_HYBRID, 2)]
+                cos_hybrid_loop = _cosine_similarity(ref_q8_full, cnd_q4_full)
+                cos_hybrid_aud  = _cosine_similarity(ref_q8_full[vid_l * 16 :], cnd_q4_full[vid_l * 16 :])
+                cos_spark_loop  = _cosine_similarity(ref_q8_full, cnd_q4_spk)
+                self.assertGreater(cos_hybrid_loop, 0.9980, f"3-step Full-Attn Q4_HYBRID vs Q8_0 loop parity failed: cos={cos_hybrid_loop:.6f}")
+                self.assertGreater(cos_hybrid_aud, 0.9995, f"3-step Modality-Aware Audio Q8_0 parity failed: aud_cos={cos_hybrid_aud:.6f}")
+                self.assertGreater(cos_spark_loop, 0.9950, f"3-step Optional-Spark Q4_HYBRID vs Q8_0 loop parity failed: cos={cos_spark_loop:.6f}")
             finally:
                 for p in (hh, th):
                     try:

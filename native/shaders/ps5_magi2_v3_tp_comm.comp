@@ -114,10 +114,11 @@ void main() {
         const uint lane   = tid & 7u;
         if (blk_id >= pc.count) return;
 
-        const uint  b_u32  = pc.param_a + blk_id * 16u + lane * 2u;
-        const bool  is_q4  = (pc.param_e != 0u);
-        const float qdiv   = is_q4 ? 1.0 : 127.0;
-        const uint  q_base = blk_id * (is_q4 ? 5u : 9u);
+        const uint  b_u32   = pc.param_a + blk_id * 16u + lane * 2u;
+        const uint  q4_blks = (pc.param_e != 0u) ? pc.param_d : 0u;
+        const bool  is_q4   = (blk_id < q4_blks);
+        const float qdiv    = is_q4 ? 1.0 : 127.0;
+        const uint  q_base  = is_q4 ? (blk_id * 5u) : (q4_blks * 5u + (blk_id - q4_blks) * 9u);
 
         vec4 v;
         if (pc.op_mode == 1u) {

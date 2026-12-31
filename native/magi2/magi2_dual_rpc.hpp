@@ -900,10 +900,12 @@ inline bool serve_tail_rpc_connection(
                 const std::uint32_t ac = tail_engine.header().audio_in_channels;
                 const std::uint32_t tc = tail_engine.header().text_in_channels;
                 const std::uint32_t hw = lh.video_tokens / (lh.video_t_frames > 0u ? lh.video_t_frames : 1u);
+                const bool has_ff       = (lh.has_first_frame & 1u) != 0u;
+                const bool enable_spark = (lh.has_first_frame & 2u) != 0u;
                 const std::size_t sx_b  = static_cast<std::size_t>(lh.total) * 64u * sizeof(float);
                 const std::size_t vi_b  = static_cast<std::size_t>(lh.video_tokens) * vc * sizeof(float);
                 const std::size_t ai_b  = static_cast<std::size_t>(lh.audio_tokens) * ac * sizeof(float);
-                const std::size_t ff_b  = lh.has_first_frame ? (static_cast<std::size_t>(hw) * vc * sizeof(float)) : 0u;
+                const std::size_t ff_b  = has_ff ? (static_cast<std::size_t>(hw) * vc * sizeof(float)) : 0u;
                 const std::size_t txt_b = static_cast<std::size_t>(lh.n_text_rows) * tc * sizeof(float);
                 const std::size_t crd_b = static_cast<std::size_t>(lh.total) * lh.coord_cols * sizeof(float);
                 const std::size_t mod_b = static_cast<std::size_t>(lh.total) * sizeof(std::int32_t);
@@ -915,7 +917,7 @@ inline bool serve_tail_rpc_connection(
                     const auto * static_x   = reinterpret_cast<const float *>(p);        p += sx_b;
                     const auto * vid_init   = reinterpret_cast<const float *>(p);        p += vi_b;
                     const auto * aud_init   = reinterpret_cast<const float *>(p);        p += ai_b;
-                    const auto * ff_tok     = lh.has_first_frame ? reinterpret_cast<const float *>(p) : nullptr; p += ff_b;
+                    const auto * ff_tok     = has_ff ? reinterpret_cast<const float *>(p) : nullptr; p += ff_b;
                     const auto * text_rows  = reinterpret_cast<const float *>(p);        p += txt_b;
                     const auto * coords_seq = reinterpret_cast<const float *>(p);        p += crd_b;
                     const auto * mod_seq    = reinterpret_cast<const std::int32_t *>(p);
@@ -970,7 +972,7 @@ inline bool serve_tail_rpc_connection(
                             ok = false;
                             break;
                         }
-                        cached_ctx.use_spark_step     = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                        cached_ctx.use_spark_step     = enable_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
                         cached_ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
                         cached_ctx.use_moe_prune_step = false;
                         const bool need_euler = (step + 1u < lh.steps);
