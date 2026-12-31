@@ -74,6 +74,7 @@ def compile_wave64_shaders(out_dir: Path) -> tuple[Path, list[dict]]:
     gen_dir.mkdir(parents=True, exist_ok=True)
 
     glslang = shutil.which("glslangValidator")
+    spirv_opt = shutil.which("spirv-opt")
     spirv_val = shutil.which("spirv-val")
     if not glslang:
         raise RuntimeError("glslangValidator not found in PATH")
@@ -96,6 +97,14 @@ def compile_wave64_shaders(out_dir: Path) -> tuple[Path, list[dict]]:
             stderr=subprocess.PIPE,
             text=True,
         )
+        if spirv_opt:
+            subprocess.run(
+                [spirv_opt, "-O", "--target-env=vulkan1.2", str(spv), "-o", str(spv)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
         if spirv_val:
             subprocess.run(
                 [spirv_val, "--target-env", "vulkan1.2", str(spv)],

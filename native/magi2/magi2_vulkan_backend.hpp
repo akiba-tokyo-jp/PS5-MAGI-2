@@ -448,7 +448,7 @@ public:
     bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out) noexcept {
         free_uma_buffer(out);
         if (!info_.initialized || nbytes == 0) return false;
-        const std::size_t aligned = (nbytes + MAGI2_O_DIRECT_ALIGN - 1u) & ~static_cast<std::size_t>(MAGI2_O_DIRECT_ALIGN - 1u);
+        const std::size_t aligned = (nbytes + MAGI2_PS5_PAGE_ALIGN - 1u) & ~static_cast<std::size_t>(MAGI2_PS5_PAGE_ALIGN - 1u);
         if (aligned > MAGI2_MAX_BANK_BYTES) return false;
 
         VkBufferCreateInfo bci{};

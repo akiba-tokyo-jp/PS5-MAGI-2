@@ -13,10 +13,14 @@ extern "C" {
 // Isolated file & RPC magics (never overlap PPSA99195 / PS5-MuseGlimmer-1.5)
 #define MAGI2_TRUNK_MAGIC_STR   "MG2TRK01"
 #define MAGI2_MOE_MAGIC_STR     "MG2MOE21"
+#define MAGI2_STRIPE_MAGIC_STR  "MG2STRP1"
 #define MAGI2_RPC_REQ_MAGIC     0x5132474Du // "MG2Q" little-endian
 #define MAGI2_RPC_RESP_MAGIC    0x5232474Du // "MG2R" little-endian
 
 #define MAGI2_O_DIRECT_ALIGN    4096u
+#define MAGI2_PS5_PAGE_ALIGN    16384u        // PS5 FreeBSD 16 KiB (0x4000) hardware O_DIRECT DMA page alignment
+#define MAGI2_NUM_MOE_STRIPES   8u            // 8 independent stripe files/vnodes matching PS5's 8 physical Zen 2 cores
+#define MAGI2_MAX_MOE_LAYERS    64u
 #define MAGI2_MAX_BANK_BYTES    2133525504ull // <= 1.987 GiB PS5 Direct-RAM suballocation cap
 #define MAGI2_MIN_DIRECT_FLOOR  1073741824ull // >= 1,024 MiB Direct RAM floor
 #define MAGI2_MIN_FLEX_FLOOR    276824064ull  // >= 264 MiB Flexible RAM floor
@@ -131,6 +135,26 @@ typedef struct Magi2MoeBundleHeader {
     uint8_t  reserved[4016];      // pad header to exact 4096 B O_DIRECT page
 } Magi2MoeBundleHeader;
 
+// 16384-byte PS5 16 KiB-page O_DIRECT 8-way striped MoE store header ("MG2STRP1")
+typedef struct Magi2MoeStripeHeader {
+    char     magic[8];              // "MG2STRP1"
+    uint32_t version;               // 1
+    uint32_t stripe_index;          // 0..7
+    uint32_t num_stripes;           // 8
+    uint32_t dtype;                 // Magi2DType (e.g. MAGI2_DTYPE_W3A8)
+    uint32_t num_layers_total;      // 40
+    uint32_t num_heads_per_layer;   // 8 (TP=2) or 16 (PP=2)
+    uint32_t experts_per_head;      // 256
+    uint32_t total_head_ordinals;   // e.g. 36 * 8 = 288
+    uint64_t expert_stride_bytes;   // 1,396,736 B for W3A8
+    uint64_t raw_head_bytes;        // experts_per_head * expert_stride_bytes (357,564,416 B = 341.00 MiB)
+    uint64_t slice_bytes;           // 16384-aligned per-stripe slice (44,695,552 B = 2,728 x 16 KiB)
+    uint64_t data_base_offset;      // 16384
+    uint64_t total_file_bytes;      // 16384 + total_head_ordinals * slice_bytes
+    int32_t  layer_first_ordinal[MAGI2_MAX_MOE_LAYERS]; // -1 if non-MoE, else base head ordinal
+    uint8_t  reserved[16384 - 80 - (4 * MAGI2_MAX_MOE_LAYERS)];
+} Magi2MoeStripeHeader;
+
 // Dual-PS5 Head <-> Tail / TP0 <-> TP1 Binary RPC Commands (:8091 TCP_NODELAY)
 enum Magi2RpcCommand {
     MAGI2_RPC_PING_STATUS   = 1,
@@ -171,6 +195,7 @@ typedef struct Magi2RpcRespHeader {
 static_assert(sizeof(Magi2TrunkHeader) == 128, "Magi2TrunkHeader must be 128 bytes");
 static_assert(sizeof(Magi2TensorEntry) == 128, "Magi2TensorEntry must be 128 bytes");
 static_assert(sizeof(Magi2MoeBundleHeader) == 4096, "Magi2MoeBundleHeader must be 4096 bytes");
+static_assert(sizeof(Magi2MoeStripeHeader) == 16384, "Magi2MoeStripeHeader must be 16384 bytes");
 static_assert(sizeof(Magi2RpcReqHeader) == 32, "Magi2RpcReqHeader must be 32 bytes");
 static_assert(sizeof(Magi2RpcRespHeader) == 32, "Magi2RpcRespHeader must be 32 bytes");
 #endif

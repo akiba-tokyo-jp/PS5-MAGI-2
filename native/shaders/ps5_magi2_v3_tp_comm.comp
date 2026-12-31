@@ -232,7 +232,7 @@ void main() {
         if (kvh >= hkv) return;
 
         const uint gqa = hq / hkv;
-        const uint bm_q = 32u / gqa;
+        const uint bm_q = 64u / gqa;
         const uint seq_row0 = row_off + q_wg * bm_q;
         if (seq_row0 >= pc.count) return;
 
@@ -240,8 +240,8 @@ void main() {
         const uint n_vblks    = pc.dim >> 6u;
         const uint out_base   = (q_wg * hkv + kvh) * 512u;
 
-        // Audio/Text queries or short sequences: keep 100% of blocks exact (2 x 32-key tiles per 64-key block)
-        if (seq_row0 >= pc.dim || n_vblks <= keep_vblks || total_blks > 510u) {
+        // Audio/Text queries (including boundary tiles straddling video->audio) or short sequences: keep 100% of blocks exact
+        if ((seq_row0 + bm_q) > pc.dim || n_vblks <= keep_vblks || total_blks > 510u) {
             if (tid == 0u) dst_a[out_base] = total_blks * 2u;
             for (uint b = tid; b < total_blks; b += 256u) {
                 dst_a[out_base + 1u + b] = b;

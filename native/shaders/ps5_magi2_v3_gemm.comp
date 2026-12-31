@@ -10,9 +10,9 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 0) readonly buffer BufW { uvec2 w_u2[]; };
 layout(set = 0, binding = 1) readonly buffer BufWScale { float w_sc[]; };
-layout(set = 0, binding = 2) readonly buffer BufX { uint x_u32[]; };
+layout(set = 0, binding = 2) readonly buffer BufX { uvec4 x_u4[]; };
 layout(set = 0, binding = 3) buffer BufY { uint y_u32[]; };
 layout(set = 0, binding = 4) readonly buffer BufAux { uint aux_u32[]; };
 layout(set = 0, binding = 5) readonly buffer BufModOrProb { uint mp_u32[]; };
@@ -28,8 +28,8 @@ layout(push_constant) uniform Push {
     uint moe_rows_per_expert; // 2*f_exp (mode 2) or d_head (mode 3)
 } pc;
 
-shared f16vec2 s_x[16][129];
-shared f16vec2 s_w[16][65];
+shared f16vec4 s_x[8][129];
+shared f16vec4 s_w[8][65];
 
 uint f32_to_bf16_u16(float f) {
     uint b = floatBitsToUint(f);
@@ -55,63 +55,73 @@ vec2 eval_swiglu7_v2(vec2 g_raw, vec2 u_raw) {
     return (g / (vec2(1.0) + exp(-1.702 * g))) * (u + vec2(1.0));
 }
 
+f16vec4 unpack_bf16x4(uint pk0, uint pk1) {
+    return f16vec4(
+        uintBitsToFloat(pk0 << 16u), uintBitsToFloat(pk0 & 0xFFFF0000u),
+        uintBitsToFloat(pk1 << 16u), uintBitsToFloat(pk1 & 0xFFFF0000u));
+}
+
 void load_x_tile(uint tid, uint row0, uint seg_rows, uint x_col_off, uint x_stride, uint k0, bool x_bf16) {
-    const uint xr  = tid >> 1u;       // 0..127
-    const uint kp0 = (tid & 1u) * 8u; // 0 or 8 (16 scalar elements = 8 f16vec2s = two 128-bit loads!)
+    const uint xr    = tid >> 1u;       // 0..127
+    const uint kp4_0 = (tid & 1u) * 4u; // 0 or 4 (16 scalar elements = 4 f16vec4s = two 128-bit uvec4 loads!)
     if (xr < seg_rows) {
-        const uint elem_base = (row0 + xr) * x_stride + x_col_off + k0 + kp0 * 2u;
+        const uint elem_base = (row0 + xr) * x_stride + x_col_off + k0 + kp4_0 * 4u;
         if (x_bf16) {
-            const uint u_base = elem_base >> 1u;
-            for (uint u = 0u; u < 8u; ++u) {
-                const uint pk = x_u32[u_base + u];
-                s_x[kp0 + u][xr] = f16vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
-            }
+            const uint u4_base = elem_base >> 3u;
+            const uvec4 v0 = x_u4[u4_base + 0u];
+            const uvec4 v1 = x_u4[u4_base + 1u];
+            s_x[kp4_0 + 0u][xr] = unpack_bf16x4(v0.x, v0.y);
+            s_x[kp4_0 + 1u][xr] = unpack_bf16x4(v0.z, v0.w);
+            s_x[kp4_0 + 2u][xr] = unpack_bf16x4(v1.x, v1.y);
+            s_x[kp4_0 + 3u][xr] = unpack_bf16x4(v1.z, v1.w);
         } else {
-            for (uint u = 0u; u < 8u; ++u) {
-                s_x[kp0 + u][xr] = f16vec2(
-                    uintBitsToFloat(x_u32[elem_base + 2u * u + 0u]),
-                    uintBitsToFloat(x_u32[elem_base + 2u * u + 1u]));
+            const uint u4_base = elem_base >> 2u;
+            for (uint u = 0u; u < 4u; ++u) {
+                const uvec4 v = x_u4[u4_base + u];
+                s_x[kp4_0 + u][xr] = f16vec4(
+                    uintBitsToFloat(v.x), uintBitsToFloat(v.y),
+                    uintBitsToFloat(v.z), uintBitsToFloat(v.w));
             }
         }
     } else {
-        for (uint u = 0u; u < 8u; ++u) {
-            s_x[kp0 + u][xr] = f16vec2(0.0);
+        for (uint u = 0u; u < 4u; ++u) {
+            s_x[kp4_0 + u][xr] = f16vec4(0.0);
         }
     }
 }
 
 void load_w_tile(uint tid, uint w_row_idx, bool w_valid, uint k0) {
-    const uint wc  = tid >> 2u;       // 0..63
-    const uint kp0 = (tid & 3u) * 4u; // 0, 4, 8, 12 (8 scalar elements = 4 f16vec2s)
+    const uint wc    = tid >> 2u;       // 0..63
+    const uint kp4_0 = (tid & 3u) * 2u; // 0, 2, 4, 6 (8 scalar elements = 2 f16vec4s)
     if (!w_valid) {
-        for (uint u = 0u; u < 4u; ++u) {
-            s_w[kp0 + u][wc] = f16vec2(0.0);
-        }
+        s_w[kp4_0 + 0u][wc] = f16vec4(0.0);
+        s_w[kp4_0 + 1u][wc] = f16vec4(0.0);
         return;
     }
-    const uint elem_base = w_row_idx * pc.in_features + k0 + kp0 * 2u;
+    const uint elem_base = w_row_idx * pc.in_features + k0 + kp4_0 * 4u;
     if (pc.weight_dtype == 0u) {
-        const uint u_base = elem_base >> 2u;
-        for (uint u = 0u; u < 2u; ++u) {
-            const int wi = int(w_u32[u_base + u]);
-            s_w[kp0 + 2u * u + 0u][wc] = f16vec2(
-                float16_t(bitfieldExtract(wi, 0, 8)),
-                float16_t(bitfieldExtract(wi, 8, 8))) * float16_t(0.015625);
-            s_w[kp0 + 2u * u + 1u][wc] = f16vec2(
-                float16_t(bitfieldExtract(wi, 16, 8)),
-                float16_t(bitfieldExtract(wi, 24, 8))) * float16_t(0.015625);
-        }
+        const uvec2 wu = w_u2[elem_base >> 3u];
+        const int w0 = int(wu.x), w1 = int(wu.y);
+        s_w[kp4_0 + 0u][wc] = f16vec4(
+            float16_t(bitfieldExtract(w0,  0, 8)), float16_t(bitfieldExtract(w0,  8, 8)),
+            float16_t(bitfieldExtract(w0, 16, 8)), float16_t(bitfieldExtract(w0, 24, 8))) * float16_t(0.015625);
+        s_w[kp4_0 + 1u][wc] = f16vec4(
+            float16_t(bitfieldExtract(w1,  0, 8)), float16_t(bitfieldExtract(w1,  8, 8)),
+            float16_t(bitfieldExtract(w1, 16, 8)), float16_t(bitfieldExtract(w1, 24, 8))) * float16_t(0.015625);
     } else if (pc.weight_dtype == 2u) {
-        const uint u_base = elem_base >> 1u;
-        for (uint u = 0u; u < 4u; ++u) {
-            const uint pk = w_u32[u_base + u];
-            s_w[kp0 + u][wc] = f16vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
-        }
+        const uint u2_base = elem_base >> 2u;
+        const uvec2 p0 = w_u2[u2_base + 0u];
+        const uvec2 p1 = w_u2[u2_base + 1u];
+        s_w[kp4_0 + 0u][wc] = unpack_bf16x4(p0.x, p0.y);
+        s_w[kp4_0 + 1u][wc] = unpack_bf16x4(p1.x, p1.y);
     } else {
-        for (uint u = 0u; u < 4u; ++u) {
-            s_w[kp0 + u][wc] = f16vec2(
-                uintBitsToFloat(w_u32[elem_base + 2u * u + 0u]),
-                uintBitsToFloat(w_u32[elem_base + 2u * u + 1u]));
+        const uint u2_base = elem_base >> 1u;
+        for (uint u = 0u; u < 2u; ++u) {
+            const uvec2 p0 = w_u2[u2_base + 2u * u + 0u];
+            const uvec2 p1 = w_u2[u2_base + 2u * u + 1u];
+            s_w[kp4_0 + u][wc] = f16vec4(
+                uintBitsToFloat(p0.x), uintBitsToFloat(p0.y),
+                uintBitsToFloat(p1.x), uintBitsToFloat(p1.y));
         }
     }
 }
@@ -159,17 +169,17 @@ void run_tile_128x64(
 
         const uint wc0 = 2u * n_grp;
         const uint wc1 = wc0 + 32u;
-        for (uint kp = 0u; kp < 16u; ++kp) {
-            const f16vec2 wl0 = s_w[kp][wc0 + 0u];
-            const f16vec2 wh0 = s_w[kp][wc0 + 1u];
-            const f16vec2 wl1 = s_w[kp][wc1 + 0u];
-            const f16vec2 wh1 = s_w[kp][wc1 + 1u];
+        for (uint kp4 = 0u; kp4 < 8u; ++kp4) {
+            const f16vec4 wl0 = s_w[kp4][wc0 + 0u];
+            const f16vec4 wh0 = s_w[kp4][wc0 + 1u];
+            const f16vec4 wl1 = s_w[kp4][wc1 + 0u];
+            const f16vec4 wh1 = s_w[kp4][wc1 + 1u];
             for (uint r = 0u; r < 8u; ++r) {
-                const f16vec2 xv = s_x[kp][lane_m + r * 16u];
-                tl0[r] = fma(xv, wl0, tl0[r]);
-                th0[r] = fma(xv, wh0, th0[r]);
-                tl1[r] = fma(xv, wl1, tl1[r]);
-                th1[r] = fma(xv, wh1, th1[r]);
+                const f16vec4 xv = s_x[kp4][lane_m + r * 16u];
+                tl0[r] = fma(xv.xy, wl0.xy, fma(xv.zw, wl0.zw, tl0[r]));
+                th0[r] = fma(xv.xy, wh0.xy, fma(xv.zw, wh0.zw, th0[r]));
+                tl1[r] = fma(xv.xy, wl1.xy, fma(xv.zw, wl1.zw, tl1[r]));
+                th1[r] = fma(xv.xy, wh1.xy, fma(xv.zw, wh1.zw, th1[r]));
             }
         }
         for (uint r = 0u; r < 8u; ++r) {

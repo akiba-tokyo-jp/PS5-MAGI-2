@@ -76,7 +76,11 @@ int extract_json_int(const std::string & js, const char * key, int fallback) {
 }
 
 void try_load_role_json(ServerConfig & cfg) {
-    const char * dirs[2] = {"/data/magi2-runtime", "/app0/magi2-runtime"};
+    const char * dirs[3] = {
+        "/data/ai/ps5-magi-2/magi2-runtime",
+        "/data/magi2-runtime",
+        "/app0/magi2-runtime"
+    };
     for (const char * d : dirs) {
         std::string p = std::string(d) + "/runtime-role.json";
         int fd = ::open(p.c_str(), O_RDONLY);
@@ -385,7 +389,7 @@ void handle_http_client(
                 g_infer_mtx.unlock();
             }
         }
-        char json[1280];
+        char json[1792];
         const auto & hdr = engine.header();
         const auto & bud = engine.budget();
         const auto & vk  = engine.vulkan_info();
@@ -396,6 +400,7 @@ void handle_http_client(
             "  \"title_id\": \"PPSA99196\",\n"
             "  \"model_id\": \"sand-ai/MAGI-2\",\n"
             "  \"role\": \"%s\",\n"
+            "  \"runtime_dir\": \"%s\",\n"
             "  \"tp_degree\": %u,\n"
             "  \"tp_rank\": %u,\n"
             "  \"http_port\": %d,\n"
@@ -409,6 +414,12 @@ void handle_http_client(
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
+            "  \"moe_o_direct_layers\": %u,\n"
+            "  \"moe_first_direct_errno\": %d,\n"
+            "  \"moe_stripes_ready\": %s,\n"
+            "  \"moe_stripes_o_direct\": %s,\n"
+            "  \"moe_stripes_o_direct_count\": %u,\n"
+            "  \"stripe_build_progress\": %u,\n"
             "  \"active_step\": %u,\n"
             "  \"active_layer\": %u,\n"
             "  \"tail_last_compute_us\": %u,\n"
@@ -417,6 +428,7 @@ void handle_http_client(
             "}\n",
             engine.is_loaded() ? "ok" : "error",
             cfg.role.c_str(),
+            engine.runtime_dir().c_str(),
             static_cast<unsigned>(hdr.tp_degree ? hdr.tp_degree : 1u),
             static_cast<unsigned>(hdr.tp_rank),
             cfg.http_port,
@@ -430,12 +442,69 @@ void handle_http_client(
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
+            engine.moe_o_direct_layer_count(),
+            engine.moe_first_direct_errno(),
+            engine.has_moe_stripes() ? "true" : "false",
+            engine.moe_stripes_o_direct() ? "true" : "false",
+            engine.moe_stripes_o_direct_count(),
+            engine.stripe_build_progress(),
             g_active_step.load(std::memory_order_relaxed),
             g_active_layer.load(std::memory_order_relaxed),
             g_tail_last_compute_us.load(std::memory_order_relaxed),
             g_tail_steps_completed.load(std::memory_order_relaxed),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
+        ::close(client_fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/magi2/bench_nvme") {
+        std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
+        const double rd_mbs = engine.benchmark_nvme_read_mib_s(8u);
+        char json[384];
+        const int len = std::snprintf(
+            json, sizeof(json),
+            "{\n"
+            "  \"status\": \"%s\",\n"
+            "  \"moe_o_direct_layers\": %u,\n"
+            "  \"moe_first_direct_errno\": %d,\n"
+            "  \"cold_read_mib_per_s\": %.2f\n"
+            "}\n",
+            rd_mbs > 0.0 ? "ok" : "error",
+            engine.moe_o_direct_layer_count(),
+            engine.moe_first_direct_errno(),
+            rd_mbs);
+        send_http_response(client_fd, rd_mbs > 0.0 ? 200 : 500, rd_mbs > 0.0 ? "OK" : "Internal Server Error",
+                           "application/json", json, static_cast<std::size_t>(len > 0 ? len : 0));
+        ::close(client_fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/magi2/build_stripes") {
+        std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
+        double wr_mbs = 0.0, rd_mbs = 0.0;
+        const bool ok = engine.build_and_activate_stripes(&wr_mbs, &rd_mbs);
+        char json[512];
+        const int len = std::snprintf(
+            json, sizeof(json),
+            "{\n"
+            "  \"status\": \"%s\",\n"
+            "  \"moe_stripes_ready\": %s,\n"
+            "  \"moe_stripes_o_direct\": %s,\n"
+            "  \"o_direct_stripes\": %u,\n"
+            "  \"write_mib_per_s\": %.2f,\n"
+            "  \"cold_read_mib_per_s\": %.2f,\n"
+            "  \"last_error\": \"%s\"\n"
+            "}\n",
+            ok ? "ok" : "error",
+            engine.has_moe_stripes() ? "true" : "false",
+            engine.moe_stripes_o_direct() ? "true" : "false",
+            engine.moe_stripes_o_direct_count(),
+            wr_mbs,
+            rd_mbs,
+            engine.last_error());
+        send_http_response(client_fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                           "application/json", json, static_cast<std::size_t>(len > 0 ? len : 0));
         ::close(client_fd);
         return;
     }

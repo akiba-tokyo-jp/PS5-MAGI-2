@@ -1292,9 +1292,9 @@ class TestPS5Magi2Suite(unittest.TestCase):
             server_bin = Path(host_rec["binary"])
             lib = converter.compile_quantizer_lib(build_dir)
 
-            # Global config: Hq=4, Hkv=2, D=128, C=512, F=512, mid=2048 (Hm=8, d_head=256), f_shr=512, f_mod=512
-            # => Each TP=2 rank gets Hq=2, Hkv=1, Qsz=256, F=256, mid=1024 (Hm=4, d_head=256), f_shr=256, f_mod=256
-            #    exercising v5 Heads 0..1 Tr1-AG overlap + Head 2 Full-T + Head 3 Tr2-RS split overlap!
+            # Global config: Hq=4, Hkv=2, D=128, C=512, F=512, mid=4096 (Hm=16, d_head=256), f_shr=512, f_mod=512
+            # => Each TP=2 rank gets Hq=2, Hkv=1, Qsz=256, F=256, mid=2048 (Hm=8, d_head=256), f_shr=256, f_mod=256
+            #    exercising v6 8-way StripedMoeStore + 3-ring continuous prefetch + 3+2+3 (6/8 head) SP+TP overlap!
             cfg = {
                 "num_layers": 4,
                 "hidden_size": 512,
@@ -1309,11 +1309,11 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 "mhc_config": {"num_stream": 4},
                 "moe_config": {
                     "moe_layers": [1, 2],
-                    "num_heads": 8,
+                    "num_heads": 16,
                     "num_experts": 3,
                     "top_k": 2,
                     "route_scale": 5.16,
-                    "split_merge_intermediate_size": 2048,
+                    "split_merge_intermediate_size": 4096,
                     "expert_intermediate_size": 256,
                     "shared_expert_intermediate_size": 512,
                     "modality_specific_expert_intermediate_size": 512,
@@ -1412,27 +1412,27 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     add_tp_tensor(f"{pfx}mlp.down_proj.weight", rmat(nmod * C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
                 else:
                     add_tp_tensor(f"{pfx}mlp.pre_norm.weight", [1.0 + v for v in rvec(3 * C, 0.1)], converter.MAGI2_DTYPE_F32, 3)
-                    add_tp_tensor(f"{pfx}mlp.split_linear.weight", rmat(2048, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
-                    add_tp_tensor(f"{pfx}mlp.merge_linear.weight", rmat(C, 2048, 0.06), converter.MAGI2_DTYPE_W4_INT8)
-                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.weight", rmat(24, 256, 0.1), converter.MAGI2_DTYPE_F32)
-                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.expert_bias", [0.45 * (i % 3) for i in range(24)], converter.MAGI2_DTYPE_F32)
+                    add_tp_tensor(f"{pfx}mlp.split_linear.weight", rmat(4096, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp_tensor(f"{pfx}mlp.merge_linear.weight", rmat(C, 4096, 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.weight", rmat(48, 256, 0.1), converter.MAGI2_DTYPE_F32)
+                    add_tp_tensor(f"{pfx}mlp.moe_mlp.router.expert_bias", [0.45 * (i % 3) for i in range(48)], converter.MAGI2_DTYPE_F32)
                     add_tp_tensor(f"{pfx}mlp.shared_gate_up_proj.weight", rmat(1024, C, 0.06), converter.MAGI2_DTYPE_W4_INT8)
                     add_tp_tensor(f"{pfx}mlp.shared_down_proj.weight", rmat(C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8)
                     add_tp_tensor(f"{pfx}mlp.modality_gate_up_proj.weight", rmat(3 * 1024, C, 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
                     add_tp_tensor(f"{pfx}mlp.modality_down_proj.weight", rmat(3 * C, 512, 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
 
-                    # Pack 12 experts (Heads 0..3) on TP0 and 12 experts (Heads 4..7) on TP1!
+                    # Pack 24 experts (Heads 0..7) on TP0 and 24 experts (Heads 8..15) on TP1!
                     gu_b = 512 * (((256 * 3) // 8) + (256 // 16) + 4)
                     dn_b = 256 * (((256 * 3) // 8) + (256 // 16) + 4)
                     stride = (gu_b + dn_b + 4095) & ~4095
                     base_off = 8192
-                    mhdr = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 4, 3, 12, 256, 256, gu_b, dn_b, stride, base_off, base_off + 12 * stride)
+                    mhdr = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 8, 3, 24, 256, 256, gu_b, dn_b, stride, base_off, base_off + 24 * stride)
                     mhdr += b"\x00" * (4096 - len(mhdr))
                     all_deq_gu, all_deq_dn = [], []
                     for rdir in (head_dir, tail_dir):
                         recs = []
                         cb_gu = cb_dn = b""
-                        for _ in range(12):
+                        for _ in range(24):
                             gp, gdq = quant_and_deq_t(torch.tensor(rmat(512, 256, 0.06), dtype=torch.float32), converter.MAGI2_DTYPE_W3A8)
                             dp, ddq = quant_and_deq_t(torch.tensor(rmat(256, 256, 0.06), dtype=torch.float32), converter.MAGI2_DTYPE_W3A8)
                             cb_gu, cb_dn = gp[:32], dp[:32]
@@ -1479,10 +1479,46 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 if not hlth["vulkan_initialized"]:
                     self.skipTest("No runtime Vulkan ICD available in test environment")
 
+                # First verify Zero-Rewrite 16 KiB-aligned QD=8 O_DIRECT Lead-Offset DMA (+8192 B VkBuffer offset) on existing .mg2moe!
+                for port_i in (hh, th):
+                    breq = urllib.request.Request(f"http://127.0.0.1:{port_i}/v1/magi2/bench_nvme", data=b"", method="POST")
+                    with urllib.request.urlopen(breq, timeout=20) as bresp:
+                        bres = json.loads(bresp.read().decode("utf-8"))
+                    self.assertEqual(bres["status"], "ok", f"bench_nvme failed on port {port_i}: {bres}")
+                    self.assertGreater(bres["cold_read_mib_per_s"], 0.0)
+                shdr0 = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, converter.MAGI2_DTYPE_Q8_0, 207, 0)
+                req0_body = b"".join(
+                    [
+                        shdr0,
+                        struct.pack(f"<{total * 64}f", *[v for r in x_seq for v in r]),
+                        struct.pack(f"<{n_txt * 256}f", *[v for r in text_rows for v in r]),
+                        struct.pack(f"<{total * 10}f", *[v for r in coords_seq for v in r]),
+                        struct.pack(f"<{total}i", *mod_seq),
+                        struct.pack(f"<{total * 64}f", *[v for r in time_seq for v in r]),
+                    ]
+                )
+                req0 = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_step", data=req0_body, method="POST", headers={"Content-Type": "application/octet-stream"})
+                with urllib.request.urlopen(req0, timeout=20) as resp0:
+                    got0_vel = list(struct.unpack(f"<{total * 16}f", resp0.read()))
+                cos0 = _cosine_similarity(ref_vel, got0_vel)
+                self.assertGreater(cos0, 0.9995, f"TP2_Q8_ZERO_REWRITE_16K_DIRECT parity failed: cos={cos0:.6f}")
+
+                # Also build and activate 8-way 16 KiB-aligned MG2STRP1 MoE stripe files on both TP0 and TP1!
+                for port_i in (hh, th):
+                    sreq = urllib.request.Request(f"http://127.0.0.1:{port_i}/v1/magi2/build_stripes", data=b"", method="POST")
+                    with urllib.request.urlopen(sreq, timeout=20) as sresp:
+                        sres = json.loads(sresp.read().decode("utf-8"))
+                    self.assertEqual(sres["status"], "ok", f"build_stripes failed on port {port_i}: {sres}")
+                    self.assertTrue(sres["moe_stripes_ready"])
+                    self.assertGreater(sres["cold_read_mib_per_s"], 0.0)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port_i}/health", timeout=5) as hresp:
+                        hpost = json.loads(hresp.read().decode("utf-8"))
+                    self.assertTrue(hpost["moe_stripes_ready"])
+
                 for w_dt, label, min_cos in (
-                    (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS", 0.9996),
-                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V5", 0.9995),
-                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V5", 0.9600),
+                    (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS_V6", 0.9996),
+                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V6", 0.9995),
+                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V6", 0.9600),
                 ):
                     shdr = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, w_dt, 208, 0)
                     req_body = b"".join(
