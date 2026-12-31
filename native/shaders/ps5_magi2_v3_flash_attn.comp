@@ -53,12 +53,13 @@ f16vec4 upk4(uint a, uint b) { return f16vec4(unpackHalf2x16(a), unpackHalf2x16(
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
+    const uint pm = pc.pass_mode & 0xFFu;
     const uint row_off = pc.pass_mode >> 8u;
     const uint num_mod = pc.num_modality & 0xFFu;
     const uint rh_raw = (pc.num_modality >> 8u) & 0xFFu;
     const uint rope_half = (rh_raw > 0u) ? rh_raw : 64u;
 
-    if ((pc.pass_mode & 0xFFu) == 0u) {
+    if (pm == 0u) {
         const uint sorted_row = row_off + gl_WorkGroupID.x;
         const uint sub = tid >> 6u, lane = tid & 63u;
         const uint total_slots = pc.num_heads_q + 2u * pc.num_heads_kv;
@@ -160,11 +161,33 @@ void main() {
     vec4 acc[8];
     for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
 
-    const bool use_spark = ((pc.num_modality & 0x10000u) != 0u);
-    const uint spk_base  = use_spark ? ((gl_WorkGroupID.x * pc.num_heads_kv + kv_head) * 512u) : 0u;
-    const uint num_tiles = use_spark ? qkv_u32[spk_base] : ((pc.seq_valid + 31u) >> 5u);
+    const uint part_u32_0 = ((pc.seq_total * pc.num_heads_q * 64u) + 63u) & ~63u;
+    const uint lane16 = tid & 15u;
+    if (pm == 3u) {
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint qi = qi_base + r, ql = qi / gqa, sr = seq_row0 + ql;
+            if (sr >= pc.seq_valid || sr >= pc.seq_total) continue;
+            const uint q_head = qh0 + (qi - ql * gqa);
+            const uint pb = part_u32_0 + ((sr - row_off) * pc.num_heads_q + q_head) * 130u;
+            const uint ab = pb + lane16 * 8u;
+            acc[r * 2u + 0u] = vec4(uintBitsToFloat(out_u32[ab + 0u]), uintBitsToFloat(out_u32[ab + 1u]),
+                                    uintBitsToFloat(out_u32[ab + 2u]), uintBitsToFloat(out_u32[ab + 3u]));
+            acc[r * 2u + 1u] = vec4(uintBitsToFloat(out_u32[ab + 4u]), uintBitsToFloat(out_u32[ab + 5u]),
+                                    uintBitsToFloat(out_u32[ab + 6u]), uintBitsToFloat(out_u32[ab + 7u]));
+            m_i[r] = uintBitsToFloat(out_u32[pb + 128u]);
+            l_i[r] = uintBitsToFloat(out_u32[pb + 129u]);
+        }
+    }
 
-    for (uint ti = 0u; ti < num_tiles; ++ti) {
+    const bool use_spark  = ((pc.num_modality & 0x10000u) != 0u);
+    const bool scan_hi    = ((pc.num_modality & 0x20000u) != 0u);
+    const uint split_tile = (pc.num_modality >> 18u) * 2u;
+    const uint spk_base   = use_spark ? ((gl_WorkGroupID.x * pc.num_heads_kv + kv_head) * 512u) : 0u;
+    const uint tot_tiles  = use_spark ? qkv_u32[spk_base] : ((pc.seq_valid + 31u) >> 5u);
+    const uint ti_start   = (!use_spark && pm >= 2u && scan_hi) ? min(split_tile, tot_tiles) : 0u;
+    const uint num_tiles  = (!use_spark && pm >= 2u && !scan_hi) ? min(split_tile, tot_tiles) : tot_tiles;
+
+    for (uint ti = ti_start; ti < num_tiles; ++ti) {
         const uint kv0 = use_spark ? (qkv_u32[spk_base + 1u + (ti >> 1u)] * 64u + (ti & 1u) * 32u) : (ti * 32u);
         if (kv0 >= pc.seq_valid) continue;
         const uint cnt = min(32u, pc.seq_valid - kv0);
@@ -266,6 +289,23 @@ void main() {
         const uint qi = qi_base + r, ql = qi / gqa, sr = seq_row0 + ql;
         if (sr >= pc.seq_valid || sr >= pc.seq_total) continue;
         const uint q_head = qh0 + (qi - ql * gqa);
+        if (pm == 2u) {
+            const uint pb = part_u32_0 + ((sr - row_off) * pc.num_heads_q + q_head) * 130u;
+            const uint ab = pb + lane16 * 8u;
+            out_u32[ab + 0u] = floatBitsToUint(acc[r * 2u + 0u].x);
+            out_u32[ab + 1u] = floatBitsToUint(acc[r * 2u + 0u].y);
+            out_u32[ab + 2u] = floatBitsToUint(acc[r * 2u + 0u].z);
+            out_u32[ab + 3u] = floatBitsToUint(acc[r * 2u + 0u].w);
+            out_u32[ab + 4u] = floatBitsToUint(acc[r * 2u + 1u].x);
+            out_u32[ab + 5u] = floatBitsToUint(acc[r * 2u + 1u].y);
+            out_u32[ab + 6u] = floatBitsToUint(acc[r * 2u + 1u].z);
+            out_u32[ab + 7u] = floatBitsToUint(acc[r * 2u + 1u].w);
+            if (lane16 == 0u) {
+                out_u32[pb + 128u] = floatBitsToUint(m_i[r]);
+                out_u32[pb + 129u] = floatBitsToUint(l_i[r]);
+            }
+            continue;
+        }
         const uint sorted_row = uint(inv_perm[sr]);
         const float inv_l = (l_i[r] > 0.0) ? (1.0 / l_i[r]) : 0.0;
         const float lse = m_i[r] + log(max(l_i[r], 1.0e-30));

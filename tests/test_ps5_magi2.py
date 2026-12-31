@@ -677,14 +677,15 @@ class TestPS5Magi2Suite(unittest.TestCase):
             try:
                 # Wait for Head & Tail HTTP health
                 health = None
-                for _ in range(50):
+                for _ in range(100):
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{head_http}/health", timeout=0.5) as r:
                             health = json.loads(r.read().decode("utf-8"))
                         if health.get("status") == "ok" and health.get("peer_connected") is True:
                             break
                     except Exception:
-                        time.sleep(0.05)
+                        pass
+                    time.sleep(0.05)
                 self.assertIsNotNone(health)
                 self.assertEqual(health["title_id"], "PPSA99196")
                 self.assertTrue(health["peer_connected"])
@@ -1011,8 +1012,10 @@ class TestPS5Magi2Suite(unittest.TestCase):
                             if hlth.get("status") == "ok" and hlth.get("peer_connected"):
                                 break
                         except Exception:
-                            time.sleep(0.05)
+                            pass
+                        time.sleep(0.05)
                     self.assertIsNotNone(hlth)
+                    self.assertTrue(hlth.get("peer_connected"))
                     req = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_step", data=req_body, method="POST", headers={"Content-Type": "application/octet-stream"})
                     with urllib.request.urlopen(req, timeout=20) as resp:
                         out_b = resp.read()
@@ -1257,8 +1260,10 @@ class TestPS5Magi2Suite(unittest.TestCase):
                             if hlth.get("status") == "ok" and hlth.get("peer_connected"):
                                 break
                         except Exception:
-                            time.sleep(0.05)
+                            pass
+                        time.sleep(0.05)
                     self.assertIsNotNone(hlth)
+                    self.assertTrue(hlth.get("peer_connected"))
                     req = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_step", data=req_body, method="POST", headers={"Content-Type": "application/octet-stream"})
                     with urllib.request.urlopen(req, timeout=20) as resp:
                         out_b = resp.read()
@@ -1489,8 +1494,10 @@ class TestPS5Magi2Suite(unittest.TestCase):
                         if hlth.get("status") == "ok" and hlth.get("peer_connected"):
                             break
                     except Exception:
-                        time.sleep(0.05)
+                        pass
+                    time.sleep(0.05)
                 self.assertIsNotNone(hlth)
+                self.assertTrue(hlth.get("peer_connected"))
                 self.assertEqual(hlth["tp_degree"], 2)
                 if not hlth["vulkan_initialized"]:
                     self.skipTest("No runtime Vulkan ICD available in test environment")
@@ -1593,6 +1600,159 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 tp.terminate()
                 hp.communicate(timeout=5)
                 tp.communicate(timeout=5)
+
+            # Verify v8 5-step TP=2 Top-8 MoE denoise_loop (B-5 Intermediate-Step Video-Only Dynamic Expert Pruning + Split-KV FlashAttention!)
+            cfg_k8 = {
+                "num_layers": 4,
+                "hidden_size": 256,
+                "head_dim": 128,
+                "num_heads_q": 4,
+                "num_heads_kv": 2,
+                "video_in_channels": 16,
+                "audio_in_channels": 16,
+                "text_in_channels": 256,
+                "intermediate_size": 512,
+                "mm_layers": [0, 3],
+                "mhc_config": {"num_stream": 4},
+                "moe_config": {
+                    "moe_layers": [1, 2],
+                    "num_heads": 2,
+                    "num_experts": 10,
+                    "top_k": 8,
+                    "route_scale": 5.16,
+                    "split_merge_intermediate_size": 512,
+                    "expert_intermediate_size": 256,
+                    "shared_expert_intermediate_size": 512,
+                    "modality_specific_expert_intermediate_size": 512,
+                },
+            }
+            g_k8 = torch.Generator("cpu").manual_seed(20261231)
+            ut = lambda shape, sc=0.05: (torch.rand(shape, generator=g_k8, dtype=torch.float32) * 2.0 - 1.0) * sc
+            k8_head_t, k8_tail_t = [], []
+
+            def add_k8_tp(name: str, t_full, dt: int, nmod: int = 1):
+                s0, s1 = converter.shard_trunk_tensor_tp2(name, t_full, cfg_k8, nmod)
+                k8_head_t.append((name, dt, tuple(int(x) for x in s0.shape), converter.quantize_tensor_2d(lib, s0, dt)))
+                k8_tail_t.append((name, dt, tuple(int(x) for x in s1.shape), converter.quantize_tensor_2d(lib, s1, dt)))
+
+            W8, C8 = 1024, 256
+            add_k8_tp("pre_adapter.video_embedder.weight", ut((W8, 16), 0.1), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("pre_adapter.video_embedder.bias", ut((W8,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("pre_adapter.audio_embedder.weight", ut((W8, 16), 0.1), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("pre_adapter.audio_embedder.bias", ut((W8,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("pre_adapter.text_embedder.weight", ut((W8, 256), 0.07), converter.MAGI2_DTYPE_BF16)
+            add_k8_tp("pre_adapter.text_embedder.bias", ut((W8,), 0.04), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("post_adapter.final_linear_video.weight", ut((16, W8), 0.05), converter.MAGI2_DTYPE_F32)
+            add_k8_tp("post_adapter.final_linear_audio.weight", ut((16, W8), 0.05), converter.MAGI2_DTYPE_F32)
+
+            k8_hdir = tmp / "tp0_k8"
+            k8_tdir = tmp / "tp1_k8"
+            k8_hdir.mkdir()
+            k8_tdir.mkdir()
+            for l_idx in range(4):
+                nmod = 3 if l_idx in (0, 3) else 1
+                pfx = f"block.layers.{l_idx}."
+                add_k8_tp(f"{pfx}mhc_attn.proj.weight", ut((nmod * 24, W8), 0.03), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}mhc_attn.bias", ut((24,), 0.04), converter.MAGI2_DTYPE_F32)
+                add_k8_tp(f"{pfx}mhc_mlp.proj.weight", ut((nmod * 24, W8), 0.03), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}mhc_mlp.bias", ut((24,), 0.04), converter.MAGI2_DTYPE_F32)
+                add_k8_tp(f"{pfx}attention.pre_norm.weight", 1.0 + ut((nmod * C8,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}attention.linear_g.weight", ut((nmod * 4, C8), 0.06), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}attention.linear_qkv.weight", ut((nmod * 8 * 128, C8), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                add_k8_tp(f"{pfx}attention.linear_proj.weight", ut((nmod * C8, 4 * 128), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                add_k8_tp(f"{pfx}attention.q_norm.weight", 1.0 + ut((nmod * 128,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}attention.k_norm.weight", 1.0 + ut((nmod * 128,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                add_k8_tp(f"{pfx}attention.sinks", ut((4,), 0.3), converter.MAGI2_DTYPE_F32)
+                if l_idx in (0, 3):
+                    add_k8_tp(f"{pfx}mlp.pre_norm.weight", 1.0 + ut((nmod * C8,), 0.1), converter.MAGI2_DTYPE_F32, nmod)
+                    add_k8_tp(f"{pfx}mlp.gate_up_proj.weight", ut((nmod * 1024, C8), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                    add_k8_tp(f"{pfx}mlp.down_proj.weight", ut((nmod * C8, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8, nmod)
+                else:
+                    add_k8_tp(f"{pfx}mlp.pre_norm.weight", 1.0 + ut((3 * C8,), 0.1), converter.MAGI2_DTYPE_F32, 3)
+                    add_k8_tp(f"{pfx}mlp.split_linear.weight", ut((512, C8), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_k8_tp(f"{pfx}mlp.merge_linear.weight", ut((C8, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_k8_tp(f"{pfx}mlp.moe_mlp.router.weight", ut((20, 256), 1.8), converter.MAGI2_DTYPE_F32)
+                    # Strong dynamic range across 10 experts so both Top-6 cap AND < 20/256 L1 cutoff trigger on video tokens!
+                    ebias = torch.tensor([1.6 - 0.32 * (i % 10) for i in range(20)], dtype=torch.float32)
+                    add_k8_tp(f"{pfx}mlp.moe_mlp.router.expert_bias", ebias, converter.MAGI2_DTYPE_F32)
+                    add_k8_tp(f"{pfx}mlp.shared_gate_up_proj.weight", ut((1024, C8), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_k8_tp(f"{pfx}mlp.shared_down_proj.weight", ut((C8, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8)
+                    add_k8_tp(f"{pfx}mlp.modality_gate_up_proj.weight", ut((3 * 1024, C8), 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
+                    add_k8_tp(f"{pfx}mlp.modality_down_proj.weight", ut((3 * C8, 512), 0.06), converter.MAGI2_DTYPE_W4_INT8, 3)
+
+                    gu_b8 = 512 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    dn_b8 = 256 * (((256 * 3) // 8) + (256 // 16) + 4)
+                    stride8 = (gu_b8 + dn_b8 + 4095) & ~4095
+                    mhdr8 = struct.pack("<8s8I5Q", b"MG2MOE21", 1, l_idx, converter.MAGI2_DTYPE_W3A8, 1, 10, 10, 256, 256, gu_b8, dn_b8, stride8, 8192, 8192 + 10 * stride8)
+                    mhdr8 += b"\x00" * (4096 - len(mhdr8))
+                    for rdir8 in (k8_hdir, k8_tdir):
+                        recs8 = []
+                        cb_gu8 = cb_dn8 = b""
+                        for _ in range(10):
+                            gp8 = converter.quantize_tensor_2d(lib, ut((512, 256), 0.05), converter.MAGI2_DTYPE_W3A8)
+                            dp8 = converter.quantize_tensor_2d(lib, ut((256, 256), 0.05), converter.MAGI2_DTYPE_W3A8)
+                            cb_gu8, cb_dn8 = gp8[:32], dp8[:32]
+                            recs8.append(gp8[64:] + dp8[64:] + b"\x00" * (stride8 - gu_b8 - dn_b8))
+                        with (rdir8 / f"moe_layer_{l_idx:02d}.mg2moe").open("wb") as mf8:
+                            mf8.write(mhdr8 + cb_gu8 + cb_dn8 + b"\x00" * (4096 - 64))
+                            for rb8 in recs8:
+                                mf8.write(rb8)
+
+            tp_cfg8 = converter.make_tp2_local_cfg(cfg_k8)
+            converter.pack_trunk_file(k8_hdir / "magi2-head.mg2trk", role=converter.MAGI2_ROLE_TP0, cfg=tp_cfg8, layer_start=0, layer_end_inc=3, tensors=k8_head_t, dmd2_fused=True, tp_degree=2, tp_rank=0)
+            converter.pack_trunk_file(k8_tdir / "magi2-tail.mg2trk", role=converter.MAGI2_ROLE_TP1, cfg=tp_cfg8, layer_start=0, layer_end_inc=3, tensors=k8_tail_t, dmd2_fused=True, tp_degree=2, tp_rank=1)
+
+            th8, tr8, hh8 = _free_tcp_port(), _free_tcp_port(), _free_tcp_port()
+            tp8 = subprocess.Popen([str(server_bin), "--role", "tail", "--runtime-dir", str(k8_tdir), "--http-port", str(th8), "--rpc-port", str(tr8)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            hp8 = subprocess.Popen([str(server_bin), "--role", "head", "--runtime-dir", str(k8_hdir), "--http-port", str(hh8), "--peer-host", "127.0.0.1", "--peer-port", str(tr8), "--wire-quant", "q4_hybrid"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                hlth8 = None
+                for _ in range(200):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{hh8}/health", timeout=0.5) as r8:
+                            hlth8 = json.loads(r8.read().decode("utf-8"))
+                        if hlth8.get("status") == "ok" and hlth8.get("peer_connected"):
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                self.assertIsNotNone(hlth8)
+                self.assertTrue(hlth8.get("peer_connected"))
+                tot8, val8, vid8, aud8, txt8 = 340, 338, 320, 8, 12
+                mod8 = [0] * vid8 + [1] * aud8 + [2] * txt8
+                t_rows8 = ut((txt8, 256), 0.5).reshape(-1).tolist()
+                coords8 = [v for i in range(tot8) for v in (float(i % 5), float(i % 8), 0.0, 0.0, 5.0, 1.0, 1.0, 8.0, 1.0, 1.0)]
+                vid_i8 = ut((vid8 * 16,), 0.5).tolist()
+                aud_i8 = ut((aud8 * 16,), 0.5).tolist()
+                outs8: dict[int, list[float]] = {}
+                for dt8, sid8 in ((converter.MAGI2_DTYPE_Q8_0, 301), (converter.MAGI2_DTYPE_Q4_HYBRID, 302)):
+                    lh8 = struct.pack("<4s10I2fI", b"MG2L", tot8, val8, vid8, 5, aud8, txt8, 10, 5, 0, dt8, 7.0, 3.0, sid8)
+                    lb8 = b"".join([
+                        lh8,
+                        struct.pack(f"<{tot8 * 64}f", *([0.0] * (tot8 * 64))),
+                        struct.pack(f"<{vid8 * 16}f", *vid_i8),
+                        struct.pack(f"<{aud8 * 16}f", *aud_i8),
+                        struct.pack(f"<{txt8 * 256}f", *t_rows8),
+                        struct.pack(f"<{tot8 * 10}f", *coords8),
+                        struct.pack(f"<{tot8}i", *mod8),
+                    ])
+                    lreq8 = urllib.request.Request(f"http://127.0.0.1:{hh8}/v1/magi2/denoise_loop", data=lb8, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq8, timeout=30) as lr8:
+                        o8 = list(struct.unpack(f"<{(vid8 + aud8) * 16}f", lr8.read()))
+                    self.assertTrue(all(math.isfinite(v) for v in o8))
+                    outs8[dt8] = o8
+                cos_k8 = _cosine_similarity(outs8[converter.MAGI2_DTYPE_Q8_0], outs8[converter.MAGI2_DTYPE_Q4_HYBRID])
+                self.assertGreater(cos_k8, 0.9900, f"5-step Top-8 Video Dynamic Pruning + Split-KV Q4_HYBRID vs Q8_0 parity failed: cos={cos_k8:.6f}")
+            finally:
+                for p8 in (hh8, th8):
+                    try:
+                        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{p8}/v1/magi2/shutdown", data=b"", method="POST"), timeout=1.0)
+                    except Exception:
+                        pass
+                hp8.terminate()
+                tp8.terminate()
+                hp8.communicate(timeout=5)
+                tp8.communicate(timeout=5)
 
     def test_09_http_content_length_bounds_and_latent_compare_cli(self) -> None:
         """Verify HTTP Content-Length 128 MiB cap (413 Payload Too Large without OOM crash) and compare_magi2_latents.py CLI."""

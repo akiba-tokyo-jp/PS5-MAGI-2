@@ -245,9 +245,9 @@ void main() {
         return;
     }
 
-    // op_mode 4: Spark 64-Token Key Centroid Pooler (gl_WorkGroupID.x = vblk, gl_WorkGroupID.y = kv_head)
+    // op_mode 4: Spark 64-Token Key Centroid Pooler (gl_WorkGroupID.x = rel_vblk, gl_WorkGroupID.y = kv_head, pc.param_a = vblk_off)
     if (pc.op_mode == 4u) {
-        const uint vblk = gl_WorkGroupID.x;
+        const uint vblk = pc.param_a + gl_WorkGroupID.x;
         const uint kvh  = gl_WorkGroupID.y;
         const uint n_vblks = pc.dim >> 6u;
         const uint hkv     = pc.param_b;
@@ -293,18 +293,26 @@ void main() {
         const uint total_blks = (pc.count + 63u) >> 6u;
         const uint n_vblks    = pc.dim >> 6u;
         const uint out_base   = (q_wg * hkv + kvh) * 512u;
+        const uint split_mode = (pc.param_e >> 1u) & 3u;
+        const uint split_blk  = pc.param_e >> 4u;
+        const uint blk_lo     = (split_mode == 2u) ? min(split_blk, total_blks) : 0u;
+        const uint blk_hi     = (split_mode == 1u) ? min(split_blk, total_blks) : total_blks;
+        const uint v_b0       = min(blk_lo, n_vblks);
+        const uint v_b1       = min(blk_hi, n_vblks);
+        const uint v_span     = v_b1 - v_b0;
 
-        // Audio/Text queries (including boundary tiles straddling video->audio) or short sequences: keep 100% of blocks exact
-        if ((seq_row0 + bm_q) > pc.dim || n_vblks <= keep_vblks || total_blks > 510u) {
-            if (tid == 0u) dst_a[out_base] = total_blks * 2u;
-            for (uint b = tid; b < total_blks; b += 256u) {
-                dst_a[out_base + 1u + b] = b;
+        // Audio/Text queries (including boundary tiles straddling video->audio) or short sequences: keep 100% of blocks in active KV half exact
+        if ((seq_row0 + bm_q) > pc.dim || v_span <= keep_vblks || total_blks > 510u) {
+            const uint fcnt = blk_hi - blk_lo;
+            if (tid == 0u) dst_a[out_base] = fcnt * 2u;
+            for (uint i = tid; i < fcnt; i += 256u) {
+                dst_a[out_base + 1u + i] = blk_lo + i;
             }
             return;
         }
 
         // 1. Live Output-Gate-Weighted Mean Query across the 32 GQA Q-rows of this query tile (HEART / gate_budget)
-        const bool has_gates = (pc.param_e != 0u);
+        const bool has_gates = (pc.param_e & 1u) != 0u;
         if (tid < 64u) {
             vec2 qsum = vec2(0.0);
             float qcnt = 0.0;
@@ -328,10 +336,9 @@ void main() {
         }
         barrier();
 
-        // Cache mean query in registers? No, read 64 packed u32s from s_keep[0..63] while scoring each video block `b`
         vec2 qm0 = vec2(0.0);
         const int q_blk = int(seq_row0 >> 6u);
-        for (uint b = tid; b < n_vblks; b += 256u) {
+        for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
             float sc = 1.0e20;
             if (abs(int(b) - q_blk) > 2) {
                 sc = 0.0;
@@ -345,10 +352,10 @@ void main() {
         }
         barrier();
 
-        for (uint b = tid; b < n_vblks; b += 256u) {
+        for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
             const float my_s = s_sum[b];
             uint rnk = 0u;
-            for (uint j = 0u; j < n_vblks; ++j) {
+            for (uint j = v_b0; j < v_b1; ++j) {
                 const float js = s_sum[j];
                 if (js > my_s || (js == my_s && j < b)) ++rnk;
             }
@@ -358,14 +365,14 @@ void main() {
 
         if (tid == 0u) {
             uint wr = 0u;
-            for (uint b = 0u; b < n_vblks; ++b) {
+            for (uint b = v_b0; b < v_b1; ++b) {
                 if (s_keep[64u + b] != 0u) {
                     dst_a[out_base + 1u + wr] = b;
                     ++wr;
                 }
             }
-            // Unconditionally append all remaining blocks (boundary video tail + 100% of Audio & Text keys!)
-            for (uint b = n_vblks; b < total_blks; ++b) {
+            // Unconditionally append all non-pure-video blocks belonging to this KV half (boundary video tail + 100% of Audio & Text keys!)
+            for (uint b = max(n_vblks, blk_lo); b < blk_hi; ++b) {
                 dst_a[out_base + 1u + wr] = b;
                 ++wr;
             }

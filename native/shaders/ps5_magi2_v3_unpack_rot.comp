@@ -224,6 +224,7 @@ void main() {
             const uint sb = s * top_k;
             for (uint k = 0u; k < top_k; ++k) {
                 const uint slot = src_b[sb + k];
+                if (slot == 0xFFFFFFFFu) break;
                 const float pr  = dst_b[slot];
                 const uint b4   = slot * pairs_per_row + p0;
                 const uint w0 = src_a[b4 + 0u], w1 = src_a[b4 + 1u];
@@ -252,6 +253,7 @@ void main() {
         if (slot_bf16) {
             for (uint k = 0u; k < top_k; ++k) {
                 const uint slot = src_b[sb + k];
+                if (slot == 0xFFFFFFFFu) break;
                 const float pr  = dst_b[slot];
                 const uint pk   = src_a[slot * pairs_per_row + p];
                 sum0 += uintBitsToFloat(pk << 16u) * pr;
@@ -280,12 +282,14 @@ void main() {
         return;
     }
 
-    // op_mode 6: Zero-LDS Wave64 subgroupShuffleXor GPU Router Top-K (16 lanes per (token, head) pair)
+    // op_mode 6: Zero-LDS Wave64 subgroupShuffleXor GPU Router Top-K + Optional Video Dynamic Expert Pruning (B-5)
     if (pc.op_mode == 6u) {
         const uint T = pc.rows_or_tokens;
         const uint E = pc.cols_or_dim;
         const uint H = pc.param_a;
-        const uint K = pc.param_b;
+        const uint K = pc.param_b & 0xFFu;
+        const uint k_vid_cap = (pc.param_b >> 8u) & 0xFFu;
+        const float rel_thr  = float((pc.param_b >> 16u) & 0xFFu) * (1.0 / 256.0);
         const uint pair_id = gid >> 4u;
         if (pair_id >= T * H) return;
 
@@ -295,13 +299,16 @@ void main() {
         const uint h = pair_id - s * H;
         const uint row_off = s * (H * E) + h * E;
         const uint bias_off = h * E;
+        const bool vid_prune = (k_vid_cap > 0u && k_vid_cap < K && mod_sorted[s] == 0);
+        const uint eff_cap   = vid_prune ? k_vid_cap : K;
 
         uint used_mask = 0u;
-        uint chosen_e = 0u;
+        uint chosen_e = 0xFFFFFFFFu;
         float chosen_r = 0.0;
         float l1 = 0.0;
+        uint kept_k = 0u;
 
-        for (uint k = 0u; k < K; ++k) {
+        for (uint k = 0u; k < eff_cap; ++k) {
             float best_b = -1.0e30;
             float best_r = 0.0;
             uint  best_e = 0xFFFFFFFFu;
@@ -331,11 +338,15 @@ void main() {
                 }
             }
 
+            const float win_raw = subgroupShuffle(best_r, sg_base | (win_e & 15u));
+            if (vid_prune && k >= 4u && rel_thr > 0.0 && win_raw < l1 * rel_thr) {
+                break;
+            }
             if (win_e == best_e) {
                 used_mask |= (1u << best_q);
             }
-            const float win_raw = subgroupShuffle(best_r, sg_base | (win_e & 15u));
             l1 += win_raw;
+            ++kept_k;
             if (lane == k) {
                 chosen_e = win_e;
                 chosen_r = win_raw;
@@ -344,8 +355,9 @@ void main() {
 
         if (lane < K) {
             const uint out_idx = pair_id * K + lane;
-            dst_a[out_idx] = chosen_e;
-            dst_b[out_idx] = chosen_r * (uintBitsToFloat(pc.param_d) / max(l1, 1.0e-12));
+            const bool active_k = (lane < kept_k);
+            dst_a[out_idx] = active_k ? chosen_e : 0xFFFFFFFFu;
+            dst_b[out_idx] = active_k ? (chosen_r * (uintBitsToFloat(pc.param_d) / max(l1, 1.0e-12))) : 0.0;
         }
     }
 }
