@@ -47,9 +47,12 @@ struct ForwardContext {
 
 struct TpCommChannel {
     using ExchangeFn = bool (*)(void * user, const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept;
-    ExchangeFn exchange   = nullptr;
-    void *     user       = nullptr;
-    int        wire_dtype = MAGI2_DTYPE_Q8_0;
+    using WaitFn     = bool (*)(void * user) noexcept;
+    ExchangeFn exchange    = nullptr;
+    ExchangeFn begin_async = nullptr;
+    WaitFn     wait_async  = nullptr;
+    void *     user        = nullptr;
+    int        wire_dtype  = MAGI2_DTYPE_Q8_0;
 };
 
 inline ForwardContext build_forward_context(
@@ -664,6 +667,7 @@ private:
             vk_ctx_.free_uma_buffer(ws_scratch_bcd_buf_);
             vk_ctx_.free_uma_buffer(ws_moe_buf_);
             vk_ctx_.free_uma_buffer(ws_v3_buf_);
+            vk_ctx_.free_uma_buffer(ws_tp_wire_buf_);
             vk_ctx_.free_uma_buffer(gpu_moe_luts_);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[0]);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[1]);
@@ -893,9 +897,6 @@ private:
         const std::size_t o_rope     = off_br; off_br += align256(T * hdr_.head_dim * 4u);
         const std::size_t o_dummy    = off_br; off_br += align256(4096u);
 
-        const std::size_t cap_wire_pair = (v3 && hdr_.tp_degree == 2u)
-                                              ? (2u * align256(((T * C) / 64u) * 64u))
-                                              : 0u;
         const std::size_t cap_a = std::max({
             align256(T * QKVsz * eb),
             align256(T * F * eb),
@@ -904,7 +905,6 @@ private:
             align256(T * f_shr * eb),
             align256(T * f_mod * eb),
             align256(std::min<std::size_t>(T, 512u) * static_cast<std::size_t>(hdr_.text_in_channels) * 4u),
-            cap_wire_pair,
         });
         const std::size_t cap_b = align256(T * std::max(Qsz, mid) * eb);
         const std::size_t cap_c = align256(T * C * eb);
@@ -945,6 +945,7 @@ private:
             vk_ctx_.free_uma_buffer(ws_scratch_bcd_buf_);
             vk_ctx_.free_uma_buffer(ws_moe_buf_);
             vk_ctx_.free_uma_buffer(ws_v3_buf_);
+            vk_ctx_.free_uma_buffer(ws_tp_wire_buf_);
             ws_cap_tokens_ = 0;
         };
         free_ws_only();
@@ -976,7 +977,7 @@ private:
             const std::size_t cap_rotx = align256(T * max_rot_cols * 2u);
             const std::size_t cap_reid = align256(T * H * K * 4u);
             const std::size_t cap_rprb = align256(T * H * K * 4u);
-            const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? align256(((T * C) / 64u) * 64u) : 0u;
+            const std::size_t cap_wire = (hdr_.tp_degree == 2u) ? (align256(((T * C) / 64u) * 64u) + 512u) : 0u;
             const std::size_t gqa_r    = (hdr_.num_heads_kv > 0u) ? (hdr_.num_heads_q / hdr_.num_heads_kv) : 1u;
             const std::size_t bm_q     = std::max<std::size_t>(1u, 64u / std::max<std::size_t>(1u, gqa_r));
             const std::size_t max_vblk = (T + 63u) / 64u + 2u;
@@ -994,19 +995,23 @@ private:
                 free_ws_only();
                 return false;
             }
+            if (cap_wire > 0u) {
+                // Dedicated physical UmaBuffer for TP=2 full-duplex wire I/O so CPU async LAN transfers never collide with GPU scratch!
+                if ((2u * cap_wire) > MAGI2_MAX_BANK_BYTES || !vk_ctx_.alloc_uma_buffer(2u * cap_wire, ws_tp_wire_buf_)) {
+                    free_ws_only();
+                    return false;
+                }
+                ws_wire_tx_ = make_span(ws_tp_wire_buf_, 0u,       cap_wire);
+                ws_wire_rx_ = make_span(ws_tp_wire_buf_, cap_wire, cap_wire);
+            } else {
+                ws_wire_tx_ = make_span(ws_scratch_a_buf_, 0u, 256u);
+                ws_wire_rx_ = make_span(ws_scratch_a_buf_, 0u, 256u);
+            }
             ws_w_i8_         = make_span(ws_v3_buf_, o_wi8,  cap_wi8);
             ws_w_sc_         = make_span(ws_v3_buf_, o_wsc,  cap_wsc);
             ws_rot_x_        = make_span(ws_v3_buf_, o_rotx, cap_rotx);
             ws_router_eids_  = make_span(ws_v3_buf_, o_reid, cap_reid);
             ws_router_probs_ = make_span(ws_v3_buf_, o_rprb, cap_rprb);
-            if (cap_wire > 0u) {
-                // Alias TP=2 Ring All-Reduce wire buffers onto ws_scratch_a_buf_ (100% idle during branch All-Reduce), saving 179 MiB Direct-RAM
-                ws_wire_tx_  = make_span(ws_scratch_a_buf_, 0u,       cap_wire);
-                ws_wire_rx_  = make_span(ws_scratch_a_buf_, cap_wire, cap_wire);
-            } else {
-                ws_wire_tx_  = make_span(ws_scratch_a_buf_, 0u, 256u);
-                ws_wire_rx_  = make_span(ws_scratch_a_buf_, 0u, 256u);
-            }
             ws_k_cent_       = make_span(ws_v3_buf_, o_kcnt, cap_kcnt);
             ws_spark_tbl_    = make_span(ws_v3_buf_, o_spkt, cap_spkt);
         }
@@ -1565,7 +1570,55 @@ private:
         return true;
     }
 
-    // ---------------- v3 GPU Execution Path (16-bit BF16 WS + Unpack-Once INT8 + 64x64 FP16-LDS GEMM + FP16 FlashAttn) ----------------
+    // ---------------- v3 / v4 GPU Execution Path (16-bit BF16 WS + 64x128 f16vec2-LDS GEMM + FP16 FlashAttn + Overlapped TP=2) ----------------
+    static BufferSpan sub_span_bytes(const BufferSpan & s, std::size_t byte_off, std::size_t byte_len) noexcept {
+        return BufferSpan{
+            s.buffer,
+            s.offset + static_cast<VkDeviceSize>(byte_off),
+            static_cast<VkDeviceSize>(byte_len > 0u ? byte_len : 4u),
+            s.ptr ? (s.ptr + byte_off) : nullptr,
+        };
+    }
+
+    static BufferSpan sub_span_rows(const BufferSpan & s, std::uint32_t r_off, std::uint32_t r_cnt, std::size_t row_bytes) noexcept {
+        return sub_span_bytes(s, static_cast<std::size_t>(r_off) * row_bytes, static_cast<std::size_t>(r_cnt) * row_bytes);
+    }
+
+    bool record_v3_mhc_slice(
+        std::uint32_t      mode,
+        std::uint32_t      r_off,
+        std::uint32_t      r_cnt,
+        std::uint32_t      dim,
+        std::uint32_t      num_modality,
+        const BufferSpan & buf_in_or_streams,
+        const TensorView * weight,
+        const TensorView * bias,
+        const BufferSpan & buf_branch_or_out,
+        std::uint32_t      bf16_flags,
+        bool               barrier_before = true
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        BufferSpan spans[7] = {
+            buf_in_or_streams,
+            weight ? weight->gpu_span : ws_dummy_,
+            bias   ? bias->gpu_span   : ws_dummy_,
+            buf_branch_or_out,
+            sub_span_rows(ws_h_post_, r_off, r_cnt, 16u),
+            sub_span_rows(ws_h_res_,  r_off, r_cnt, 64u),
+            sub_span_rows(ws_mod_,    r_off, r_cnt, 4u),
+        };
+        PushMhc pc{};
+        pc.num_rows     = r_cnt;
+        pc.hidden_size  = dim;
+        pc.num_modality = num_modality;
+        pc.mode         = mode;
+        pc.rms_eps      = 1.0e-6f;
+        pc.sinkhorn_eps = 1.0e-12f;
+        pc.has_weight   = (weight != nullptr) ? 1u : 0u;
+        pc.bf16_round   = bf16_flags;
+        return vk_ctx_.record_dispatch(kPipeMhc, spans, 7u, &pc, sizeof(pc), r_cnt, 1u, 1u, barrier_before);
+    }
+
     bool record_v3_mhc(
         std::uint32_t      mode,
         std::uint32_t      T,
@@ -1578,25 +1631,8 @@ private:
         std::uint32_t      bf16_flags,
         bool               barrier_before = true
     ) noexcept {
-        BufferSpan spans[7] = {
-            buf_in_or_streams,
-            weight ? weight->gpu_span : ws_dummy_,
-            bias   ? bias->gpu_span   : ws_dummy_,
-            buf_branch_or_out,
-            ws_h_post_,
-            ws_h_res_,
-            ws_mod_,
-        };
-        PushMhc pc{};
-        pc.num_rows     = T;
-        pc.hidden_size  = dim;
-        pc.num_modality = num_modality;
-        pc.mode         = mode;
-        pc.rms_eps      = 1.0e-6f;
-        pc.sinkhorn_eps = 1.0e-12f;
-        pc.has_weight   = (weight != nullptr) ? 1u : 0u;
-        pc.bf16_round   = bf16_flags;
-        return vk_ctx_.record_dispatch(kPipeMhc, spans, 7u, &pc, sizeof(pc), T, 1u, 1u, barrier_before);
+        return record_v3_mhc_slice(
+            mode, 0u, T, dim, num_modality, buf_in_or_streams, weight, bias, buf_branch_or_out, bf16_flags, barrier_before);
     }
 
     bool record_v3_convrot256(
@@ -1618,12 +1654,13 @@ private:
         return vk_ctx_.record_dispatch(kPipeV3UnpackRot, spans, 6u, &pc, sizeof(pc), gx, gy, 1u, barrier_before);
     }
 
-    bool record_v3_linear(
+    bool record_v3_linear_slice(
         const TensorView & w,
         const TensorView * bias,
         std::uint32_t      out_features,
         std::uint32_t      in_features,
-        std::uint32_t      T,
+        std::uint32_t      r_off,
+        std::uint32_t      r_cnt,
         std::uint32_t      num_modality,
         const BufferSpan & x_span,
         const BufferSpan & y_span,
@@ -1633,10 +1670,13 @@ private:
         bool               bf16_round_f32_out,
         bool               barrier_before = true,
         bool               x_already_rotated = false,
-        std::uint32_t      head_blocks = 0u
+        std::uint32_t      head_blocks = 0u,
+        bool               w_already_unpacked = false
     ) noexcept {
+        if (r_cnt == 0u) return true;
         const std::uint32_t dt = w.meta.dtype;
         const bool is_planar_rot = (dt == MAGI2_DTYPE_W3A8 || dt == MAGI2_DTYPE_W4_INT8);
+        const BufferSpan mod_sp = sub_span_rows(ws_mod_, r_off, r_cnt, 4u);
         BufferSpan eff_x = x_span;
         bool eff_x_bf16 = x_is_bf16;
         bool need_bar = barrier_before;
@@ -1644,26 +1684,29 @@ private:
         if (is_planar_rot) {
             if (!x_already_rotated) {
                 const std::uint32_t h_mult = std::max(1u, head_blocks);
-                if (!record_v3_convrot256(x_span, ws_rot_x_, T * in_features * h_mult, !x_is_bf16, need_bar)) {
+                if (!record_v3_convrot256(x_span, ws_rot_x_, r_cnt * in_features * h_mult, !x_is_bf16, need_bar)) {
                     return false;
                 }
                 eff_x = ws_rot_x_;
                 eff_x_bf16 = true;
-                need_bar = false; // Unpack-Once writes disjoint ws_w_i8_/ws_w_sc_!
+                need_bar = w_already_unpacked;
             }
-            const std::uint32_t total_w_rows = num_modality * out_features;
-            const std::uint32_t bits = (dt == MAGI2_DTYPE_W3A8) ? 3u : 4u;
-            const std::uint32_t total_items = total_w_rows * (in_features >> 3u);
-            BufferSpan uspans[6] = {w.gpu_span, ws_dummy_, ws_w_i8_, ws_w_sc_, ws_dummy_, ws_mod_};
-            PushV3Util upc{};
-            upc.op_mode        = 0u;
-            upc.rows_or_tokens = total_w_rows;
-            upc.cols_or_dim    = in_features;
-            upc.param_a        = bits;
-            std::uint32_t ugx = 0u, ugy = 0u;
-            split_wg_2d((total_items + 255u) >> 8u, ugx, ugy);
-            if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, uspans, 6u, &upc, sizeof(upc), ugx, ugy, 1u, need_bar)) {
-                return false;
+            if (!w_already_unpacked) {
+                const std::uint32_t total_w_rows = num_modality * out_features;
+                const std::uint32_t bits = (dt == MAGI2_DTYPE_W3A8) ? 3u : 4u;
+                const std::uint32_t total_items = total_w_rows * (in_features >> 3u);
+                BufferSpan uspans[6] = {w.gpu_span, ws_dummy_, ws_w_i8_, ws_w_sc_, ws_dummy_, mod_sp};
+                PushV3Util upc{};
+                upc.op_mode        = 0u;
+                upc.rows_or_tokens = total_w_rows;
+                upc.cols_or_dim    = in_features;
+                upc.param_a        = bits;
+                std::uint32_t ugx = 0u, ugy = 0u;
+                split_wg_2d((total_items + 255u) >> 8u, ugx, ugy);
+                if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, uspans, 6u, &upc, sizeof(upc), ugx, ugy, 1u, need_bar)) {
+                    return false;
+                }
+                need_bar = true;
             }
 
             BufferSpan gspans[6] = {
@@ -1672,10 +1715,10 @@ private:
                 eff_x,
                 y_span,
                 bias ? bias->gpu_span : ws_dummy_,
-                ws_mod_,
+                mod_sp,
             };
             PushV3Gemm gpc{};
-            gpc.num_rows     = T;
+            gpc.num_rows     = r_cnt;
             gpc.in_features  = in_features;
             gpc.out_features = out_features;
             gpc.num_modality = num_modality;
@@ -1684,9 +1727,9 @@ private:
             gpc.flags        = (eff_x_bf16 ? 1u : 0u) | (y_is_bf16 ? 2u : 0u) |
                                ((bias != nullptr) ? 4u : 0u) | (bf16_round_f32_out ? 8u : 0u) |
                                (head_blocks << 8u);
-            const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u);
-            const std::uint32_t gy = (T + 63u) >> 6u;
-            return vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, true);
+            const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 63u) >> 6u) : ((out_features + 127u) >> 7u);
+            const std::uint32_t gy = (r_cnt + 63u) >> 6u;
+            return vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar);
         }
 
         if (dt == MAGI2_DTYPE_F32 || dt == MAGI2_DTYPE_BF16) {
@@ -1696,10 +1739,10 @@ private:
                 eff_x,
                 y_span,
                 bias ? bias->gpu_span : ws_dummy_,
-                ws_mod_,
+                mod_sp,
             };
             PushV3Gemm gpc{};
-            gpc.num_rows     = T;
+            gpc.num_rows     = r_cnt;
             gpc.in_features  = in_features;
             gpc.out_features = out_features;
             gpc.num_modality = num_modality;
@@ -1708,11 +1751,1141 @@ private:
             gpc.flags        = (eff_x_bf16 ? 1u : 0u) | (y_is_bf16 ? 2u : 0u) |
                                ((bias != nullptr) ? 4u : 0u) | (bf16_round_f32_out ? 8u : 0u) |
                                (head_blocks << 8u);
-            const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u);
-            const std::uint32_t gy = (T + 63u) >> 6u;
+            const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 63u) >> 6u) : ((out_features + 127u) >> 7u);
+            const std::uint32_t gy = (r_cnt + 63u) >> 6u;
             return vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar);
         }
         return false;
+    }
+
+    bool record_v3_linear(
+        const TensorView & w,
+        const TensorView * bias,
+        std::uint32_t      out_features,
+        std::uint32_t      in_features,
+        std::uint32_t      T,
+        std::uint32_t      num_modality,
+        const BufferSpan & x_span,
+        const BufferSpan & y_span,
+        std::uint32_t      op_mode,
+        bool               x_is_bf16,
+        bool               y_is_bf16,
+        bool               bf16_round_f32_out,
+        bool               barrier_before = true,
+        bool               x_already_rotated = false,
+        std::uint32_t      head_blocks = 0u
+    ) noexcept {
+        return record_v3_linear_slice(
+            w, bias, out_features, in_features, 0u, T, num_modality, x_span, y_span,
+            op_mode, x_is_bf16, y_is_bf16, bf16_round_f32_out, barrier_before, x_already_rotated, head_blocks, false);
+    }
+
+    bool can_v4_overlap_tp2(std::uint32_t T) const noexcept {
+        if (!use_v3_gpu() || !is_tp2()) return false;
+        if (!tp_comm_.begin_async || !tp_comm_.wait_async) return false;
+        if (tp_comm_.wire_dtype == MAGI2_DTYPE_BF16 || tp_comm_.wire_dtype == MAGI2_DTYPE_F32) return false;
+        if ((hdr_.hidden_size % 64u) != 0u || T < 65u) return false;
+        const std::uint32_t T_A = ((T / 2u) + 63u) & ~63u;
+        return (T_A > 0u && T_A < T);
+    }
+
+    bool record_v3_unpack_planar_weight(
+        const TensorView & w,
+        std::uint32_t      out_features,
+        std::uint32_t      in_features,
+        std::uint32_t      num_modality,
+        bool               barrier_before
+    ) noexcept {
+        const std::uint32_t dt = w.meta.dtype;
+        const std::uint32_t total_w_rows = num_modality * out_features;
+        const std::uint32_t bits = (dt == MAGI2_DTYPE_W3A8) ? 3u : 4u;
+        const std::uint32_t total_items = total_w_rows * (in_features >> 3u);
+        BufferSpan uspans[6] = {w.gpu_span, ws_dummy_, ws_w_i8_, ws_w_sc_, ws_dummy_, ws_mod_};
+        PushV3Util upc{};
+        upc.op_mode        = 0u;
+        upc.rows_or_tokens = total_w_rows;
+        upc.cols_or_dim    = in_features;
+        upc.param_a        = bits;
+        std::uint32_t ugx = 0u, ugy = 0u;
+        split_wg_2d((total_items + 255u) >> 8u, ugx, ugy);
+        return vk_ctx_.record_dispatch(kPipeV3UnpackRot, uspans, 6u, &upc, sizeof(upc), ugx, ugy, 1u, barrier_before);
+    }
+
+    template <typename FnProdB, typename FnStage1A, typename FnStage2A, typename FnAllB>
+    bool run_v4_tp2_overlapped_pipeline(
+        BufferSpan &  branch_full,
+        std::uint32_t T,
+        std::uint32_t T_A,
+        std::uint32_t C,
+        std::uint32_t num_modality_cur,
+        FnProdB &&    produce_B,
+        FnStage1A &&  next_stage1_A,
+        FnStage2A &&  next_stage2_A,
+        FnAllB &&     next_all_B,
+        bool          has_stage2_A
+    ) noexcept {
+        const std::uint32_t T_B = T - T_A;
+        const std::uint32_t W = hdr_.num_streams * C;
+        const bool is_q4 = (tp_comm_.wire_dtype == MAGI2_DTYPE_Q4_0);
+        const std::uint32_t q_flag    = is_q4 ? 1u : 0u;
+        const std::size_t   blk_bytes = is_q4 ? 20u : 36u;
+
+        const std::uint32_t half_blocks_A = ((T_A * C) >> 5u) >> 1u;
+        const std::uint32_t half_u32_A    = half_blocks_A * 16u;
+        const std::uint32_t own_u32_A     = (hdr_.tp_rank == 0u) ? 0u : half_u32_A;
+        const std::uint32_t send_u32_A    = (hdr_.tp_rank == 0u) ? half_u32_A : 0u;
+        const std::size_t   pkt_A         = static_cast<std::size_t>(half_blocks_A) * blk_bytes;
+
+        const std::uint32_t half_blocks_B = ((T_B * C) >> 5u) >> 1u;
+        const std::uint32_t half_u32_B    = half_blocks_B * 16u;
+        const std::uint32_t own_u32_B     = (hdr_.tp_rank == 0u) ? 0u : half_u32_B;
+        const std::uint32_t send_u32_B    = (hdr_.tp_rank == 0u) ? half_u32_B : 0u;
+        const std::size_t   pkt_B         = static_cast<std::size_t>(half_blocks_B) * blk_bytes;
+
+        const std::size_t wire_off_B = align256(pkt_A);
+        BufferSpan br_A = sub_span_rows(branch_full, 0u,  T_A, static_cast<std::size_t>(C) * 2u);
+        BufferSpan br_B = sub_span_rows(branch_full, T_A, T_B, static_cast<std::size_t>(C) * 2u);
+        BufferSpan tx_A = sub_span_bytes(ws_wire_tx_, 0u,         pkt_A);
+        BufferSpan tx_B = sub_span_bytes(ws_wire_tx_, wire_off_B, pkt_B);
+        BufferSpan rx_A = sub_span_bytes(ws_wire_rx_, 0u,         pkt_A);
+        BufferSpan rx_B = sub_span_bytes(ws_wire_rx_, wire_off_B, pkt_B);
+
+        std::uint32_t bgx_A = 0u, bgy_A = 0u, bgx_B = 0u, bgy_B = 0u;
+        split_wg_2d((half_blocks_A + 255u) >> 8u, bgx_A, bgy_A);
+        split_wg_2d((half_blocks_B + 255u) >> 8u, bgx_B, bgy_B);
+
+        // 1. Fuse Half-A send-half Q8/Q4 encode onto current open batch & submit
+        {
+            BufferSpan enc_spans[6] = {br_A, ws_dummy_, tx_A, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util epc{};
+            epc.op_mode        = 0u;
+            epc.rows_or_tokens = half_blocks_A;
+            epc.param_a        = send_u32_A;
+            epc.param_e        = q_flag;
+            if (!vk_ctx_.record_dispatch(kPipeV3Comm, enc_spans, 6u, &epc, sizeof(epc), bgx_A, bgy_A, 1u, true) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+
+        // 2. Async RS(A) on 1GbE || GPU produce_B() + Encode(br_B -> tx_B)
+        errno = 0;
+        if (!tp_comm_.begin_async(tp_comm_.user, tx_A.ptr, rx_A.ptr, pkt_A)) {
+            std::snprintf(last_err_, sizeof(last_err_), "v4_rsA_begin_failed(errno=%d)", errno);
+            return false;
+        }
+        bool gpu_ok = vk_ctx_.begin_batch() && produce_B();
+        if (gpu_ok) {
+            BufferSpan enc_spans[6] = {br_B, ws_dummy_, tx_B, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util epc{};
+            epc.op_mode        = 0u;
+            epc.rows_or_tokens = half_blocks_B;
+            epc.param_a        = send_u32_B;
+            epc.param_e        = q_flag;
+            gpu_ok = vk_ctx_.record_dispatch(kPipeV3Comm, enc_spans, 6u, &epc, sizeof(epc), bgx_B, bgy_B, 1u, true) &&
+                     vk_ctx_.submit_and_wait();
+        } else {
+            (void)vk_ctx_.submit_and_wait();
+        }
+        errno = 0;
+        const bool rsA_ok = tp_comm_.wait_async(tp_comm_.user);
+        if (!gpu_ok || !rsA_ok) {
+            if (!rsA_ok && last_err_[0] == '\0') {
+                std::snprintf(last_err_, sizeof(last_err_), "v4_rsA_wait_failed(errno=%d)", errno);
+            }
+            return false;
+        }
+
+        // 3. GPU RS_Sum + Re-Encode(A) -> tx_A
+        {
+            BufferSpan rs_spans[6] = {rx_A, br_A, br_A, tx_A, ws_inv_perm_, ws_mod_};
+            PushV3Util rpc{};
+            rpc.op_mode        = 1u;
+            rpc.rows_or_tokens = half_blocks_A;
+            rpc.param_a        = own_u32_A;
+            rpc.param_b        = 1u;
+            rpc.param_c        = 1u;
+            rpc.param_e        = q_flag;
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc, sizeof(rpc), bgx_A, bgy_A, 1u, false) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+
+        // 4. Async AG(A) on 1GbE
+        errno = 0;
+        if (!tp_comm_.begin_async(tp_comm_.user, tx_A.ptr, rx_A.ptr, pkt_A) ||
+            !tp_comm_.wait_async(tp_comm_.user)) {
+            std::snprintf(last_err_, sizeof(last_err_), "v4_agA_failed(errno=%d)", errno);
+            return false;
+        }
+
+        // 5. Async RS(B) on 1GbE || GPU AG_Decode(A) + mHC.post(A) + next_stage1_A()
+        errno = 0;
+        if (!tp_comm_.begin_async(tp_comm_.user, tx_B.ptr, rx_B.ptr, pkt_B)) {
+            std::snprintf(last_err_, sizeof(last_err_), "v4_rsB_begin_failed(errno=%d)", errno);
+            return false;
+        }
+        {
+            BufferSpan ag_spans[6] = {rx_A, ws_dummy_, br_A, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util apc{};
+            apc.op_mode        = 1u;
+            apc.rows_or_tokens = half_blocks_A;
+            apc.param_a        = send_u32_A;
+            apc.param_b        = 0u;
+            apc.param_c        = 0u;
+            apc.param_e        = q_flag;
+            const BufferSpan str_A = sub_span_rows(ws_streams_, 0u, T_A, static_cast<std::size_t>(W) * 4u);
+            gpu_ok = vk_ctx_.begin_batch() &&
+                     vk_ctx_.record_dispatch(kPipeV3Comm, ag_spans, 6u, &apc, sizeof(apc), bgx_A, bgy_A, 1u, false) &&
+                     record_v3_mhc_slice(1u, 0u, T_A, C, num_modality_cur, str_A, nullptr, nullptr, br_A, 1u | 2u, true) &&
+                     next_stage1_A() &&
+                     vk_ctx_.submit_and_wait();
+            if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+        }
+        errno = 0;
+        const bool rsB_ok = tp_comm_.wait_async(tp_comm_.user);
+        if (!gpu_ok || !rsB_ok) {
+            if (!rsB_ok && last_err_[0] == '\0') {
+                std::snprintf(last_err_, sizeof(last_err_), "v4_rsB_wait_failed(errno=%d)", errno);
+            }
+            return false;
+        }
+
+        // 6. GPU RS_Sum + Re-Encode(B) -> tx_B
+        {
+            BufferSpan rs_spans[6] = {rx_B, br_B, br_B, tx_B, ws_inv_perm_, ws_mod_};
+            PushV3Util rpc{};
+            rpc.op_mode        = 1u;
+            rpc.rows_or_tokens = half_blocks_B;
+            rpc.param_a        = own_u32_B;
+            rpc.param_b        = 1u;
+            rpc.param_c        = 1u;
+            rpc.param_e        = q_flag;
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc, sizeof(rpc), bgx_B, bgy_B, 1u, false) ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+
+        // 7. Async AG(B) on 1GbE || GPU next_stage2_A()
+        errno = 0;
+        if (!tp_comm_.begin_async(tp_comm_.user, tx_B.ptr, rx_B.ptr, pkt_B)) {
+            std::snprintf(last_err_, sizeof(last_err_), "v4_agB_begin_failed(errno=%d)", errno);
+            return false;
+        }
+        if (has_stage2_A) {
+            gpu_ok = vk_ctx_.begin_batch() && next_stage2_A() && vk_ctx_.submit_and_wait();
+            if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+        } else {
+            gpu_ok = true;
+        }
+        errno = 0;
+        const bool agB_ok = tp_comm_.wait_async(tp_comm_.user);
+        if (!gpu_ok || !agB_ok) {
+            if (!agB_ok && last_err_[0] == '\0') {
+                std::snprintf(last_err_, sizeof(last_err_), "v4_agB_wait_failed(errno=%d)", errno);
+            }
+            return false;
+        }
+
+        // 8. GPU AG_Decode(B) + mHC.post(B) + next_all_B()
+        {
+            BufferSpan ag_spans[6] = {rx_B, ws_dummy_, br_B, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util apc{};
+            apc.op_mode        = 1u;
+            apc.rows_or_tokens = half_blocks_B;
+            apc.param_a        = send_u32_B;
+            apc.param_b        = 0u;
+            apc.param_c        = 0u;
+            apc.param_e        = q_flag;
+            const BufferSpan str_B = sub_span_rows(ws_streams_, T_A, T_B, static_cast<std::size_t>(W) * 4u);
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, ag_spans, 6u, &apc, sizeof(apc), bgx_B, bgy_B, 1u, false) ||
+                !record_v3_mhc_slice(1u, T_A, T_B, C, num_modality_cur, str_B, nullptr, nullptr, br_B, 1u | 2u, true) ||
+                !next_all_B() ||
+                !vk_ctx_.submit_and_wait()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool record_v4_attn_qkv_slice(
+        std::uint32_t layer_idx,
+        std::uint32_t num_modality,
+        std::uint32_t T,
+        std::uint32_t r_off,
+        std::uint32_t r_cnt,
+        bool          first_in_batch,
+        bool          reuse_qkv_w
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const std::string lpfx = "block.layers." + std::to_string(layer_idx) + ".";
+        const TensorView * mhc_a_w = find_tensor(lpfx + "mhc_attn.proj.weight");
+        const TensorView * mhc_a_b = find_tensor(lpfx + "mhc_attn.bias");
+        const std::string pfx = lpfx + "attention.";
+        const TensorView * pre_n = find_tensor(pfx + "pre_norm.weight");
+        const TensorView * lin_g = find_tensor(pfx + "linear_g.weight");
+        const TensorView * qkv_w = find_tensor(pfx + "linear_qkv.weight");
+        if (!mhc_a_w || !mhc_a_b || !pre_n || !lin_g || !qkv_w) return false;
+
+        const std::uint32_t C     = hdr_.hidden_size;
+        const std::uint32_t W     = hdr_.num_streams * C;
+        const std::uint32_t Hq    = hdr_.num_heads_q;
+        const std::uint32_t Hkv   = hdr_.num_heads_kv;
+        const std::uint32_t D     = hdr_.head_dim;
+        const std::uint32_t QKVsz = (Hq + 2u * Hkv) * D;
+        const std::size_t kv_bytes = align256(static_cast<std::size_t>(T) * (Hkv * D) * 2u);
+        const std::size_t g_bytes  = align256(static_cast<std::size_t>(T) * Hq * 4u);
+        const BufferSpan  g_span   = sub_span_bytes(ws_scratch_d_, 2u * kv_bytes, g_bytes);
+
+        const BufferSpan str_sl  = sub_span_rows(ws_streams_,   r_off, r_cnt, static_cast<std::size_t>(W) * 4u);
+        const BufferSpan brin_sl = sub_span_rows(ws_branch_in_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan xn_sl   = sub_span_rows(ws_x_norm_,    r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan g_sl    = sub_span_rows(g_span,        r_off, r_cnt, static_cast<std::size_t>(Hq) * 4u);
+        const BufferSpan qkv_sl  = sub_span_rows(ws_scratch_a_, r_off, r_cnt, static_cast<std::size_t>(QKVsz) * 2u);
+
+        const bool eff_reuse = reuse_qkv_w &&
+                               (lin_g->meta.dtype != MAGI2_DTYPE_W3A8 && lin_g->meta.dtype != MAGI2_DTYPE_W4_INT8);
+        return record_v3_mhc_slice(0u, r_off, r_cnt, C, num_modality, str_sl, mhc_a_w, mhc_a_b, brin_sl, 1u | 2u, !first_in_batch) &&
+               record_v3_mhc_slice(2u, r_off, r_cnt, C, num_modality, brin_sl, pre_n, nullptr, xn_sl, 1u | 2u | 4u, true) &&
+               record_v3_linear_slice(*lin_g, nullptr, Hq, C, r_off, r_cnt, num_modality, xn_sl, g_sl, 0u, true, false, false, true) &&
+               record_v3_linear_slice(*qkv_w, nullptr, QKVsz, C, r_off, r_cnt, num_modality, xn_sl, qkv_sl, 0u, true, true, true, true, false, 0u, eff_reuse);
+    }
+
+    bool record_v4_attn_pass0_slice(
+        std::uint32_t          layer_idx,
+        std::uint32_t          num_modality,
+        const ForwardContext & ctx,
+        std::uint32_t          r_off,
+        std::uint32_t          r_cnt,
+        bool                   barrier_before
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const std::string pfx = "block.layers." + std::to_string(layer_idx) + ".attention.";
+        const TensorView * q_n   = find_tensor(pfx + "q_norm.weight");
+        const TensorView * k_n   = find_tensor(pfx + "k_norm.weight");
+        const TensorView * snk_t = find_tensor(pfx + "sinks");
+        if (!q_n || !k_n || !snk_t) return false;
+
+        const std::uint32_t T   = ctx.total;
+        const std::uint32_t C   = hdr_.hidden_size;
+        const std::uint32_t Hq  = hdr_.num_heads_q;
+        const std::uint32_t Hkv = hdr_.num_heads_kv;
+        const std::uint32_t D   = hdr_.head_dim;
+        const std::uint32_t g_hq = global_num_heads_q();
+        const std::uint32_t rope_dim  = (g_hq > 0u && (C % g_hq) == 0u) ? (C / g_hq) : D;
+        const std::uint32_t rope_half = rope_dim >> 1u;
+
+        const std::size_t kv_bytes = align256(static_cast<std::size_t>(T) * (Hkv * D) * 2u);
+        const std::size_t g_bytes  = align256(static_cast<std::size_t>(T) * Hq * 4u);
+        BufferSpan attn_spans[13] = {
+            ws_scratch_a_,
+            q_n->gpu_span,
+            k_n->gpu_span,
+            ws_rope_,
+            snk_t->gpu_span,
+            sub_span_bytes(ws_scratch_d_, 2u * kv_bytes, g_bytes),
+            ws_perm_,
+            ws_inv_perm_,
+            ws_mod_,
+            ws_scratch_b_,
+            sub_span_bytes(ws_scratch_d_, 0u, kv_bytes),
+            sub_span_bytes(ws_scratch_d_, kv_bytes, kv_bytes),
+            ws_moe_interm_,
+        };
+        PushAttn pca{};
+        pca.seq_total     = T;
+        pca.seq_valid     = ctx.valid;
+        pca.num_heads_q   = Hq;
+        pca.num_heads_kv  = Hkv;
+        pca.num_modality  = num_modality | (rope_half << 8u);
+        pca.rms_eps       = 1.0e-6f;
+        pca.softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+        const std::uint32_t slot_wgs = (Hq + 2u * Hkv + 3u) >> 2u;
+        const std::uint32_t r_end = r_off + r_cnt;
+        for (std::uint32_t r0 = r_off; r0 < r_end; r0 += 16384u) {
+            const std::uint32_t cnt = std::min(16384u, r_end - r0);
+            pca.pass_mode = 0u | (r0 << 8u);
+            if (!vk_ctx_.record_dispatch(kPipeV3Attn, attn_spans, 13u, &pca, sizeof(pca), cnt, slot_wgs, 1u, (r0 == r_off) ? barrier_before : false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool record_v4_dense_mlp_gu_slice(
+        std::uint32_t layer_idx,
+        std::uint32_t num_modality,
+        std::uint32_t r_off,
+        std::uint32_t r_cnt,
+        bool          first_in_batch,
+        bool          reuse_gu_w
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const std::string lpfx = "block.layers." + std::to_string(layer_idx) + ".";
+        const TensorView * mhc_m_w = find_tensor(lpfx + "mhc_mlp.proj.weight");
+        const TensorView * mhc_m_b = find_tensor(lpfx + "mhc_mlp.bias");
+        const std::string pfx = lpfx + "mlp.";
+        const TensorView * pre_n = find_tensor(pfx + "pre_norm.weight");
+        const TensorView * gu_w  = find_tensor(pfx + "gate_up_proj.weight");
+        if (!mhc_m_w || !mhc_m_b || !pre_n || !gu_w) return false;
+
+        const std::uint32_t C = hdr_.hidden_size;
+        const std::uint32_t W = hdr_.num_streams * C;
+        const std::uint32_t F = hdr_.intermediate_size;
+        const BufferSpan str_sl  = sub_span_rows(ws_streams_,   r_off, r_cnt, static_cast<std::size_t>(W) * 4u);
+        const BufferSpan brin_sl = sub_span_rows(ws_branch_in_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan xn_sl   = sub_span_rows(ws_x_norm_,    r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan gu_sl   = sub_span_rows(ws_scratch_a_, r_off, r_cnt, static_cast<std::size_t>(F) * 2u);
+
+        return record_v3_mhc_slice(0u, r_off, r_cnt, C, num_modality, str_sl, mhc_m_w, mhc_m_b, brin_sl, 1u | 2u, !first_in_batch) &&
+               record_v3_mhc_slice(2u, r_off, r_cnt, C, num_modality, brin_sl, pre_n, nullptr, xn_sl, 1u | 2u | 4u, true) &&
+               record_v3_linear_slice(*gu_w, nullptr, 2u * F, C, r_off, r_cnt, num_modality, xn_sl, gu_sl, 1u, true, true, true, true, false, 0u, reuse_gu_w);
+    }
+
+    bool record_v4_moe_pre_stage1_slice(
+        std::uint32_t layer_idx,
+        std::uint32_t num_modality,
+        std::uint32_t T,
+        std::uint32_t r_off,
+        std::uint32_t r_cnt,
+        bool          first_in_batch
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const std::string lpfx = "block.layers." + std::to_string(layer_idx) + ".";
+        const TensorView * mhc_m_w = find_tensor(lpfx + "mhc_mlp.proj.weight");
+        const TensorView * mhc_m_b = find_tensor(lpfx + "mhc_mlp.bias");
+        const std::string pfx = lpfx + "mlp.";
+        const TensorView * pre_n   = find_tensor(pfx + "pre_norm.weight");
+        const TensorView * split_w = find_tensor(pfx + "split_linear.weight");
+        const TensorView * s_gu    = find_tensor(pfx + "shared_gate_up_proj.weight");
+        const TensorView * m_gu    = find_tensor(pfx + "modality_gate_up_proj.weight");
+        if (!mhc_m_w || !mhc_m_b || !pre_n || !split_w || !s_gu || !m_gu) return false;
+
+        const std::uint32_t C     = hdr_.hidden_size;
+        const std::uint32_t W     = hdr_.num_streams * C;
+        const std::uint32_t mid   = hdr_.split_merge_size;
+        const std::uint32_t f_shr = hdr_.shared_expert_interm;
+        const std::uint32_t f_mod = hdr_.modality_expert_interm;
+
+        const std::size_t split_bytes = align256(static_cast<std::size_t>(T) * mid * 2u);
+        const std::size_t s_tmp_bytes = align256(static_cast<std::size_t>(T) * f_shr * 2u);
+        const std::size_t m_tmp_bytes = align256(static_cast<std::size_t>(T) * f_mod * 2u);
+        const BufferSpan split_span = sub_span_bytes(ws_scratch_a_, 0u, split_bytes);
+        const BufferSpan s_tmp_span = sub_span_bytes(ws_scratch_a_, split_bytes, s_tmp_bytes);
+        const BufferSpan m_tmp_span = sub_span_bytes(ws_scratch_a_, split_bytes + s_tmp_bytes, m_tmp_bytes);
+
+        const BufferSpan str_sl  = sub_span_rows(ws_streams_,   r_off, r_cnt, static_cast<std::size_t>(W) * 4u);
+        const BufferSpan brin_sl = sub_span_rows(ws_branch_in_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan xn_sl   = sub_span_rows(ws_x_norm_,    r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan rx_sl   = sub_span_rows(ws_rot_x_,     r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+
+        if (!record_v3_mhc_slice(0u, r_off, r_cnt, C, num_modality, str_sl, mhc_m_w, mhc_m_b, brin_sl, 1u | 2u, !first_in_batch) ||
+            !record_v3_mhc_slice(2u, r_off, r_cnt, C, MAGI2_NUM_MODALITIES, brin_sl, pre_n, nullptr, xn_sl, 1u | 2u | 4u, true)) {
+            return false;
+        }
+        const bool xnorm_rot = (s_gu->meta.dtype == MAGI2_DTYPE_W3A8 || s_gu->meta.dtype == MAGI2_DTYPE_W4_INT8);
+        if (xnorm_rot && !record_v3_convrot256(xn_sl, rx_sl, r_cnt * C, false, true)) {
+            return false;
+        }
+        const BufferSpan & x_for_s = xnorm_rot ? rx_sl : xn_sl;
+        return record_v3_linear_slice(*split_w, nullptr, mid, C, r_off, r_cnt, 1u, x_for_s,
+                                      sub_span_rows(split_span, r_off, r_cnt, static_cast<std::size_t>(mid) * 2u),
+                                      0u, true, true, true, true, xnorm_rot) &&
+               record_v3_linear_slice(*s_gu, nullptr, 2u * f_shr, C, r_off, r_cnt, 1u, x_for_s,
+                                      sub_span_rows(s_tmp_span, r_off, r_cnt, static_cast<std::size_t>(f_shr) * 2u),
+                                      1u, true, true, true, true, xnorm_rot) &&
+               record_v3_linear_slice(*m_gu, nullptr, 2u * f_mod, C, r_off, r_cnt, MAGI2_NUM_MODALITIES, x_for_s,
+                                      sub_span_rows(m_tmp_span, r_off, r_cnt, static_cast<std::size_t>(f_mod) * 2u),
+                                      1u, true, true, true, true, xnorm_rot);
+    }
+
+    bool record_v4_moe_pre_stage2_slice(
+        std::uint32_t layer_idx,
+        std::uint32_t T,
+        std::uint32_t r_off,
+        std::uint32_t r_cnt,
+        bool          barrier_before
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const std::string pfx = "block.layers." + std::to_string(layer_idx) + ".mlp.";
+        const TensorView * s_dn  = find_tensor(pfx + "shared_down_proj.weight");
+        const TensorView * m_dn  = find_tensor(pfx + "modality_down_proj.weight");
+        const TensorView * rtr_w = find_tensor(pfx + "moe_mlp.router.weight");
+        const TensorView * rtr_b = find_tensor(pfx + "moe_mlp.router.expert_bias");
+        if (!s_dn || !m_dn || !rtr_w || !rtr_b) return false;
+
+        const std::uint32_t C     = hdr_.hidden_size;
+        const std::uint32_t mid   = hdr_.split_merge_size;
+        const std::uint32_t H     = hdr_.moe_num_heads;
+        const std::uint32_t E     = hdr_.moe_experts_per_head;
+        const std::uint32_t K     = hdr_.moe_top_k;
+        const std::uint32_t d     = mid / H;
+        const std::uint32_t f_shr = hdr_.shared_expert_interm;
+        const std::uint32_t f_mod = hdr_.modality_expert_interm;
+
+        const std::size_t split_bytes = align256(static_cast<std::size_t>(T) * mid * 2u);
+        const std::size_t s_tmp_bytes = align256(static_cast<std::size_t>(T) * f_shr * 2u);
+        const std::size_t m_tmp_bytes = align256(static_cast<std::size_t>(T) * f_mod * 2u);
+        const BufferSpan split_span = sub_span_bytes(ws_scratch_a_, 0u, split_bytes);
+        const BufferSpan s_tmp_span = sub_span_bytes(ws_scratch_a_, split_bytes, s_tmp_bytes);
+        const BufferSpan m_tmp_span = sub_span_bytes(ws_scratch_a_, split_bytes + s_tmp_bytes, m_tmp_bytes);
+
+        const BufferSpan sp_sl   = sub_span_rows(split_span,       r_off, r_cnt, static_cast<std::size_t>(mid) * 2u);
+        const BufferSpan rlog_sl = sub_span_rows(ws_moe_interm_,   r_off, r_cnt, static_cast<std::size_t>(H) * E * 4u);
+        const BufferSpan reid_sl = sub_span_rows(ws_router_eids_,  r_off, r_cnt, static_cast<std::size_t>(H) * K * 4u);
+        const BufferSpan rprb_sl = sub_span_rows(ws_router_probs_, r_off, r_cnt, static_cast<std::size_t>(H) * K * 4u);
+
+        if (!record_v3_linear_slice(*s_dn, nullptr, C, f_shr, r_off, r_cnt, 1u,
+                                    sub_span_rows(s_tmp_span, r_off, r_cnt, static_cast<std::size_t>(f_shr) * 2u),
+                                    sub_span_rows(ws_scratch_c_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u),
+                                    0u, true, true, true, barrier_before) ||
+            !record_v3_linear_slice(*m_dn, nullptr, C, f_mod, r_off, r_cnt, MAGI2_NUM_MODALITIES,
+                                    sub_span_rows(m_tmp_span, r_off, r_cnt, static_cast<std::size_t>(f_mod) * 2u),
+                                    sub_span_rows(ws_scratch_d_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u),
+                                    0u, true, true, true, true) ||
+            !record_v3_linear_slice(*rtr_w, nullptr, H * E, d, r_off, r_cnt, 1u,
+                                    sp_sl, rlog_sl, 0u, true, false, false, true, false, H)) {
+            return false;
+        }
+        BufferSpan rspans[6] = {rlog_sl, rtr_b->gpu_span, reid_sl, rprb_sl, ws_dummy_, ws_mod_};
+        PushV3Util rpc{};
+        rpc.op_mode        = 6u;
+        rpc.rows_or_tokens = r_cnt;
+        rpc.cols_or_dim    = E;
+        rpc.param_a        = H;
+        rpc.param_b        = K;
+        std::memcpy(&rpc.param_d, &hdr_.moe_route_scale, sizeof(std::uint32_t));
+        std::uint32_t rgx = 0u, rgy = 0u;
+        split_wg_2d((r_cnt * H * 16u + 255u) >> 8u, rgx, rgy);
+        return vk_ctx_.record_dispatch(kPipeV3UnpackRot, rspans, 6u, &rpc, sizeof(rpc), rgx, rgy, 1u, true) &&
+               record_v3_convrot256(sp_sl, sp_sl, r_cnt * mid, false, false);
+    }
+
+    bool record_v4_3way_combine_slice(
+        std::uint32_t r_off,
+        std::uint32_t r_cnt,
+        std::uint32_t C,
+        bool          barrier_before
+    ) noexcept {
+        if (r_cnt == 0u) return true;
+        const BufferSpan br_sl = sub_span_rows(ws_branch_out_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan sc_sl = sub_span_rows(ws_scratch_c_,  r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan sd_sl = sub_span_rows(ws_scratch_d_,  r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        BufferSpan cspans[6] = {br_sl, sc_sl, br_sl, ws_dummy_, sd_sl, ws_mod_};
+        PushV3Util cpc{};
+        cpc.op_mode        = 5u;
+        cpc.rows_or_tokens = (r_cnt * C) >> 1u;
+        std::uint32_t cgx = 0u, cgy = 0u;
+        split_wg_2d((cpc.rows_or_tokens + 255u) >> 8u, cgx, cgy);
+        return vk_ctx_.record_dispatch(kPipeV3UnpackRot, cspans, 6u, &cpc, sizeof(cpc), cgx, cgy, 1u, barrier_before);
+    }
+
+    bool run_v4_overlapped_layer(
+        std::uint32_t          layer_idx,
+        std::uint32_t          num_modality,
+        bool                   is_moe,
+        bool                   has_next,
+        std::uint32_t          next_num_modality,
+        std::uint32_t          T_A,
+        const ForwardContext & ctx,
+        bool &                 attn_precomputed
+    ) noexcept {
+        const std::uint32_t T   = ctx.total;
+        const std::uint32_t T_B = T - T_A;
+        const std::uint32_t C   = hdr_.hidden_size;
+        const std::uint32_t Hq  = hdr_.num_heads_q;
+        const std::uint32_t Hkv = hdr_.num_heads_kv;
+        const std::uint32_t D   = hdr_.head_dim;
+        const std::uint32_t Qsz = Hq * D;
+        const std::uint32_t KVsz = Hkv * D;
+
+        const std::string lpfx = "block.layers." + std::to_string(layer_idx) + ".";
+        const std::string apfx = lpfx + "attention.";
+        const TensorView * prj_w = find_tensor(apfx + "linear_proj.weight");
+        const TensorView * q_n   = find_tensor(apfx + "q_norm.weight");
+        const TensorView * k_n   = find_tensor(apfx + "k_norm.weight");
+        const TensorView * snk_t = find_tensor(apfx + "sinks");
+        if (!prj_w || !q_n || !k_n || !snk_t) return false;
+
+        bool head0_io_ok = true;
+        std::thread head0_thr;
+        int h0_cache_idx = -1;
+        if (is_moe) {
+            if (layer_idx >= moe_readers_.size() || !moe_readers_[layer_idx].is_open()) return false;
+            if (moe_readers_[layer_idx].header().dtype != MAGI2_DTYPE_W3A8) return false;
+            const std::uint32_t E = hdr_.moe_experts_per_head;
+            h0_cache_idx = find_moe_cache_slot(layer_idx, 0u);
+            if (h0_cache_idx >= 0) {
+                MoeCacheSlot & cs = gpu_moe_cache_slots_[static_cast<std::size_t>(h0_cache_idx)];
+                if (!cs.populated) {
+                    head0_thr = std::thread([&, bank_i = cs.bank_idx, boff = cs.byte_off, blen = cs.byte_len, E]() {
+                        head0_io_ok = moe_readers_[layer_idx].read_expert_span_raw(0u, E, gpu_moe_cache_banks_[bank_i].mapped + boff, blen);
+                    });
+                }
+            } else {
+                head0_thr = std::thread([&, E]() {
+                    head0_io_ok = moe_readers_[layer_idx].read_expert_span_raw(0u, E, gpu_moe_ring_[0].mapped, gpu_moe_ring_[0].size);
+                });
+            }
+        }
+        auto join_head0 = [&]() {
+            if (head0_thr.joinable()) head0_thr.join();
+        };
+
+        // 1. Attention Pre-QKV + Pass 0 (skipped if overlapped behind Layer l-1 Exit!) + Pass 1 FlashAttention + prj_w(Half A)
+        if (!vk_ctx_.begin_batch()) {
+            join_head0();
+            return false;
+        }
+        bool batch_has_work = false;
+        if (!attn_precomputed) {
+            if (!record_v4_attn_qkv_slice(layer_idx, num_modality, T, 0u, T, true, false) ||
+                !record_v4_attn_pass0_slice(layer_idx, num_modality, ctx, 0u, T, true)) {
+                join_head0();
+                return false;
+            }
+            batch_has_work = true;
+        }
+
+        const std::uint32_t g_hq = global_num_heads_q();
+        const std::uint32_t rope_dim  = (g_hq > 0u && (C % g_hq) == 0u) ? (C / g_hq) : D;
+        const std::uint32_t rope_half = rope_dim >> 1u;
+        const std::size_t kv_bytes = align256(static_cast<std::size_t>(T) * KVsz * 2u);
+        const std::size_t g_bytes  = align256(static_cast<std::size_t>(T) * Hq * 4u);
+        BufferSpan k_span = sub_span_bytes(ws_scratch_d_, 0u,           kv_bytes);
+        BufferSpan v_span = sub_span_bytes(ws_scratch_d_, kv_bytes,     kv_bytes);
+        BufferSpan g_span = sub_span_bytes(ws_scratch_d_, 2u * kv_bytes, g_bytes);
+
+        BufferSpan attn_spans[13] = {
+            ws_scratch_a_, q_n->gpu_span, k_n->gpu_span, ws_rope_, snk_t->gpu_span, g_span,
+            ws_perm_, ws_inv_perm_, ws_mod_, ws_scratch_b_, k_span, v_span, ws_moe_interm_,
+        };
+        PushAttn pca{};
+        pca.seq_total     = T;
+        pca.seq_valid     = ctx.valid;
+        pca.num_heads_q   = Hq;
+        pca.num_heads_kv  = Hkv;
+        pca.num_modality  = num_modality | (rope_half << 8u);
+        pca.rms_eps       = 1.0e-6f;
+        pca.softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+        const std::uint32_t gqa_ratio = Hq / Hkv;
+        const std::uint32_t bm_q = 64u / gqa_ratio;
+        static constexpr std::uint32_t kV3AttnRowChunk = 4096u;
+        const std::uint32_t vid_toks   = ctx.sizes[MAGI2_MOD_VIDEO];
+        const std::uint32_t n_vblks    = vid_toks >> 6u;
+        const std::uint32_t total_blks = (ctx.valid + 63u) >> 6u;
+        const bool is_mid_layer = (hdr_.num_layers_total >= 8u)
+                                      ? (layer_idx >= 2u && layer_idx + 2u < hdr_.num_layers_total)
+                                      : (layer_idx > 0u && layer_idx + 1u < hdr_.num_layers_total);
+        const std::uint32_t keep_vblks = std::max<std::uint32_t>(3u, (n_vblks * 2u + 4u) / 5u);
+        const bool run_spark = ctx.use_spark_step && ctx.video_prefix_contiguous &&
+                               is_mid_layer && n_vblks > keep_vblks && total_blks <= 510u;
+
+        if (run_spark) {
+            BufferSpan pool_spans[6] = {k_span, ws_dummy_, ws_k_cent_, ws_dummy_, ws_inv_perm_, ws_mod_};
+            PushV3Util ppc{};
+            ppc.op_mode        = 4u;
+            ppc.rows_or_tokens = ctx.valid;
+            ppc.cols_or_dim    = vid_toks;
+            ppc.param_b        = Hkv;
+            if (!vk_ctx_.record_dispatch(kPipeV3Comm, pool_spans, 6u, &ppc, sizeof(ppc), n_vblks, Hkv, 1u, batch_has_work)) {
+                join_head0();
+                return false;
+            }
+            batch_has_work = true;
+            attn_spans[0] = ws_spark_tbl_;
+            pca.num_modality |= 0x10000u;
+        }
+
+        auto record_pass1_chunk = [&](std::uint32_t r0, std::uint32_t r_cnt, bool need_bar) -> bool {
+            const std::uint32_t q_wgs = (r_cnt + bm_q - 1u) / bm_q;
+            if (run_spark) {
+                BufferSpan sel_spans[6] = {ws_scratch_b_, ws_k_cent_, ws_spark_tbl_, ws_dummy_, ws_inv_perm_, ws_mod_};
+                PushV3Util spc{};
+                spc.op_mode        = 5u;
+                spc.rows_or_tokens = ctx.valid;
+                spc.cols_or_dim    = vid_toks;
+                spc.param_a        = Hq;
+                spc.param_b        = Hkv;
+                spc.param_c        = keep_vblks;
+                spc.param_d        = r0;
+                if (!vk_ctx_.record_dispatch(kPipeV3Comm, sel_spans, 6u, &spc, sizeof(spc), q_wgs, Hkv, 1u, need_bar)) {
+                    return false;
+                }
+                need_bar = true;
+            }
+            pca.pass_mode = 1u | (r0 << 8u);
+            return vk_ctx_.record_dispatch(kPipeV3Attn, attn_spans, 13u, &pca, sizeof(pca), q_wgs, Hkv, 1u, need_bar);
+        };
+
+        if (T <= kV3AttnRowChunk) {
+            if (!record_pass1_chunk(0u, T, batch_has_work)) {
+                join_head0();
+                return false;
+            }
+            batch_has_work = true;
+        } else {
+            if (batch_has_work && !vk_ctx_.submit_and_wait()) {
+                join_head0();
+                return false;
+            }
+            for (std::uint32_t r0 = 0u; r0 < T; r0 += kV3AttnRowChunk) {
+                const std::uint32_t r_cnt = std::min(kV3AttnRowChunk, T - r0);
+                if (!vk_ctx_.begin_batch() ||
+                    !record_pass1_chunk(r0, r_cnt, false) ||
+                    !vk_ctx_.submit_and_wait()) {
+                    join_head0();
+                    return false;
+                }
+            }
+            if (!vk_ctx_.begin_batch()) {
+                join_head0();
+                return false;
+            }
+            batch_has_work = false;
+        }
+
+        const bool prj_rot = (prj_w->meta.dtype == MAGI2_DTYPE_W3A8 || prj_w->meta.dtype == MAGI2_DTYPE_W4_INT8);
+        if (prj_rot) {
+            if (!record_v3_convrot256(ws_moe_interm_, ws_rot_x_, T * Qsz, false, batch_has_work) ||
+                !record_v3_linear_slice(*prj_w, nullptr, C, Qsz, 0u, T_A, num_modality,
+                                        sub_span_rows(ws_rot_x_, 0u, T_A, static_cast<std::size_t>(Qsz) * 2u),
+                                        sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                        0u, true, true, true, true, true, 0u, false)) {
+                join_head0();
+                return false;
+            }
+        } else {
+            if (!record_v3_linear_slice(*prj_w, nullptr, C, Qsz, 0u, T_A, num_modality,
+                                        sub_span_rows(ws_moe_interm_, 0u, T_A, static_cast<std::size_t>(Qsz) * 2u),
+                                        sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                        0u, true, true, true, batch_has_work)) {
+                join_head0();
+                return false;
+            }
+        }
+
+        // 2. Transition 1: Attention Exit TP=2 All-Reduce overlapped with prj_w(Half B) + Layer l Dense/MoE Pre!
+        const BufferSpan & prj_x_src = prj_rot ? ws_rot_x_ : ws_moe_interm_;
+        auto produce_attn_B = [&]() -> bool {
+            return record_v3_linear_slice(*prj_w, nullptr, C, Qsz, T_A, T_B, num_modality,
+                                          sub_span_rows(prj_x_src, T_A, T_B, static_cast<std::size_t>(Qsz) * 2u),
+                                          sub_span_rows(ws_branch_out_, T_A, T_B, static_cast<std::size_t>(C) * 2u),
+                                          0u, true, true, true, false, prj_rot, 0u, prj_rot);
+        };
+
+        bool tr1_ok = false;
+        if (is_moe) {
+            tr1_ok = run_v4_tp2_overlapped_pipeline(
+                ws_branch_out_, T, T_A, C, num_modality,
+                produce_attn_B,
+                [&]() { return record_v4_moe_pre_stage1_slice(layer_idx, num_modality, T, 0u, T_A, false); },
+                [&]() { return record_v4_moe_pre_stage2_slice(layer_idx, T, 0u, T_A, false); },
+                [&]() {
+                    return record_v4_moe_pre_stage1_slice(layer_idx, num_modality, T, T_A, T_B, false) &&
+                           record_v4_moe_pre_stage2_slice(layer_idx, T, T_A, T_B, true);
+                },
+                true);
+        } else {
+            tr1_ok = run_v4_tp2_overlapped_pipeline(
+                ws_branch_out_, T, T_A, C, num_modality,
+                produce_attn_B,
+                [&]() { return record_v4_dense_mlp_gu_slice(layer_idx, num_modality, 0u, T_A, false, false); },
+                []() { return true; },
+                [&]() { return record_v4_dense_mlp_gu_slice(layer_idx, num_modality, T_A, T_B, false, true); },
+                false);
+        }
+        if (!tr1_ok) {
+            join_head0();
+            if (last_err_[0] == '\0') {
+                std::snprintf(last_err_, sizeof(last_err_), "v4_tr1_L%u:%s", layer_idx, vk_ctx_.last_error());
+            }
+            return false;
+        }
+
+        // 3. Layer l Mid-Body + Half-A Exit + Transition 2 (overlapped with Half-B Exit & Layer l+1 Attention Pre-QKV + Pass 0!)
+        auto next_attn_s1_A = [&]() -> bool {
+            return has_next ? record_v4_attn_qkv_slice(layer_idx + 1u, next_num_modality, T, 0u, T_A, false, false) : true;
+        };
+        auto next_attn_s2_A = [&]() -> bool {
+            return has_next ? record_v4_attn_pass0_slice(layer_idx + 1u, next_num_modality, ctx, 0u, T_A, false) : true;
+        };
+        auto next_attn_all_B = [&]() -> bool {
+            if (!has_next) return true;
+            return record_v4_attn_qkv_slice(layer_idx + 1u, next_num_modality, T, T_A, T_B, false, true) &&
+                   record_v4_attn_pass0_slice(layer_idx + 1u, next_num_modality, ctx, T_A, T_B, true);
+        };
+
+        if (!is_moe) {
+            const TensorView * dn_w = find_tensor(lpfx + "mlp.down_proj.weight");
+            if (!dn_w || !vk_ctx_.begin_batch()) return false;
+            const std::uint32_t F = hdr_.intermediate_size;
+            const bool dn_rot = (dn_w->meta.dtype == MAGI2_DTYPE_W3A8 || dn_w->meta.dtype == MAGI2_DTYPE_W4_INT8);
+            if (dn_rot) {
+                if (!record_v3_convrot256(ws_scratch_a_, ws_rot_x_, T * F, false, false) ||
+                    !record_v3_linear_slice(*dn_w, nullptr, C, F, 0u, T_A, num_modality,
+                                            sub_span_rows(ws_rot_x_, 0u, T_A, static_cast<std::size_t>(F) * 2u),
+                                            sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                            0u, true, true, true, true, true, 0u, false)) {
+                    return false;
+                }
+            } else {
+                if (!record_v3_linear_slice(*dn_w, nullptr, C, F, 0u, T_A, num_modality,
+                                            sub_span_rows(ws_scratch_a_, 0u, T_A, static_cast<std::size_t>(F) * 2u),
+                                            sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                            0u, true, true, true, false)) {
+                    return false;
+                }
+            }
+            const BufferSpan & dn_x_src = dn_rot ? ws_rot_x_ : ws_scratch_a_;
+            const bool tr2_ok = run_v4_tp2_overlapped_pipeline(
+                ws_branch_out_, T, T_A, C, num_modality,
+                [&]() {
+                    return record_v3_linear_slice(*dn_w, nullptr, C, F, T_A, T_B, num_modality,
+                                                  sub_span_rows(dn_x_src, T_A, T_B, static_cast<std::size_t>(F) * 2u),
+                                                  sub_span_rows(ws_branch_out_, T_A, T_B, static_cast<std::size_t>(C) * 2u),
+                                                  0u, true, true, true, false, dn_rot, 0u, dn_rot);
+                },
+                next_attn_s1_A, next_attn_s2_A, next_attn_all_B, has_next);
+            if (!tr2_ok) {
+                if (last_err_[0] == '\0') {
+                    std::snprintf(last_err_, sizeof(last_err_), "v4_dense_tr2_L%u:%s", layer_idx, vk_ctx_.last_error());
+                }
+                return false;
+            }
+            attn_precomputed = has_next;
+            return true;
+        }
+
+        // Routed MoE 8-head loop (MoE Pre already completed during Transition 1!)
+        join_head0();
+        if (!head0_io_ok) {
+            std::snprintf(last_err_, sizeof(last_err_), "v4_moe_h0_io_L%u_failed", layer_idx);
+            return false;
+        }
+        if (h0_cache_idx >= 0) {
+            gpu_moe_cache_slots_[static_cast<std::size_t>(h0_cache_idx)].populated = true;
+        }
+
+        const TensorView * merge_w = find_tensor(lpfx + "mlp.merge_linear.weight");
+        if (!merge_w) return false;
+        const std::uint32_t mid   = hdr_.split_merge_size;
+        const std::uint32_t H     = hdr_.moe_num_heads;
+        const std::uint32_t E     = hdr_.moe_experts_per_head;
+        const std::uint32_t K     = hdr_.moe_top_k;
+        const std::uint32_t d     = mid / H;
+        const std::uint32_t f_exp = hdr_.moe_expert_interm;
+        const DirectMoeBundleReader & reader = moe_readers_[layer_idx];
+        const Magi2MoeBundleHeader &  mhdr   = reader.header();
+        const std::size_t lut_slot = static_cast<std::size_t>(1u + (layer_idx - hdr_.layer_start));
+        const BufferSpan  cb_span  = make_span(gpu_moe_luts_, lut_slot * MAGI2_QTIP_LUTS_BYTES, 64u);
+
+        const std::size_t split_bytes    = align256(static_cast<std::size_t>(T) * mid * 2u);
+        const std::size_t sorted_x_bytes = align256(static_cast<std::size_t>(T) * K * d * 2u);
+        const std::size_t slot_out_bytes = align256(static_cast<std::size_t>(T) * K * d * 4u);
+        const BufferSpan split_span    = sub_span_bytes(ws_scratch_a_, 0u, split_bytes);
+        const BufferSpan sorted_x_span = sub_span_bytes(ws_scratch_a_, split_bytes, sorted_x_bytes);
+        const BufferSpan slot_out_span = sub_span_bytes(ws_scratch_a_, split_bytes + sorted_x_bytes, slot_out_bytes);
+
+        struct V3HeadPlan {
+            std::vector<std::uint32_t> active_experts;
+            std::vector<std::uint32_t> tiles;
+            std::vector<std::uint32_t> tok_ids;
+            std::vector<float>         probs;
+            std::vector<std::uint32_t> tok_slots;
+            std::uint32_t              e_min = UINT32_MAX;
+            std::uint32_t              e_max = 0;
+        };
+        std::vector<V3HeadPlan> plans(H);
+        const auto * top_eids  = reinterpret_cast<const std::uint32_t *>(ws_router_eids_.ptr);
+        const auto * top_probs = reinterpret_cast<const float *>(ws_router_probs_.ptr);
+
+        struct Asg {
+            std::uint32_t tok;
+            float         prob;
+        };
+        auto bucket_range = [&](std::uint32_t h0, std::uint32_t h1) {
+            std::vector<std::vector<Asg>> buckets(E);
+            std::vector<std::uint32_t> tok_fill(T);
+            for (std::uint32_t h = h0; h < h1; ++h) {
+                for (auto & b : buckets) b.clear();
+                for (std::uint32_t s = 0; s < T; ++s) {
+                    const std::size_t base = (static_cast<std::size_t>(s) * H + h) * K;
+                    for (std::uint32_t k = 0; k < K; ++k) {
+                        const std::uint32_t eid = top_eids[base + k];
+                        if (eid < E) buckets[eid].push_back({s, top_probs[base + k]});
+                    }
+                }
+                V3HeadPlan & hp = plans[h];
+                std::fill(tok_fill.begin(), tok_fill.end(), 0u);
+                hp.tok_ids.reserve(static_cast<std::size_t>(T) * K);
+                hp.probs.reserve(static_cast<std::size_t>(T) * K);
+                hp.tok_slots.assign(static_cast<std::size_t>(T) * K, 0u);
+                hp.active_experts.reserve(E);
+                hp.tiles.reserve(((static_cast<std::size_t>(T) * K) / 64u + E + 4u) * 4u);
+                for (std::uint32_t e = 0; e < E; ++e) {
+                    if (buckets[e].empty()) continue;
+                    if (e < hp.e_min) hp.e_min = e;
+                    if (e > hp.e_max) hp.e_max = e;
+                }
+                const bool full_span = (h == 0u || find_moe_cache_slot(layer_idx, h) >= 0);
+                const std::uint32_t base_e = full_span ? 0u : hp.e_min;
+                for (std::uint32_t e = 0; e < E; ++e) {
+                    if (buckets[e].empty()) continue;
+                    const std::uint32_t active_slot = static_cast<std::uint32_t>(hp.active_experts.size());
+                    hp.active_experts.push_back(e - base_e);
+                    const std::uint32_t exp_a0  = static_cast<std::uint32_t>(hp.tok_ids.size());
+                    const std::uint32_t exp_cnt = static_cast<std::uint32_t>(buckets[e].size());
+                    for (const auto & asg : buckets[e]) {
+                        const std::uint32_t flat_idx = static_cast<std::uint32_t>(hp.tok_ids.size());
+                        hp.tok_ids.push_back(asg.tok);
+                        hp.probs.push_back(asg.prob);
+                        hp.tok_slots[static_cast<std::size_t>(asg.tok) * K + tok_fill[asg.tok]++] = flat_idx;
+                    }
+                    for (std::uint32_t off = 0u; off < exp_cnt; off += 64u) {
+                        hp.tiles.push_back(active_slot);
+                        hp.tiles.push_back(exp_a0 + off);
+                        hp.tiles.push_back(std::min(64u, exp_cnt - off));
+                        hp.tiles.push_back(0u);
+                    }
+                }
+            }
+        };
+        if (H >= 4u && T >= 64u) {
+            std::thread b_thrs[4];
+            for (std::uint32_t ti = 0; ti < 4u; ++ti) {
+                b_thrs[ti] = std::thread(bucket_range, (H * ti) / 4u, (H * (ti + 1u)) / 4u);
+            }
+            for (std::uint32_t ti = 0; ti < 4u; ++ti) b_thrs[ti].join();
+        } else {
+            bucket_range(0u, H);
+        }
+
+        auto stream_v3_head = [&](std::uint32_t h_idx) -> bool {
+            const V3HeadPlan & hp = plans[h_idx];
+            if (hp.e_min > hp.e_max) return true;
+            const int cidx = find_moe_cache_slot(layer_idx, h_idx);
+            if (cidx >= 0) {
+                MoeCacheSlot & cs = gpu_moe_cache_slots_[static_cast<std::size_t>(cidx)];
+                if (cs.populated) return true;
+                const bool ok = reader.read_expert_span_raw(
+                    h_idx * E, E, gpu_moe_cache_banks_[cs.bank_idx].mapped + cs.byte_off, cs.byte_len);
+                if (ok) cs.populated = true;
+                return ok;
+            }
+            const std::uint32_t span_cnt = hp.e_max - hp.e_min + 1u;
+            UmaBuffer & dst_ring = gpu_moe_ring_[h_idx & 1u];
+            return reader.read_expert_span_raw(h_idx * E + hp.e_min, span_cnt, dst_ring.mapped, dst_ring.size);
+        };
+
+        for (std::uint32_t h = 0; h < H; ++h) {
+            bool next_ok = true;
+            std::thread prefetch_thr;
+            if (h + 1u < H) {
+                prefetch_thr = std::thread([&, next_h = h + 1u]() {
+                    next_ok = stream_v3_head(next_h);
+                });
+            }
+
+            const V3HeadPlan & hp = plans[h];
+            const std::uint32_t n_act      = static_cast<std::uint32_t>(hp.active_experts.size());
+            const std::uint32_t n_asg_head = static_cast<std::uint32_t>(hp.tok_ids.size());
+            const std::uint32_t num_tiles  = static_cast<std::uint32_t>(hp.tiles.size() >> 2u);
+            const std::size_t act_bytes    = n_act * sizeof(std::uint32_t);
+            const std::size_t tiles_bytes  = hp.tiles.size() * sizeof(std::uint32_t);
+            if (num_tiles > 0 && n_asg_head > 0 && n_act > 0) {
+                std::memcpy(ws_moe_idx_.ptr, hp.active_experts.data(), act_bytes);
+                std::memcpy(ws_moe_idx_.ptr + act_bytes, hp.tiles.data(), tiles_bytes);
+                std::memcpy(ws_moe_idx_.ptr + act_bytes + tiles_bytes, hp.tok_ids.data(), n_asg_head * sizeof(std::uint32_t));
+                std::memcpy(ws_moe_probs_.ptr, hp.probs.data(), n_asg_head * sizeof(float));
+            }
+            if (!hp.tok_slots.empty()) {
+                std::memcpy(ws_moe_slots_.ptr, hp.tok_slots.data(), hp.tok_slots.size() * sizeof(std::uint32_t));
+            }
+
+            if (!vk_ctx_.begin_batch()) {
+                if (prefetch_thr.joinable()) prefetch_thr.join();
+                return false;
+            }
+
+            bool need_bar = false;
+            if (num_tiles > 0 && n_asg_head > 0 && n_act > 0 && hp.e_min <= hp.e_max) {
+                const int cidx = find_moe_cache_slot(layer_idx, h);
+                const BufferSpan src_ring = (cidx >= 0)
+                    ? make_span(gpu_moe_cache_banks_[gpu_moe_cache_slots_[static_cast<std::size_t>(cidx)].bank_idx],
+                                gpu_moe_cache_slots_[static_cast<std::size_t>(cidx)].byte_off,
+                                gpu_moe_cache_slots_[static_cast<std::size_t>(cidx)].byte_len)
+                    : make_span(gpu_moe_ring_[h & 1u]);
+                const BufferSpan act_span   = sub_span_bytes(ws_moe_idx_, 0u, act_bytes);
+                const BufferSpan tiles_span = sub_span_bytes(ws_moe_idx_, act_bytes, tiles_bytes);
+                const std::uint32_t tok_ids_u32_off = static_cast<std::uint32_t>((act_bytes + tiles_bytes) >> 2u);
+
+                {
+                    BufferSpan pspans[6] = {split_span, ws_moe_idx_, sorted_x_span, ws_dummy_, ws_dummy_, ws_mod_};
+                    PushV3Util ppc{};
+                    ppc.op_mode        = 3u;
+                    ppc.rows_or_tokens = n_asg_head;
+                    ppc.cols_or_dim    = d;
+                    ppc.param_a        = h;
+                    ppc.param_b        = H;
+                    ppc.param_e        = tok_ids_u32_off;
+                    std::uint32_t pgx = 0u, pgy = 0u;
+                    split_wg_2d((n_asg_head * (d >> 3u) + 255u) >> 8u, pgx, pgy);
+                    if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, pspans, 6u, &ppc, sizeof(ppc), pgx, pgy, 1u, false)) {
+                        if (prefetch_thr.joinable()) prefetch_thr.join();
+                        return false;
+                    }
+                }
+                {
+                    BufferSpan uspans[6] = {src_ring, cb_span, ws_w_i8_, ws_w_sc_, act_span, ws_mod_};
+                    PushV3Util upc{};
+                    upc.op_mode        = 1u;
+                    upc.rows_or_tokens = 2u * f_exp;
+                    upc.cols_or_dim    = d;
+                    upc.param_a        = 3u;
+                    upc.param_b        = static_cast<std::uint32_t>(mhdr.expert_stride_bytes);
+                    upc.param_c        = 0u;
+                    upc.param_d        = n_act;
+                    upc.param_e        = 0u;
+                    const std::uint32_t items_gu = (2u * f_exp) * (d >> 3u);
+                    if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, uspans, 6u, &upc, sizeof(upc),
+                                                 (items_gu + 255u) >> 8u, n_act, 1u, false)) {
+                        if (prefetch_thr.joinable()) prefetch_thr.join();
+                        return false;
+                    }
+                }
+                {
+                    BufferSpan gspans[6] = {ws_w_i8_, ws_w_sc_, sorted_x_span, ws_moe_interm_, tiles_span, ws_moe_probs_};
+                    PushV3Gemm gpc{};
+                    gpc.num_rows            = num_tiles;
+                    gpc.in_features         = d;
+                    gpc.out_features        = f_exp;
+                    gpc.weight_dtype        = 0u;
+                    gpc.op_mode             = 2u;
+                    gpc.flags               = 1u | 2u;
+                    gpc.moe_rows_per_expert = 2u * f_exp;
+                    if (!vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc),
+                                                 (f_exp + 63u) >> 6u, num_tiles, 1u, true)) {
+                        if (prefetch_thr.joinable()) prefetch_thr.join();
+                        return false;
+                    }
+                }
+                if (!record_v3_convrot256(ws_moe_interm_, ws_moe_interm_, n_asg_head * f_exp, false, true)) {
+                    if (prefetch_thr.joinable()) prefetch_thr.join();
+                    return false;
+                }
+                {
+                    BufferSpan uspans[6] = {src_ring, cb_span, ws_w_i8_, ws_w_sc_, act_span, ws_mod_};
+                    PushV3Util upc{};
+                    upc.op_mode        = 1u;
+                    upc.rows_or_tokens = d;
+                    upc.cols_or_dim    = f_exp;
+                    upc.param_a        = 3u;
+                    upc.param_b        = static_cast<std::uint32_t>(mhdr.expert_stride_bytes);
+                    upc.param_c        = 8u;
+                    upc.param_d        = n_act;
+                    upc.param_e        = static_cast<std::uint32_t>(mhdr.gate_up_bytes);
+                    const std::uint32_t items_dn = d * (f_exp >> 3u);
+                    if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, uspans, 6u, &upc, sizeof(upc),
+                                                 (items_dn + 255u) >> 8u, n_act, 1u, false)) {
+                        if (prefetch_thr.joinable()) prefetch_thr.join();
+                        return false;
+                    }
+                }
+                {
+                    BufferSpan gspans[6] = {ws_w_i8_, ws_w_sc_, ws_moe_interm_, slot_out_span, tiles_span, ws_moe_probs_};
+                    PushV3Gemm gpc{};
+                    gpc.num_rows            = num_tiles;
+                    gpc.in_features         = f_exp;
+                    gpc.out_features        = d;
+                    gpc.weight_dtype        = 0u;
+                    gpc.op_mode             = 3u;
+                    gpc.flags               = 1u;
+                    gpc.moe_rows_per_expert = d;
+                    if (!vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc),
+                                                 (d + 127u) >> 7u, num_tiles, 1u, true)) {
+                        if (prefetch_thr.joinable()) prefetch_thr.join();
+                        return false;
+                    }
+                }
+                need_bar = true;
+            }
+
+            {
+                BufferSpan gspans[6] = {slot_out_span, ws_moe_slots_, ws_scratch_b_, ws_dummy_, ws_dummy_, ws_mod_};
+                PushV3Util gpc{};
+                gpc.op_mode        = 4u;
+                gpc.rows_or_tokens = T;
+                gpc.cols_or_dim    = d;
+                gpc.param_a        = h;
+                gpc.param_b        = H;
+                gpc.param_e        = (num_tiles > 0 && n_asg_head > 0 && n_act > 0) ? K : 0u;
+                std::uint32_t ggx = 0u, ggy = 0u;
+                split_wg_2d((T * (d >> 1u) + 255u) >> 8u, ggx, ggy);
+                if (!vk_ctx_.record_dispatch(kPipeV3UnpackRot, gspans, 6u, &gpc, sizeof(gpc), ggx, ggy, 1u, need_bar)) {
+                    if (prefetch_thr.joinable()) prefetch_thr.join();
+                    return false;
+                }
+            }
+
+            if (h + 1u < H) {
+                const bool gpu_ok = vk_ctx_.submit_and_wait();
+                if (prefetch_thr.joinable()) prefetch_thr.join();
+                if (!gpu_ok || !next_ok) {
+                    std::snprintf(last_err_, sizeof(last_err_), "v4_moe_H%u_L%u:gpu=%d(%s)_io=%d",
+                                  h, layer_idx, gpu_ok ? 1 : 0, vk_ctx_.last_error(), next_ok ? 1 : 0);
+                    return false;
+                }
+            } else {
+                if (prefetch_thr.joinable()) prefetch_thr.join();
+                const bool merge_rot = (merge_w->meta.dtype == MAGI2_DTYPE_W3A8 || merge_w->meta.dtype == MAGI2_DTYPE_W4_INT8);
+                if (merge_rot) {
+                    if (!record_v3_convrot256(ws_scratch_b_, ws_rot_x_, T * mid, false, true) ||
+                        !record_v3_linear_slice(*merge_w, nullptr, C, mid, 0u, T_A, 1u,
+                                                sub_span_rows(ws_rot_x_, 0u, T_A, static_cast<std::size_t>(mid) * 2u),
+                                                sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                                0u, true, true, true, true, true, 0u, false)) {
+                        return false;
+                    }
+                } else {
+                    if (!record_v3_linear_slice(*merge_w, nullptr, C, mid, 0u, T_A, 1u,
+                                                sub_span_rows(ws_scratch_b_, 0u, T_A, static_cast<std::size_t>(mid) * 2u),
+                                                sub_span_rows(ws_branch_out_, 0u, T_A, static_cast<std::size_t>(C) * 2u),
+                                                0u, true, true, true, true)) {
+                        return false;
+                    }
+                }
+                if (!record_v4_3way_combine_slice(0u, T_A, C, true)) {
+                    return false;
+                }
+                const BufferSpan & mrg_x_src = merge_rot ? ws_rot_x_ : ws_scratch_b_;
+                const bool tr2_ok = run_v4_tp2_overlapped_pipeline(
+                    ws_branch_out_, T, T_A, C, num_modality,
+                    [&]() {
+                        return record_v3_linear_slice(*merge_w, nullptr, C, mid, T_A, T_B, 1u,
+                                                      sub_span_rows(mrg_x_src, T_A, T_B, static_cast<std::size_t>(mid) * 2u),
+                                                      sub_span_rows(ws_branch_out_, T_A, T_B, static_cast<std::size_t>(C) * 2u),
+                                                      0u, true, true, true, false, merge_rot, 0u, merge_rot) &&
+                               record_v4_3way_combine_slice(T_A, T_B, C, true);
+                    },
+                    next_attn_s1_A, next_attn_s2_A, next_attn_all_B, has_next);
+                if (!tr2_ok) {
+                    if (last_err_[0] == '\0') {
+                        std::snprintf(last_err_, sizeof(last_err_), "v4_moe_tr2_L%u:%s", layer_idx, vk_ctx_.last_error());
+                    }
+                    return false;
+                }
+                attn_precomputed = has_next;
+            }
+        }
+        return true;
     }
 
     bool record_v3_attention_block(
@@ -1903,18 +3076,22 @@ private:
                    record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, false);
         }
 
-        // Fast GPU Aligned-Q8 (36 B / 32 elems) Full-Duplex Ring All-Reduce with 100% bit-identical TP0/TP1 sync
-        const std::size_t pkt_bytes = static_cast<std::size_t>(half_blocks) * 36u;
+        // Fast GPU Aligned-Q8 (36 B/blk) or Aligned-Q4 (20 B/blk) Full-Duplex Ring All-Reduce with 100% bit-identical TP0/TP1 sync
+        const bool is_q4 = (tp_comm_.wire_dtype == MAGI2_DTYPE_Q4_0);
+        const std::uint32_t q_flag    = is_q4 ? 1u : 0u;
+        const std::size_t   blk_bytes = is_q4 ? 20u : 36u;
+        const std::size_t   pkt_bytes = static_cast<std::size_t>(half_blocks) * blk_bytes;
         std::uint32_t bgx = 0u, bgy = 0u;
         split_wg_2d((half_blocks + 255u) >> 8u, bgx, bgy);
 
-        // Phase 1a: Fuse send-half Q8 encode onto current open batch before submit
+        // Phase 1a: Fuse send-half Q8/Q4 encode onto current open batch before submit
         {
             BufferSpan enc_spans[6] = {branch_bf16, ws_dummy_, ws_wire_tx_, ws_dummy_, ws_inv_perm_, ws_mod_};
             PushV3Util epc{};
             epc.op_mode        = 0u;
             epc.rows_or_tokens = half_blocks;
             epc.param_a        = send_u32;
+            epc.param_e        = q_flag;
             if (!vk_ctx_.record_dispatch(kPipeV3Comm, enc_spans, 6u, &epc, sizeof(epc), bgx, bgy, 1u, true) ||
                 !vk_ctx_.submit_and_wait()) {
                 return false;
@@ -1926,7 +3103,7 @@ private:
             std::snprintf(last_err_, sizeof(last_err_), "tp2_rs_exchange_failed(errno=%d)", errno);
             return false;
         }
-        // Phase 1c: Single-dispatch GPU Decode + BF16 Sum + Re-Encode tx Q8 + Exact Local BF16 Writeback
+        // Phase 1c: Single-dispatch GPU Decode + BF16 Sum + Re-Encode tx Q8/Q4 + Exact Local BF16 Writeback
         {
             BufferSpan rs_spans[6] = {ws_wire_rx_, branch_bf16, branch_bf16, ws_wire_tx_, ws_inv_perm_, ws_mod_};
             PushV3Util rpc{};
@@ -1935,6 +3112,7 @@ private:
             rpc.param_a        = own_u32;
             rpc.param_b        = 1u;
             rpc.param_c        = 1u;
+            rpc.param_e        = q_flag;
             if (!vk_ctx_.begin_batch() ||
                 !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc, sizeof(rpc), bgx, bgy, 1u, false) ||
                 !vk_ctx_.submit_and_wait()) {
@@ -1947,7 +3125,7 @@ private:
             std::snprintf(last_err_, sizeof(last_err_), "tp2_ag_exchange_failed(errno=%d)", errno);
             return false;
         }
-        // Phase 2b: Fuse recv-half Q8 decode + mHC.post into next open batch
+        // Phase 2b: Fuse recv-half Q8/Q4 decode + mHC.post into next open batch
         {
             BufferSpan ag_spans[6] = {ws_wire_rx_, ws_dummy_, branch_bf16, ws_dummy_, ws_inv_perm_, ws_mod_};
             PushV3Util apc{};
@@ -1956,6 +3134,7 @@ private:
             apc.param_a        = send_u32;
             apc.param_b        = 0u;
             apc.param_c        = 0u;
+            apc.param_e        = q_flag;
             return vk_ctx_.begin_batch() &&
                    vk_ctx_.record_dispatch(kPipeV3Comm, ag_spans, 6u, &apc, sizeof(apc), bgx, bgy, 1u, false) &&
                    record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, true);
@@ -2350,7 +3529,7 @@ private:
                     gpc.flags               = 1u | 2u; // x_bf16 | y_bf16
                     gpc.moe_rows_per_expert = 2u * f_exp;
                     if (!vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc),
-                                                 (f_exp + 31u) >> 5u, num_tiles, 1u, true)) {
+                                                 (f_exp + 63u) >> 6u, num_tiles, 1u, true)) {
                         if (prefetch_thr.joinable()) prefetch_thr.join();
                         return false;
                     }
@@ -2392,7 +3571,7 @@ private:
                     gpc.flags               = 1u; // x_bf16, y_f32
                     gpc.moe_rows_per_expert = d;
                     if (!vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc),
-                                                 (d + 63u) >> 6u, num_tiles, 1u, true)) {
+                                                 (d + 127u) >> 7u, num_tiles, 1u, true)) {
                         if (prefetch_thr.joinable()) prefetch_thr.join();
                         return false;
                     }
@@ -2472,6 +3651,10 @@ private:
             std::memcpy(ws_streams_.ptr, hidden_sorted_ptr, static_cast<std::size_t>(T) * W * sizeof(float));
         }
 
+        const bool v4_ov = v3 && can_v4_overlap_tp2(T);
+        const std::uint32_t v4_T_A = ((T / 2u) + 63u) & ~63u;
+        bool v4_attn_precomputed = false;
+
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
             if (active_layer_ctr_) active_layer_ctr_->store(l, std::memory_order_relaxed);
             const std::string pfx = "block.layers." + std::to_string(l) + ".";
@@ -2480,7 +3663,18 @@ private:
             const std::uint32_t num_modality = (mhc_a_w->meta.shape[0] > 24u) ? MAGI2_NUM_MODALITIES : 1u;
             const bool is_moe = (find_tensor(pfx + "mlp.split_linear.weight") != nullptr);
 
-            if (is_moe) {
+            if (v4_ov) {
+                const bool has_next = (l + 1u <= hdr_.layer_end_inclusive);
+                std::uint32_t next_num_modality = 1u;
+                if (has_next) {
+                    const TensorView * next_mhc_a = find_tensor("block.layers." + std::to_string(l + 1u) + ".mhc_attn.proj.weight");
+                    if (!next_mhc_a) return false;
+                    next_num_modality = (next_mhc_a->meta.shape[0] > 24u) ? MAGI2_NUM_MODALITIES : 1u;
+                }
+                if (!run_v4_overlapped_layer(l, num_modality, is_moe, has_next, next_num_modality, v4_T_A, ctx, v4_attn_precomputed)) {
+                    return false;
+                }
+            } else if (is_moe) {
                 const bool moe_ok = v3 ? run_v3_moe_layer(l, num_modality, ctx)
                                        : run_gpu_moe_layer(l, num_modality, ctx);
                 if (!moe_ok) return false;
@@ -3355,6 +4549,7 @@ private:
     UmaBuffer                          ws_scratch_bcd_buf_;
     UmaBuffer                          ws_moe_buf_;
     UmaBuffer                          ws_v3_buf_;
+    UmaBuffer                          ws_tp_wire_buf_;
     std::uint32_t                      ws_cap_tokens_ = 0;
     BufferSpan                         ws_streams_{};
     BufferSpan                         ws_branch_in_{};

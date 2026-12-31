@@ -46,97 +46,98 @@ uint pack_bf16x2(float f0, float f1) {
     return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
 }
 
+float deq_qval(int qi, bool is_q4, float d) {
+    if (!is_q4) return float(qi) * d;
+    const float t = float(qi) * (1.0 / 7.0);
+    return t * (0.35 + 0.65 * abs(t)) * d;
+}
+
+int enc_qval(float v, bool is_q4, float inv_d) {
+    if (!is_q4) return clamp(int(roundEven(v * inv_d)), -127, 127);
+    const float y = min(abs(v) * inv_d, 1.0);
+    const float t = (sqrt(0.1225 + 2.6 * y) - 0.35) * (7.0 / 1.3);
+    const int mag = clamp(int(roundEven(t)), 0, 7);
+    return (v < 0.0) ? -mag : mag;
+}
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint wg_flat = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint gid = wg_flat * 256u + tid;
 
-    // op_mode 0: Encode `count` 32-element BF16 blocks starting at u32 offset `param_a` in src_a -> dst_a (9 u32/blk)
-    if (pc.op_mode == 0u) {
+    // Unified op_mode 0 (Encode) & op_mode 1 (Decode [+ Sum] [+ Re-Encode]) for Aligned-Q8 (36 B/blk) & Analytical-NF4 (20 B/blk)
+    if (pc.op_mode <= 1u) {
         if (gid >= pc.count) return;
         const uint b_u32 = pc.param_a + gid * 16u;
+        const bool is_q4 = (pc.param_e != 0u);
+        const float qdiv = is_q4 ? 1.0 : 127.0;
+        const uint q_str = is_q4 ? 5u : 9u;
+        const uint q_base = gid * q_str;
+
+        if (pc.op_mode == 1u) {
+            const float d_in = uintBitsToFloat(src_a[q_base]);
+            float amax = 0.0;
+            for (uint i = 0u; i < 16u; ++i) {
+                const int qw = int(src_a[q_base + 1u + (is_q4 ? (i >> 2u) : (i >> 1u))]);
+                const int sh = int(is_q4 ? ((i & 3u) * 8u) : ((i & 1u) * 16u));
+                float f0 = deq_qval(bitfieldExtract(qw, sh, is_q4 ? 4 : 8), is_q4, d_in);
+                float f1 = deq_qval(bitfieldExtract(qw, sh + (is_q4 ? 4 : 8), is_q4 ? 4 : 8), is_q4, d_in);
+                if (pc.param_b != 0u) {
+                    const uint w = src_b[b_u32 + i];
+                    f0 += uintBitsToFloat(w << 16u);
+                    f1 += uintBitsToFloat(w & 0xFFFF0000u);
+                }
+                const uint p = pack_bf16x2(f0, f1);
+                dst_a[b_u32 + i] = p;
+                if (pc.param_c != 0u) {
+                    amax = max(amax, max(abs(uintBitsToFloat(p << 16u)), abs(uintBitsToFloat(p & 0xFFFF0000u))));
+                }
+            }
+            if (pc.param_c == 0u) return;
+
+            const float d_out = amax / qdiv;
+            const float inv_d = (d_out > 0.0) ? (1.0 / d_out) : 0.0;
+            dst_b[q_base] = floatBitsToUint(d_out);
+            const uint n_words = is_q4 ? 4u : 8u;
+            const uint pairs_per_w = is_q4 ? 4u : 2u;
+            const uint bits = is_q4 ? 4u : 8u;
+            const uint mask = is_q4 ? 0xFu : 0xFFu;
+            for (uint g = 0u; g < n_words; ++g) {
+                uint pk = 0u;
+                for (uint j = 0u; j < pairs_per_w; ++j) {
+                    const uint idx = b_u32 + g * pairs_per_w + j;
+                    const uint w = dst_a[idx];
+                    const int i0 = enc_qval(uintBitsToFloat(w << 16u), is_q4, inv_d);
+                    const int i1 = enc_qval(uintBitsToFloat(w & 0xFFFF0000u), is_q4, inv_d);
+                    pk |= ((uint(i0) & mask) << (2u * j * bits)) | ((uint(i1) & mask) << ((2u * j + 1u) * bits));
+                    dst_a[idx] = pack_bf16x2(deq_qval(i0, is_q4, d_out), deq_qval(i1, is_q4, d_out));
+                }
+                dst_b[q_base + 1u + g] = pk;
+            }
+            return;
+        }
+
         float amax = 0.0;
         for (uint i = 0u; i < 16u; ++i) {
             const uint w = src_a[b_u32 + i];
             amax = max(amax, max(abs(uintBitsToFloat(w << 16u)), abs(uintBitsToFloat(w & 0xFFFF0000u))));
         }
-        const float d = amax * (1.0 / 127.0);
+        const float d = amax / qdiv;
         const float inv_d = (d > 0.0) ? (1.0 / d) : 0.0;
-        const uint q_base = gid * 9u;
         dst_a[q_base] = floatBitsToUint(d);
-        for (uint g = 0u; g < 8u; ++g) {
-            const uint w0 = src_a[b_u32 + 2u * g + 0u];
-            const uint w1 = src_a[b_u32 + 2u * g + 1u];
-            const uint q0 = uint(clamp(int(roundEven(uintBitsToFloat(w0 << 16u) * inv_d)), -127, 127)) & 0xFFu;
-            const uint q1 = uint(clamp(int(roundEven(uintBitsToFloat(w0 & 0xFFFF0000u) * inv_d)), -127, 127)) & 0xFFu;
-            const uint q2 = uint(clamp(int(roundEven(uintBitsToFloat(w1 << 16u) * inv_d)), -127, 127)) & 0xFFu;
-            const uint q3 = uint(clamp(int(roundEven(uintBitsToFloat(w1 & 0xFFFF0000u) * inv_d)), -127, 127)) & 0xFFu;
-            dst_a[q_base + 1u + g] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
-        }
-        return;
-    }
-
-    // op_mode 1: Fused Decode Aligned-Q8 (src_a) [+ BF16 Add (src_b if param_b != 0)] -> dst_a (BF16)
-    //            AND if param_c != 0 (Reduce-Scatter owner): re-encode summed BF16 -> dst_b (tx Q8) AND
-    //            write exact dequantized BF16 into dst_a so TP0 & TP1 remain 100% bit-identical!
-    if (pc.op_mode == 1u) {
-        if (gid >= pc.count) return;
-        const uint b_u32 = pc.param_a + gid * 16u;
-        const uint q_base = gid * 9u;
-        const float d_in = uintBitsToFloat(src_a[q_base]);
-
-        if (pc.param_c == 0u) {
-            for (uint g = 0u; g < 8u; ++g) {
-                const int qw = int(src_a[q_base + 1u + g]);
-                float f0 = float(bitfieldExtract(qw,  0, 8)) * d_in;
-                float f1 = float(bitfieldExtract(qw,  8, 8)) * d_in;
-                float f2 = float(bitfieldExtract(qw, 16, 8)) * d_in;
-                float f3 = float(bitfieldExtract(qw, 24, 8)) * d_in;
-                if (pc.param_b != 0u) {
-                    const uint w0 = src_b[b_u32 + 2u * g + 0u];
-                    const uint w1 = src_b[b_u32 + 2u * g + 1u];
-                    f0 += uintBitsToFloat(w0 << 16u);
-                    f1 += uintBitsToFloat(w0 & 0xFFFF0000u);
-                    f2 += uintBitsToFloat(w1 << 16u);
-                    f3 += uintBitsToFloat(w1 & 0xFFFF0000u);
-                }
-                dst_a[b_u32 + 2u * g + 0u] = pack_bf16x2(f0, f1);
-                dst_a[b_u32 + 2u * g + 1u] = pack_bf16x2(f2, f3);
+        const uint n_words = is_q4 ? 4u : 8u;
+        const uint pairs_per_w = is_q4 ? 4u : 2u;
+        const uint bits = is_q4 ? 4u : 8u;
+        const uint mask = is_q4 ? 0xFu : 0xFFu;
+        for (uint g = 0u; g < n_words; ++g) {
+            uint pk = 0u;
+            for (uint j = 0u; j < pairs_per_w; ++j) {
+                const uint w = src_a[b_u32 + g * pairs_per_w + j];
+                const int i0 = enc_qval(uintBitsToFloat(w << 16u), is_q4, inv_d);
+                const int i1 = enc_qval(uintBitsToFloat(w & 0xFFFF0000u), is_q4, inv_d);
+                pk |= ((uint(i0) & mask) << (2u * j * bits)) | ((uint(i1) & mask) << ((2u * j + 1u) * bits));
             }
-            return;
-        }
-
-        // Reduce-Scatter owner path: sum -> BF16 round -> find amax -> encode tx Q8 in dst_b -> write exact deq BF16 in dst_a
-        float amax = 0.0;
-        for (uint g = 0u; g < 8u; ++g) {
-            const int qw = int(src_a[q_base + 1u + g]);
-            const uint w0 = src_b[b_u32 + 2u * g + 0u];
-            const uint w1 = src_b[b_u32 + 2u * g + 1u];
-            const uint p0 = pack_bf16x2(
-                uintBitsToFloat(w0 << 16u) + float(bitfieldExtract(qw, 0, 8)) * d_in,
-                uintBitsToFloat(w0 & 0xFFFF0000u) + float(bitfieldExtract(qw, 8, 8)) * d_in);
-            const uint p1 = pack_bf16x2(
-                uintBitsToFloat(w1 << 16u) + float(bitfieldExtract(qw, 16, 8)) * d_in,
-                uintBitsToFloat(w1 & 0xFFFF0000u) + float(bitfieldExtract(qw, 24, 8)) * d_in);
-            dst_a[b_u32 + 2u * g + 0u] = p0;
-            dst_a[b_u32 + 2u * g + 1u] = p1;
-            amax = max(amax, max(abs(uintBitsToFloat(p0 << 16u)), abs(uintBitsToFloat(p0 & 0xFFFF0000u))));
-            amax = max(amax, max(abs(uintBitsToFloat(p1 << 16u)), abs(uintBitsToFloat(p1 & 0xFFFF0000u))));
-        }
-        const float d_out = amax * (1.0 / 127.0);
-        const float inv_d = (d_out > 0.0) ? (1.0 / d_out) : 0.0;
-        dst_b[q_base] = floatBitsToUint(d_out);
-        for (uint g = 0u; g < 8u; ++g) {
-            const uint w0 = dst_a[b_u32 + 2u * g + 0u];
-            const uint w1 = dst_a[b_u32 + 2u * g + 1u];
-            const int i0 = clamp(int(roundEven(uintBitsToFloat(w0 << 16u) * inv_d)), -127, 127);
-            const int i1 = clamp(int(roundEven(uintBitsToFloat(w0 & 0xFFFF0000u) * inv_d)), -127, 127);
-            const int i2 = clamp(int(roundEven(uintBitsToFloat(w1 << 16u) * inv_d)), -127, 127);
-            const int i3 = clamp(int(roundEven(uintBitsToFloat(w1 & 0xFFFF0000u) * inv_d)), -127, 127);
-            dst_b[q_base + 1u + g] = (uint(i0) & 0xFFu) | ((uint(i1) & 0xFFu) << 8u) |
-                                     ((uint(i2) & 0xFFu) << 16u) | ((uint(i3) & 0xFFu) << 24u);
-            dst_a[b_u32 + 2u * g + 0u] = pack_bf16x2(float(i0) * d_out, float(i1) * d_out);
-            dst_a[b_u32 + 2u * g + 1u] = pack_bf16x2(float(i2) * d_out, float(i3) * d_out);
+            dst_a[q_base + 1u + g] = pk;
         }
         return;
     }

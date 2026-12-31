@@ -1481,7 +1481,8 @@ class TestPS5Magi2Suite(unittest.TestCase):
 
                 for w_dt, label, min_cos in (
                     (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS", 0.9996),
-                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_ALIGNED_GPU", 0.9995),
+                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V4", 0.9995),
+                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V4", 0.9600),
                 ):
                     shdr = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, w_dt, 208, 0)
                     req_body = b"".join(

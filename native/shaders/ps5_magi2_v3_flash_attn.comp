@@ -173,9 +173,9 @@ void main() {
 
     float m_i[4] = float[4](-1.0e30, -1.0e30, -1.0e30, -1.0e30);
     float l_i[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    float acc[4][8];
+    vec2 acc[4][4];
     for (uint r = 0u; r < 4u; ++r) {
-        for (uint c = 0u; c < 8u; ++c) acc[r][c] = 0.0;
+        for (uint p = 0u; p < 4u; ++p) acc[r][p] = vec2(0.0);
     }
 
     const bool use_spark = ((pc.num_modality & 0x10000u) != 0u);
@@ -229,27 +229,25 @@ void main() {
         memoryBarrierShared();
         barrier();
 
-        for (uint j = 0u; j < cnt; ++j) {
-            float vj[8];
-            for (uint p = 0u; p < 4u; ++p) {
-                const vec2 vp = vec2(s_kv[j][u_base + p]);
-                vj[2u * p + 0u] = vp.x;
-                vj[2u * p + 1u] = vp.y;
+        for (uint r = 0u; r < 4u; ++r) {
+            float m_blk = m_i[r];
+            for (uint j = 0u; j < cnt; ++j) m_blk = max(m_blk, s_scores[qi_base + r][j]);
+            if (m_blk > m_i[r]) {
+                const float alpha = exp(m_i[r] - m_blk);
+                l_i[r] *= alpha;
+                for (uint p = 0u; p < 4u; ++p) acc[r][p] *= alpha;
+                m_i[r] = m_blk;
             }
-            for (uint r = 0u; r < 4u; ++r) {
-                const float score = s_scores[qi_base + r][j];
-                float p = 1.0;
-                if (score > m_i[r]) {
-                    const float alpha = exp(m_i[r] - score);
-                    l_i[r] *= alpha;
-                    for (uint c = 0u; c < 8u; ++c) acc[r][c] *= alpha;
-                    m_i[r] = score;
-                } else {
-                    p = exp(score - m_i[r]);
-                }
-                l_i[r] += p;
-                for (uint c = 0u; c < 8u; ++c) acc[r][c] = fma(p, vj[c], acc[r][c]);
+            f16vec2 pv[4] = f16vec2[4](f16vec2(0.0), f16vec2(0.0), f16vec2(0.0), f16vec2(0.0));
+            float l_tile = 0.0;
+            for (uint j = 0u; j < cnt; ++j) {
+                const float pf = exp(s_scores[qi_base + r][j] - m_blk);
+                l_tile += pf;
+                const f16vec2 pw = f16vec2(pf);
+                for (uint p = 0u; p < 4u; ++p) pv[p] = fma(pw, s_kv[j][u_base + p], pv[p]);
             }
+            l_i[r] += l_tile;
+            for (uint p = 0u; p < 4u; ++p) acc[r][p] += vec2(pv[p]);
         }
         barrier();
     }
@@ -269,8 +267,8 @@ void main() {
         const uint dst_u32 = (sorted_row * pc.num_heads_q + q_head) * 64u + u_base;
         for (uint p = 0u; p < 4u; ++p) {
             out_u32[dst_u32 + p] = pack_bf16x2(
-                round_bf16(acc[r][2u * p + 0u] * pre_gate) * gate_sig,
-                round_bf16(acc[r][2u * p + 1u] * pre_gate) * gate_sig);
+                round_bf16(acc[r][p].x * pre_gate) * gate_sig,
+                round_bf16(acc[r][p].y * pre_gate) * gate_sig);
         }
     }
 }
