@@ -31,10 +31,18 @@ import convert_magi2 as converter
 import stage_magi2_runtime as stager
 
 
+_USED_TEST_PORTS: set[int] = set()
+
+
 def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if port not in _USED_TEST_PORTS:
+            _USED_TEST_PORTS.add(port)
+            return port
+    raise RuntimeError("Unable to allocate unique ephemeral TCP port")
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -357,6 +365,14 @@ class TestPS5Magi2Suite(unittest.TestCase):
         self.assertNotEqual(app_cfg["title_id"], "PPSA99195")
         self.assertEqual(app_cfg["http_port"], 8090)
         self.assertEqual(app_cfg["dual_rpc_port"], 8091)
+        self.assertEqual(app_cfg["max_http_body_bytes"], 134217728)
+        topo = app_cfg["pipeline_topology"]
+        self.assertEqual(topo["mode"], "dual-ps5-tp2-sp-40l")
+        self.assertEqual(topo["tp_degree"], 2)
+        self.assertEqual(topo["head"]["layer_start"], 0)
+        self.assertEqual(topo["head"]["layer_end_inclusive"], 39)
+        self.assertEqual(topo["tail"]["layer_start"], 0)
+        self.assertEqual(topo["tail"]["layer_end_inclusive"], 39)
 
         for flag in (
             "console_operations_enabled",
@@ -1516,9 +1532,10 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     self.assertTrue(hpost["moe_stripes_ready"])
 
                 for w_dt, label, min_cos in (
-                    (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS_V6", 0.9996),
-                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V6", 0.9995),
-                    (converter.MAGI2_DTYPE_Q4_0, "TP2_NF4_OVERLAPPED_V6", 0.9600),
+                    (converter.MAGI2_DTYPE_BF16, "TP2_BF16_LOSSLESS_V7", 0.9996),
+                    (converter.MAGI2_DTYPE_Q8_0, "TP2_Q8_OVERLAPPED_V7", 0.9995),
+                    (converter.MAGI2_DTYPE_Q4_HYBRID, "TP2_Q4_HYBRID_OVERLAPPED_V7", 0.9900),
+                    (converter.MAGI2_DTYPE_Q4_0, "TP2_HADAMARD_NF4_OVERLAPPED_V7", 0.9700),
                 ):
                     shdr = struct.pack("<4s8I", b"MG2S", total, valid, n_txt, 10, 64, w_dt, 208, 0)
                     req_body = b"".join(
@@ -1537,30 +1554,35 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     cos = _cosine_similarity(ref_vel, got_vel)
                     self.assertGreater(cos, min_cos, f"{label} parity failed: cos={cos:.6f}")
 
-                # Also verify 3-step lockstep TP=2 /v1/magi2/denoise_loop with 530 tokens (8 x 64 video blocks -> exercises Spark Sparse Attention on steps 1..2!)
+                # Also verify 3-step lockstep TP=2 /v1/magi2/denoise_loop with Q4_HYBRID vs Q8_0 (530 tokens -> Spark on steps 2..3 + Hadamard-NF4 on steps 1..2 -> exact Q8_0 on final step 3!)
                 tot_l, val_l, vid_l, aud_l, n_txt_l = 530, 528, 512, 8, 10
                 mod_loop = [0] * vid_l + [1] * aud_l + [2] * n_txt_l
                 txt_l = [rvec(256, 0.5) for _ in range(n_txt_l)]
                 coords_l = [[float(i % 4), float(i % 8), 0.0, 0.0, 8.0, 1.0, 1.0, 8.0, 1.0, 1.0] for i in range(tot_l)]
-                lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 8, aud_l, n_txt_l, 10, 3, 0, converter.MAGI2_DTYPE_Q8_0, 7.0, 3.0, 209)
                 vid_i = rvec(vid_l * 16, 0.5)
                 aud_i = rvec(aud_l * 16, 0.5)
-                lbody = b"".join(
-                    [
-                        lhdr,
-                        struct.pack(f"<{tot_l * 64}f", *([0.0] * (tot_l * 64))),
-                        struct.pack(f"<{vid_l * 16}f", *vid_i),
-                        struct.pack(f"<{aud_l * 16}f", *aud_i),
-                        struct.pack(f"<{n_txt_l * 256}f", *[v for r in txt_l for v in r]),
-                        struct.pack(f"<{tot_l * 10}f", *[v for r in coords_l for v in r]),
-                        struct.pack(f"<{tot_l}i", *mod_loop),
-                    ]
-                )
-                lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
-                with urllib.request.urlopen(lreq, timeout=30) as lresp:
-                    lout = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
-                self.assertTrue(all(math.isfinite(v) for v in lout))
-                self.assertNotEqual(lout[: vid_l * 16], vid_i)
+                loop_outs: dict[int, list[float]] = {}
+                for loop_dt, sid in ((converter.MAGI2_DTYPE_Q8_0, 209), (converter.MAGI2_DTYPE_Q4_HYBRID, 210)):
+                    lhdr = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 8, aud_l, n_txt_l, 10, 3, 0, loop_dt, 7.0, 3.0, sid)
+                    lbody = b"".join(
+                        [
+                            lhdr,
+                            struct.pack(f"<{tot_l * 64}f", *([0.0] * (tot_l * 64))),
+                            struct.pack(f"<{vid_l * 16}f", *vid_i),
+                            struct.pack(f"<{aud_l * 16}f", *aud_i),
+                            struct.pack(f"<{n_txt_l * 256}f", *[v for r in txt_l for v in r]),
+                            struct.pack(f"<{tot_l * 10}f", *[v for r in coords_l for v in r]),
+                            struct.pack(f"<{tot_l}i", *mod_loop),
+                        ]
+                    )
+                    lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq, timeout=30) as lresp:
+                        lout = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
+                    self.assertTrue(all(math.isfinite(v) for v in lout))
+                    self.assertNotEqual(lout[: vid_l * 16], vid_i)
+                    loop_outs[loop_dt] = lout
+                cos_hybrid_loop = _cosine_similarity(loop_outs[converter.MAGI2_DTYPE_Q8_0], loop_outs[converter.MAGI2_DTYPE_Q4_HYBRID])
+                self.assertGreater(cos_hybrid_loop, 0.9980, f"3-step Q4_HYBRID vs Q8_0 loop parity failed: cos={cos_hybrid_loop:.6f}")
             finally:
                 for p in (hh, th):
                     try:
@@ -1571,6 +1593,115 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 tp.terminate()
                 hp.communicate(timeout=5)
                 tp.communicate(timeout=5)
+
+    def test_09_http_content_length_bounds_and_latent_compare_cli(self) -> None:
+        """Verify HTTP Content-Length 128 MiB cap (413 Payload Too Large without OOM crash) and compare_magi2_latents.py CLI."""
+        with tempfile.TemporaryDirectory(prefix="ps5_magi2_test_sec_") as tmp_s:
+            tmp = Path(tmp_s)
+            build_dir = tmp / "build"
+            embedded_hdr, _ = builder.compile_wave64_shaders(build_dir)
+            host_rec = builder.build_host_server(build_dir, embedded_hdr, enable_host_vulkan=False)
+            server_bin = Path(host_rec["binary"])
+
+            cfg = {
+                "num_layers": 1,
+                "hidden_size": 64,
+                "head_dim": 64,
+                "num_heads_q": 1,
+                "num_heads_kv": 1,
+                "video_in_channels": 16,
+                "audio_in_channels": 16,
+                "text_in_channels": 64,
+                "intermediate_size": 64,
+                "mm_layers": [0],
+                "mhc_config": {"num_stream": 4},
+                "moe_config": {
+                    "moe_layers": [],
+                    "num_heads": 1,
+                    "num_experts": 1,
+                    "top_k": 1,
+                    "route_scale": 5.16,
+                    "split_merge_intermediate_size": 64,
+                    "expert_intermediate_size": 64,
+                    "shared_expert_intermediate_size": 64,
+                    "modality_specific_expert_intermediate_size": 64,
+                },
+            }
+            rt_dir = tmp / "rt"
+            rt_dir.mkdir()
+            z = lambda n: struct.pack(f"<{n}f", *([0.0] * n))
+            tensors = [
+                ("pre_adapter.video_embedder.weight", converter.MAGI2_DTYPE_F32, (256, 16), z(256 * 16)),
+                ("pre_adapter.video_embedder.bias", converter.MAGI2_DTYPE_F32, (256,), z(256)),
+            ]
+            converter.pack_trunk_file(rt_dir / "magi2-standalone.mg2trk", role=converter.MAGI2_ROLE_STANDALONE, cfg=cfg, layer_start=0, layer_end_inc=0, tensors=tensors, dmd2_fused=True)
+
+            port = _free_tcp_port()
+            proc = subprocess.Popen([str(server_bin), "--role", "standalone", "--runtime-dir", str(rt_dir), "--http-port", str(port), "--no-vulkan"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.03)
+
+                def raw_http(hdr_bytes: bytes) -> bytes:
+                    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                        s.sendall(hdr_bytes)
+                        chunks = []
+                        while True:
+                            d = s.recv(4096)
+                            if not d:
+                                break
+                            chunks.append(d)
+                        return b"".join(chunks)
+
+                # 1) Huge Content-Length (1 TiB) MUST return 413 Payload Too Large immediately without allocating
+                resp_huge = raw_http(b"POST /v1/magi2/denoise_step HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1099511627776\r\n\r\n")
+                self.assertIn(b"HTTP/1.1 413 Payload Too Large", resp_huge)
+
+                # 2) ULLONG_MAX overflow Content-Length MUST also return 413 Payload Too Large
+                resp_ovf = raw_http(b"POST /v1/magi2/denoise_loop HTTP/1.1\r\nHost: 127.0.0.1\r\ncOnTeNt-LeNgTh: 99999999999999999999999999999\r\n\r\n")
+                self.assertIn(b"HTTP/1.1 413 Payload Too Large", resp_ovf)
+
+                # 3) Negative Content-Length MUST return 400 Bad Request (never wrap around via strtoull!)
+                resp_neg = raw_http(b"POST /v1/magi2/denoise_step HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -16\r\n\r\n")
+                self.assertIn(b"HTTP/1.1 400 Bad Request", resp_neg)
+
+                # 4) Server MUST remain alive and healthy after all rejected requests
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as r2:
+                    hlth2 = json.loads(r2.read().decode("utf-8"))
+                self.assertEqual(hlth2["status"], "ok")
+            finally:
+                try:
+                    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/magi2/shutdown", data=b"", method="POST"), timeout=1.0)
+                except Exception:
+                    pass
+                proc.terminate()
+                proc.communicate(timeout=5)
+
+            # 5) Verify reproducible tools/compare_magi2_latents.py CLI if torch is available
+            if converter.torch is not None:
+                torch = converter.torch
+                g = torch.Generator("cpu").manual_seed(7)
+                v_ref = torch.randn((48, 4, 8, 10), generator=g, dtype=torch.float32)
+                a_ref = torch.randn((16, 64), generator=g, dtype=torch.float32)
+                v_cnd = v_ref + 0.02 * torch.randn(v_ref.shape, generator=g, dtype=torch.float32)
+                a_cnd = a_ref + 0.005 * torch.randn(a_ref.shape, generator=g, dtype=torch.float32)
+                p_ref = tmp / "ref.latents.pt"
+                p_cnd = tmp / "cand.latents.pt"
+                torch.save({"v_lat": v_ref, "a_lat": a_ref, "seed": 42, "steps": 6}, p_ref)
+                torch.save({"v_lat": v_cnd, "a_lat": a_cnd, "seed": 42, "steps": 6}, p_cnd)
+                out_js = subprocess.check_output(
+                    [sys.executable, str(ROOT / "tools/compare_magi2_latents.py"), "--ref", str(p_ref), "--cand", str(p_cnd), "--json"],
+                    text=True,
+                )
+                rep = json.loads(out_js)
+                self.assertGreater(rep["video"]["cosine"], 0.999)
+                self.assertGreater(rep["audio"]["cosine"], 0.9999)
+                self.assertEqual(rep["metadata_mismatches"], [])
 
 
 if __name__ == "__main__":

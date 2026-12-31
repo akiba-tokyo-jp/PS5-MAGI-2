@@ -38,6 +38,7 @@ enum Magi2DType {
     MAGI2_DTYPE_QTIP_2BIT = 7, // Official QTIP TCQ 2-bit (L=10, S=64, V=2, R=2 + ConvRot-256)
     MAGI2_DTYPE_W3A8      = 8, // Atomic W3A8 3-bit integer-grid (2+1 bitplanes, FP8 E4M3 group-16, FP32 sc, 8-entry cb + ConvRot-256)
     MAGI2_DTYPE_W4_INT8   = 9, // v3 Trunk 4-bit integer-grid (4-bit nibbles, FP8 E4M3 group-16, FP32 sc, 16-entry cb + ConvRot-256)
+    MAGI2_DTYPE_Q4_HYBRID = 10,// v7 Hybrid Wire Schedule: FWHT-32 Hadamard-NF4 (20 B/blk) on middle MoE layers (Steps 1..N-1) + exact Q8_0 (36 B/blk) on edge layers & final Step N
 };
 
 #define MAGI2_QTIP_LUT_FLOATS   2048u // [1024, 2] floats = 8,192 B per matrix (gate_up + down = 16,384 B)

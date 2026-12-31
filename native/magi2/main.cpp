@@ -96,7 +96,8 @@ void try_load_role_json(ServerConfig & cfg) {
         std::string ph = extract_json_string(js, "peer_host");
         if (!ph.empty() && cfg.peer_host.empty()) cfg.peer_host = ph;
         std::string wq = extract_json_string(js, "wire_quant");
-        if (wq == "q4_0") cfg.wire_dtype = MAGI2_DTYPE_Q4_0;
+        if (wq == "q4_hybrid") cfg.wire_dtype = MAGI2_DTYPE_Q4_HYBRID;
+        else if (wq == "q4_0") cfg.wire_dtype = MAGI2_DTYPE_Q4_0;
         else if (wq == "f32") cfg.wire_dtype = MAGI2_DTYPE_F32;
         else if (wq == "bf16") cfg.wire_dtype = MAGI2_DTYPE_BF16;
         else if (wq == "q8_0") cfg.wire_dtype = MAGI2_DTYPE_Q8_0;
@@ -224,46 +225,95 @@ void send_http_response(
     }
 }
 
-bool read_http_request(
-    int                        fd,
-    std::string &              method,
-    std::string &              path,
+static constexpr std::size_t kMaxHttpHeaderBytes = 16384u;
+static constexpr std::size_t kMaxHttpBodyBytes   = 128ull << 20; // 128 MiB hard cap (640x352 5s loop request is ~6.4 MiB)
+
+enum class HttpReadStatus {
+    kOk = 0,
+    kClosed = 1,
+    kBadRequest = 2,
+    kPayloadTooLarge = 3,
+};
+
+bool ascii_iequals_prefix(const char * s, std::size_t avail, const char * lit) noexcept {
+    std::size_t i = 0;
+    for (; lit[i] != '\0'; ++i) {
+        if (i >= avail) return false;
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != lit[i]) return false;
+    }
+    return true;
+}
+
+HttpReadStatus read_http_request(
+    int                         fd,
+    std::string &               method,
+    std::string &               path,
     std::vector<std::uint8_t> & body
 ) noexcept {
     std::string raw_hdr;
+    raw_hdr.reserve(512u);
+    bool hdr_done = false;
     char ch = 0;
-    while (raw_hdr.size() < 16384) {
+    while (raw_hdr.size() < kMaxHttpHeaderBytes) {
         ssize_t n = ::recv(fd, &ch, 1, 0);
-        if (n <= 0) return false;
+        if (n <= 0) return raw_hdr.empty() ? HttpReadStatus::kClosed : HttpReadStatus::kBadRequest;
         raw_hdr.push_back(ch);
         const std::size_t sz = raw_hdr.size();
         if (sz >= 4 &&
             raw_hdr[sz - 4] == '\r' && raw_hdr[sz - 3] == '\n' &&
             raw_hdr[sz - 2] == '\r' && raw_hdr[sz - 1] == '\n') {
+            hdr_done = true;
             break;
         }
     }
+    if (!hdr_done) return HttpReadStatus::kBadRequest;
+
     std::size_t sp1 = raw_hdr.find(' ');
-    if (sp1 == std::string::npos) return false;
+    if (sp1 == std::string::npos) return HttpReadStatus::kBadRequest;
     std::size_t sp2 = raw_hdr.find(' ', sp1 + 1);
-    if (sp2 == std::string::npos) return false;
+    if (sp2 == std::string::npos) return HttpReadStatus::kBadRequest;
     method = raw_hdr.substr(0, sp1);
     path   = raw_hdr.substr(sp1 + 1, sp2 - (sp1 + 1));
 
     std::size_t content_len = 0;
-    const char * cl_keys[2] = {"Content-Length:", "content-length:"};
-    for (const char * ck : cl_keys) {
-        std::size_t p = raw_hdr.find(ck);
-        if (p != std::string::npos) {
-            content_len = static_cast<std::size_t>(std::strtoull(raw_hdr.c_str() + p + std::strlen(ck), nullptr, 10));
-            break;
+    bool seen_cl = false;
+    std::size_t line_pos = raw_hdr.find("\r\n");
+    while (line_pos != std::string::npos && line_pos + 2u < raw_hdr.size()) {
+        const std::size_t ls = line_pos + 2u;
+        const std::size_t le = raw_hdr.find("\r\n", ls);
+        if (le == std::string::npos || le == ls) break;
+        const std::size_t llen = le - ls;
+        if (ascii_iequals_prefix(raw_hdr.c_str() + ls, llen, "content-length:")) {
+            std::size_t vp = ls + 15u;
+            while (vp < le && (raw_hdr[vp] == ' ' || raw_hdr[vp] == '\t')) ++vp;
+            if (vp >= le || raw_hdr[vp] < '0' || raw_hdr[vp] > '9') {
+                return HttpReadStatus::kBadRequest;
+            }
+            errno = 0;
+            char * endp = nullptr;
+            const unsigned long long parsed = std::strtoull(raw_hdr.c_str() + vp, &endp, 10);
+            std::size_t ep = static_cast<std::size_t>(endp - raw_hdr.c_str());
+            while (ep < le && (raw_hdr[ep] == ' ' || raw_hdr[ep] == '\t')) ++ep;
+            if (ep != le) return HttpReadStatus::kBadRequest;
+            if (errno == ERANGE || parsed > static_cast<unsigned long long>(kMaxHttpBodyBytes)) {
+                return HttpReadStatus::kPayloadTooLarge;
+            }
+            if (seen_cl && static_cast<std::size_t>(parsed) != content_len) {
+                return HttpReadStatus::kBadRequest;
+            }
+            content_len = static_cast<std::size_t>(parsed);
+            seen_cl = true;
         }
+        line_pos = le;
     }
+
     body.resize(content_len);
     if (content_len > 0 && !magi2::socket_read_all(fd, body.data(), content_len)) {
-        return false;
+        return HttpReadStatus::kClosed;
     }
-    return true;
+    return HttpReadStatus::kOk;
 }
 
 bool execute_single_step(
@@ -373,7 +423,15 @@ void handle_http_client(
     magi2::enable_tcp_nodelay(client_fd);
     std::string method, path;
     std::vector<std::uint8_t> body;
-    if (!read_http_request(client_fd, method, path, body)) {
+    const HttpReadStatus rd_st = read_http_request(client_fd, method, path, body);
+    if (rd_st != HttpReadStatus::kOk) {
+        if (rd_st == HttpReadStatus::kPayloadTooLarge) {
+            const char * msg = "{\"error\":\"content_length_exceeds_128mib_limit\"}\n";
+            send_http_response(client_fd, 413, "Payload Too Large", "application/json", msg, std::strlen(msg));
+        } else if (rd_st == HttpReadStatus::kBadRequest) {
+            const char * msg = "{\"error\":\"bad_http_request\"}\n";
+            send_http_response(client_fd, 400, "Bad Request", "application/json", msg, std::strlen(msg));
+        }
         ::close(client_fd);
         return;
     }
@@ -529,7 +587,8 @@ void handle_http_client(
         }
         StepWireHeader sh{};
         std::memcpy(&sh, body.data(), sizeof(sh));
-        if (std::memcmp(sh.magic, "MG2S", 4) != 0) {
+        if (std::memcmp(sh.magic, "MG2S", 4) != 0 || sh.total == 0u || sh.total > 262144u ||
+            sh.valid > sh.total || sh.n_text_rows > 65536u || sh.coord_cols > 32u || sh.time_dim > 256u) {
             send_http_response(client_fd, 400, "Bad Request", "text/plain", "bad magic", 9);
             ::close(client_fd);
             return;
@@ -575,7 +634,10 @@ void handle_http_client(
         }
         LoopWireHeader lh{};
         std::memcpy(&lh, body.data(), sizeof(lh));
-        if (std::memcmp(lh.magic, "MG2L", 4) != 0 || lh.steps == 0 || lh.video_t_frames == 0) {
+        if (std::memcmp(lh.magic, "MG2L", 4) != 0 || lh.steps == 0 || lh.steps > 256u ||
+            lh.video_t_frames == 0 || lh.total == 0u || lh.total > 262144u || lh.valid > lh.total ||
+            lh.video_tokens > lh.total || lh.audio_tokens > lh.total ||
+            lh.n_text_rows > 65536u || lh.coord_cols > 32u) {
             send_http_response(client_fd, 400, "Bad Request", "text/plain", "bad loop header", 15);
             ::close(client_fd);
             return;
@@ -672,7 +734,8 @@ void handle_http_client(
                         ok = false;
                         break;
                     }
-                    ctx.use_spark_step = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                    ctx.use_spark_step     = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                    ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
                     if (!engine.run_owned_layers_ptr(ctx, streams_ptr) ||
                         !engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, vel)) {
                         ok = false;
@@ -796,7 +859,8 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(a, "--peer-port") == 0 && i + 1 < argc) cfg.peer_port = std::atoi(argv[++i]);
         else if (std::strcmp(a, "--wire-quant") == 0 && i + 1 < argc) {
             std::string w = argv[++i];
-            if (w == "q8_0") cfg.wire_dtype = MAGI2_DTYPE_Q8_0;
+            if (w == "q4_hybrid") cfg.wire_dtype = MAGI2_DTYPE_Q4_HYBRID;
+            else if (w == "q8_0") cfg.wire_dtype = MAGI2_DTYPE_Q8_0;
             else if (w == "f32") cfg.wire_dtype = MAGI2_DTYPE_F32;
             else if (w == "bf16") cfg.wire_dtype = MAGI2_DTYPE_BF16;
             else cfg.wire_dtype = MAGI2_DTYPE_Q4_0;

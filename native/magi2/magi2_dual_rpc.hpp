@@ -322,7 +322,7 @@ inline std::size_t wire_row_bytes(int wire_dtype, std::uint32_t wide_hidden) noe
     if (wire_dtype == MAGI2_DTYPE_Q4_0 && (wide_hidden % 32u) == 0u) {
         return static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q4_0);
     }
-    if (wire_dtype == MAGI2_DTYPE_Q8_0 && (wide_hidden % 32u) == 0u) {
+    if ((wire_dtype == MAGI2_DTYPE_Q8_0 || wire_dtype == MAGI2_DTYPE_Q4_HYBRID) && (wide_hidden % 32u) == 0u) {
         return static_cast<std::size_t>(wide_hidden / 32u) * sizeof(magi2_block_q8_0);
     }
     return static_cast<std::size_t>(wide_hidden) * sizeof(float);
@@ -337,7 +337,7 @@ inline void encode_wire_rows_into(
 ) noexcept {
     if (num_rows == 0u) return;
     const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
-    if (wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0) {
+    if (wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0 && wire_dtype != MAGI2_DTYPE_Q4_HYBRID) {
         std::memcpy(dst, src, static_cast<std::size_t>(num_rows) * row_b);
         return;
     }
@@ -376,7 +376,8 @@ inline void decode_wire_rows_into(
 ) noexcept {
     if (num_rows == 0u) return;
     const std::size_t row_b = wire_row_bytes(wire_dtype, wide_hidden);
-    if ((wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0) || (wide_hidden % 32u) != 0u) {
+    if ((wire_dtype != MAGI2_DTYPE_Q4_0 && wire_dtype != MAGI2_DTYPE_Q8_0 && wire_dtype != MAGI2_DTYPE_Q4_HYBRID) ||
+        (wide_hidden % 32u) != 0u) {
         std::memcpy(dst, src, static_cast<std::size_t>(num_rows) * row_b);
         return;
     }
@@ -724,7 +725,11 @@ inline bool serve_tail_rpc_connection(
         if (req.magic != MAGI2_RPC_REQ_MAGIC) {
             return false;
         }
+        static constexpr std::uint32_t kMaxRpcPayloadBytes = 128u << 20; // 128 MiB bounded RPC body cap
         if (req.cmd != MAGI2_RPC_FORWARD_TAIL) {
+            if (req.payload_bytes > kMaxRpcPayloadBytes) {
+                return false;
+            }
             payload.resize(req.payload_bytes);
             if (req.payload_bytes > 0 && !socket_read_all(client_fd, payload.data(), req.payload_bytes)) {
                 return false;
@@ -965,7 +970,8 @@ inline bool serve_tail_rpc_connection(
                             ok = false;
                             break;
                         }
-                        cached_ctx.use_spark_step = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                        cached_ctx.use_spark_step     = (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
+                        cached_ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
                         const bool need_euler = (step + 1u < lh.steps);
                         if (!tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
                             (need_euler && !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity))) {

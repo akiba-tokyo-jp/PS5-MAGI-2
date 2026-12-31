@@ -631,7 +631,7 @@ def main() -> None:
     parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
     parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
-    parser.add_argument("--wire-quant", choices=("q8_0", "q4_0", "f32"), default="q8_0")
+    parser.add_argument("--wire-quant", choices=("q8_0", "q4_hybrid", "q4_0", "bf16", "f32"), default="q8_0")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
@@ -720,7 +720,13 @@ def main() -> None:
         preload_thr = threading.Thread(target=_bg_preload_cpu_avae, daemon=True)
         preload_thr.start()
 
-        wmap = {"q4_0": cm.MAGI2_DTYPE_Q4_0, "q8_0": cm.MAGI2_DTYPE_Q8_0, "f32": cm.MAGI2_DTYPE_F32}
+        wmap = {
+            "q4_hybrid": cm.MAGI2_DTYPE_Q4_HYBRID,
+            "q4_0": cm.MAGI2_DTYPE_Q4_0,
+            "q8_0": cm.MAGI2_DTYPE_Q8_0,
+            "bf16": cm.MAGI2_DTYPE_BF16,
+            "f32": cm.MAGI2_DTYPE_F32,
+        }
         t_ps5 = time.monotonic()
         print(
             f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens) to Dual-PS5...",

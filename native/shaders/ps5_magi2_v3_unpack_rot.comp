@@ -32,6 +32,8 @@ layout(push_constant) uniform Push {
     uint param_e;
 } pc;
 
+shared float s_cb[16];
+
 uint f32_to_bf16_u16(float f) {
     uint b = floatBitsToUint(f);
     if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
@@ -77,7 +79,14 @@ void main() {
 
     // Unified op_mode 0 (Trunk W3A8 / W4_INT8) & op_mode 1 (Active MoE Experts W3A8) Unpack-Once -> INT8 + FP32 sc
     if (pc.op_mode <= 1u) {
-        const bool is_moe = (pc.op_mode == 1u);
+        const bool is_moe  = (pc.op_mode == 1u);
+        const uint cb_off  = pc.param_c & 0xFFFFu;
+        const bool id_mode = (pc.param_c & 0x80000000u) != 0u;
+        if (tid < 16u) {
+            s_cb[tid] = is_moe ? uintBitsToFloat(src_b[cb_off + (tid & 7u)]) : uintBitsToFloat(src_a[tid]);
+        }
+        barrier();
+
         const uint nrows = pc.rows_or_tokens;
         const uint cols  = pc.cols_or_dim;
         const uint bits  = pc.param_a;
@@ -86,7 +95,8 @@ void main() {
         const uint item = is_moe ? (gl_WorkGroupID.x * 256u + tid) : gid;
         if ((is_moe && active_slot >= pc.param_d) || item >= items_per_mat) return;
 
-        const uint q_base = is_moe ? (aux_u32[active_slot] * pc.param_b + pc.param_e) : 64u;
+        const uint exp_id = is_moe ? (id_mode ? active_slot : aux_u32[active_slot]) : 0u;
+        const uint q_base = is_moe ? (exp_id * pc.param_b + pc.param_e) : 64u;
         const uint q_bytes = nrows * ((bits == 3u) ? ((cols * 3u) >> 3u) : (cols >> 1u));
         const uint sr_base = q_base + q_bytes;
         const uint sc_base = sr_base + nrows * (cols >> 4u);
@@ -119,7 +129,7 @@ void main() {
             const uint code = (bits == 3u)
                 ? (((lo32 >> (2u * b)) & 3u) | (((hi8 >> b) & 1u) << 2u))
                 : ((lo32 >> (4u * b)) & 15u);
-            const float cb_v = is_moe ? uintBitsToFloat(src_b[pc.param_c + code]) : uintBitsToFloat(src_a[code]);
+            const float cb_v = s_cb[code];
             const uint u8 = uint(clamp(int(roundEven(scale * cb_v)), -127, 127)) & 0xFFu;
             if (b < 4u) p0 |= (u8 << (8u * b));
             else        p1 |= (u8 << (8u * (b - 4u)));
@@ -198,16 +208,43 @@ void main() {
         return;
     }
 
-    // op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (slot_out_f32 or slot_out_bf16 [param_c != 0] -> heads_out_bf16)
+    // op_mode 4: Deterministic MoE Top-K Slot Gather-Sum (128-bit 8-BF16 u4 mode [param_c == 2], 2-BF16 [param_c == 1], or F32)
     if (pc.op_mode == 4u) {
         const uint d_head = pc.cols_or_dim;
         const uint pairs_per_row = d_head >> 1u;
+        const uint top_k = pc.param_e;
+        if (pc.param_c == 2u) {
+            const uint u4_per_row = d_head >> 3u;
+            if (gid >= pc.rows_or_tokens * u4_per_row) return;
+            const uint s  = gid / u4_per_row;
+            const uint u4 = gid - s * u4_per_row;
+            const uint p0 = u4 * 4u;
+            vec4 sum_lo = vec4(0.0);
+            vec4 sum_hi = vec4(0.0);
+            const uint sb = s * top_k;
+            for (uint k = 0u; k < top_k; ++k) {
+                const uint slot = src_b[sb + k];
+                const float pr  = dst_b[slot];
+                const uint b4   = slot * pairs_per_row + p0;
+                const uint w0 = src_a[b4 + 0u], w1 = src_a[b4 + 1u];
+                const uint w2 = src_a[b4 + 2u], w3 = src_a[b4 + 3u];
+                sum_lo += vec4(uintBitsToFloat(w0 << 16u), uintBitsToFloat(w0 & 0xFFFF0000u),
+                               uintBitsToFloat(w1 << 16u), uintBitsToFloat(w1 & 0xFFFF0000u)) * pr;
+                sum_hi += vec4(uintBitsToFloat(w2 << 16u), uintBitsToFloat(w2 & 0xFFFF0000u),
+                               uintBitsToFloat(w3 << 16u), uintBitsToFloat(w3 & 0xFFFF0000u)) * pr;
+            }
+            const uint db = ((s * pc.param_b + pc.param_a) * pairs_per_row) + p0;
+            dst_a[db + 0u] = pack_bf16x2(sum_lo.x, sum_lo.y);
+            dst_a[db + 1u] = pack_bf16x2(sum_lo.z, sum_lo.w);
+            dst_a[db + 2u] = pack_bf16x2(sum_hi.x, sum_hi.y);
+            dst_a[db + 3u] = pack_bf16x2(sum_hi.z, sum_hi.w);
+            return;
+        }
         if (gid >= pc.rows_or_tokens * pairs_per_row) return;
 
         const uint s = gid / pairs_per_row;
         const uint p = gid - s * pairs_per_row;
         const uint c0 = 2u * p;
-        const uint top_k = pc.param_e;
         const bool slot_bf16 = (pc.param_c != 0u);
         float sum0 = 0.0;
         float sum1 = 0.0;

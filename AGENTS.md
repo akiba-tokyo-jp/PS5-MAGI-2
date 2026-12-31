@@ -1,6 +1,6 @@
 # PS5-MAGI-2 Native Development & Safety Contract (`AGENTS.md`)
 
-This repository implements **`PS5-MAGI-2`** (`Title PPSA99196`), a native Dual-PlayStation 5 distributed Direct-Vulkan (`gfx1013` Wave64) + Gen4 NVMe `O_DIRECT` runtime for Sand AI's 482B-parameter joint audio-video Diffusion Transformer (`sand-ai/MAGI-2`, ~27B active parameters/token, 40 layers).
+This repository implements **`PS5-MAGI-2`** (`Title PPSA99196`), a native Dual-PlayStation 5 distributed Direct-Vulkan (`gfx1013` Wave64) + Gen4 NVMe `O_DIRECT` runtime for Sand AI's 482B-parameter joint audio-video Diffusion Transformer (`sand-ai/MAGI-2`, ~28B active parameters/token, 40 layers).
 
 ## 1. Strict Sibling Title & Port Isolation
 
@@ -12,19 +12,29 @@ This repository implements **`PS5-MAGI-2`** (`Title PPSA99196`), a native Dual-P
 | HTTP Control / API Port | `:8088` | `:8090` |
 | Dual-PS5 Binary RPC Port | `:8089` | `:8091` |
 | Runtime Directory | `/app0/glimmer15-runtime` | `/app0/magi2-runtime` & `/data/magi2-runtime` |
-| Binary Magic Headers | `MGEMQ801` / `MGPXSSD1` / `MGD2` | `MG2TRK01` / `MG2MOE21` / `MG2Q` / `MG2R` |
+| Binary Magic Headers | `MGEMQ801` / `MGPXSSD1` / `MGD2` | `MG2TRK01` / `MG2MOE21` / `MG2STRP1` / `MG2Q` / `MG2R` |
 | `RADV_PS5_PROFILE_CACHE_ID` | Glimmer-scoped digest | `c9a47e21b6084f3d91e52a70c48b19f6` |
 
 Never edit, overwrite, or kill processes belonging to `PS5-MuseGlimmer-1.5`.
 
-## 2. PS5 Hardware, OS & Vulkan Invariants
+## 2. Canonical Dual-PS5 Topology (`SP + TP`, Full-40L `TP=2`)
 
-1. **Memory Safety Floors**:
-   - Preserve `>= 1,024 MiB` (`1,073,741,824 B`) free Direct RAM at all times.
-   - Preserve `>= 264 MiB` (`276,824,064 B`) free Flexible RAM at all times.
-   - Every Direct-RAM `VkDeviceMemory` / UMA bank suballocation MUST be `<= 1.987 GiB` (`2,133,525,504 B`). Resident `IQ4_XS` + `FP32/BF16` trunk weights (`~5.6 GiB` per PS5) are partitioned across up to 4 bounded Direct-RAM banks.
-2. **No File-Backed Model `mmap`**:
-   - All 36 Routed MoE expert banks (`layers 2..19` on Head `.70`, `layers 20..37` on Tail `.74`) are streamed via `4096`-byte aligned `O_DIRECT` `pread` into bounded double-buffered ring slots (`909,312 B` = exact `222 × 4096 B` sectors per `IQ2_XS` expert).
+- **Canonical Production Mode (`--parallel-mode tp2`)**:
+  - All 40 layers (`0..39`) are sharded **50/50 across both PS5 consoles** (`TP0` Head + `TP1` Tail): each console owns `32/64` Q heads (`4/8` KV heads), `50%` of Dense/Shared/Modality MLP channels, and **`8/16` Routed MoE heads (`2,048` of `4,096` experts/layer)** across all 36 MoE layers (`layers 2..37`), while Sequence Parallelism (`SP + TP`) splits 16-bit `BF16` 4-stream `mHC` residuals across token halves `T_0` / `T_1`.
+  - Trunk weights (`W4_INT8` + `FP32/BF16`, `~5.0 GiB` per PS5 in `TP=2`) stay resident in Direct-RAM banks; Routed MoE weights (`W3A8` + Hadamard `ConvRot-256`, `~96 GiB` per PS5) stream from internal Gen4 NVMe SSDs.
+  - Wire synchronization supports `--wire-quant q4_hybrid` (`FWHT-32` `Hadamard-NF4` `20 B/blk` on middle MoE layers `2..37` during Steps `1..N-1`, exact `Q8_0` `36 B/blk` on edge layers `0, 1, 38, 39` and all 40 layers on final Step `N`), `q8_0`, `q4_0`, `bf16`, and `f32`.
+- **Legacy Compatibility**:
+  - Asymmetric `20+20` Pipeline Parallelism (`PP=2`, `MAGI2_ROLE_HEAD` `0..19` / `MAGI2_ROLE_TAIL` `20..39`) and legacy `IQ4_XS` / `IQ2_XS` / `QTIP_2BIT` weight formats remain supported for backward compatibility and unit-test coverage, but are **not** the active Dual-PS5 production topology.
+
+## 3. PS5 Hardware, OS & Vulkan Invariants
+
+1. **Memory & HTTP Safety Bounds**:
+   - Preserve `>= 1,024 MiB` (`1,073,741,824 B`) free Direct RAM and `>= 264 MiB` (`276,824,064 B`) free Flexible RAM at all times.
+   - Every Direct-RAM `VkDeviceMemory` / UMA bank suballocation MUST be `<= 1.987 GiB` (`2,133,525,504 B`).
+   - Every child `pthread` on PS5 MUST specify an explicit `>= 8 MiB` stack (`Orbis` default is `64 KiB`).
+   - HTTP `:8090` and Dual-PS5 RPC `:8091` MUST enforce bounded headers (`<= 16 KiB`) and bounded payloads (`Content-Length <= 128 MiB`, rejecting oversized bodies with HTTP `413 Payload Too Large` before allocation).
+2. **No File-Backed Model `mmap` & `16 KiB` `O_DIRECT` DMA**:
+   - All 36 Routed MoE expert bundles (`layers 2..37` on both `TP0` and `TP1`) are streamed via `16,384`-byte (`16 KiB` PS5 FreeBSD hardware page) aligned `QD=8` `O_DIRECT` `pread` directly into 3-slot mapped `VkDeviceMemory` rings (`+8,192 B` `VkBuffer` lead-offset view, or 8-file `MG2STRP1` stripes) at `~2,365 MiB/s` (`~2.31 GiB/s`).
 3. **RDNA 2 (`gfx1013`) Wave64 Compute Shaders**:
    - Every compiled `.spv` binary MUST stay strictly `< 32,768 B` (`32 KiB` RDNA 2 SQC instruction cache ceiling) and validate cleanly with `spirv-val`.
    - Use standard Vulkan 1.2 / SPIR-V compute mechanisms supported by the shared PS5 RADV `cumulative-compute-gl2-cache` profile (no MFMA/WMMA or unadvertised desktop extensions).
@@ -33,5 +43,5 @@ Never edit, overwrite, or kill processes belonging to `PS5-MuseGlimmer-1.5`.
    - Committed `config/development.json` MUST keep `console_operations_enabled`, `deployment_enabled`, `console_validation_enabled`, and `validation_deployment_enabled` set to `false`.
    - Live uploads or title launches on Head/Tail PS5 targets require explicit owner authorization and verifying zero active conflicting `eboot.bin` GPU titles first.
 5. **Repository Hygiene**:
-   - Do not add GitHub Actions workflows or CI pipelines.
+   - Do not add GitHub Actions workflows or CI pipelines, and never commit private LAN IPs or local host filesystem paths.
    - Keep all build artifacts, `.spv` outputs, SELF binaries, downloaded checkpoints, and packed `.mg2trk` / `.mg2moe` bundles outside the Git repository.

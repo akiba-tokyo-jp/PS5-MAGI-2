@@ -67,15 +67,17 @@
     "rpc_request_magic": "MG2Q",
     "rpc_response_magic": "MG2R",
     "o_direct_alignment_bytes": 4096,
+    "ps5_o_direct_page_alignment_bytes": 16384,
     "min_free_direct_ram_bytes": 1073741824,
     "min_free_flexible_ram_bytes": 276824064,
     "max_direct_ram_suballocation_bytes": 2133525504,
     "max_spirv_shader_bytes": 32768,
+    "max_http_body_bytes": 134217728,
     "direct_ram_resident_trunk_banks": 4,
-    "o_direct_moe_ring_buffers": 2,
-    "o_direct_moe_ring_slot_bytes": 67108864,
+    "o_direct_moe_ring_buffers": 3,
+    "o_direct_moe_ring_slot_bytes": 357695488,
     "activation_arena_bytes": 536870912,
-    "wire_residual_quant_modes": ["q8_0", "q4_0", "f32"],
-    "default_wire_residual_quant": "q8_0"
+    "wire_residual_quant_modes": ["q4_hybrid", "q8_0", "q4_0", "bf16", "f32"],
+    "default_wire_residual_quant": "q4_hybrid"
   }
 }

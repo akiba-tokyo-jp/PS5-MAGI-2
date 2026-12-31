@@ -8,6 +8,7 @@
 //   op_mode 5: Spark GQA Query-Tile Top-Block Selector (exact Audio/Text + local window + Top-K video blocks)
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -46,6 +47,35 @@ uint pack_bf16x2(float f0, float f1) {
     return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
 }
 
+float round_bf16(float f) {
+    return uintBitsToFloat(f32_to_bf16_u16(f) << 16u);
+}
+
+vec4 ld_bf16_v4(uint w0, uint w1) {
+    return vec4(
+        uintBitsToFloat(w0 << 16u), uintBitsToFloat(w0 & 0xFFFF0000u),
+        uintBitsToFloat(w1 << 16u), uintBitsToFloat(w1 & 0xFFFF0000u));
+}
+
+vec4 round_bf16_v4(vec4 v) {
+    return vec4(round_bf16(v.x), round_bf16(v.y), round_bf16(v.z), round_bf16(v.w));
+}
+
+vec4 h4_vec(vec4 x) {
+    const float a = x.x + x.y, b = x.x - x.y;
+    const float c = x.z + x.w, d = x.z - x.w;
+    return vec4(a + c, b + d, a - c, b - d);
+}
+
+vec4 fwht32_8lane(vec4 v, uint lane, float sc) {
+    v = h4_vec(v);
+    for (uint d = 1u; d <= 4u; d <<= 1u) {
+        const vec4 peer = subgroupShuffleXor(v, d);
+        v = ((lane & d) == 0u) ? (v + peer) : (peer - v);
+    }
+    return v * sc;
+}
+
 vec2 ld_str_pair(uint sr, uint W, uint u, bool bf16) {
     if (bf16) {
         const uint pk = src_a[sr * (W >> 1u) + u];
@@ -57,16 +87,18 @@ vec2 ld_str_pair(uint sr, uint W, uint u, bool bf16) {
 
 float deq_qval(int qi, bool is_q4, float d) {
     if (!is_q4) return float(qi) * d;
-    const float t = float(qi) * (1.0 / 7.0);
-    return t * (0.35 + 0.65 * abs(t)) * d;
+    const uint uq = uint(qi) & 15u;
+    const float t = (float(uq & 7u) + 0.5) * (1.0 / 7.5);
+    const float mag_v = t * (0.70 + 0.30 * t) * d;
+    return (((uq & 8u) != 0u) && (d > 0.0)) ? -mag_v : mag_v;
 }
 
 int enc_qval(float v, bool is_q4, float inv_d) {
     if (!is_q4) return clamp(int(roundEven(v * inv_d)), -127, 127);
     const float y = min(abs(v) * inv_d, 1.0);
-    const float t = (sqrt(0.1225 + 2.6 * y) - 0.35) * (7.0 / 1.3);
+    const float t = (sqrt(0.49 + 1.2 * y) - 0.70) * 12.5 - 0.5;
     const int mag = clamp(int(roundEven(t)), 0, 7);
-    return (v < 0.0) ? -mag : mag;
+    return ((v < 0.0) ? 8 : 0) | mag;
 }
 
 void main() {
@@ -74,79 +106,101 @@ void main() {
     const uint wg_flat = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint gid = wg_flat * 256u + tid;
 
-    // Unified op_mode 0 (Encode) & op_mode 1 (Decode [+ Sum] [+ Re-Encode]) for Aligned-Q8 (36 B/blk) & Analytical-NF4 (20 B/blk)
+    // Unified 8-Lane Cooperative op_mode 0 (Encode) & op_mode 1 (Decode [+ Sum] [+ Re-Encode])
+    // for Aligned-Q8 (36 B/blk) & 32-pt Walsh-Hadamard Analytical-NF4 (20 B/blk).
+    // 8 lanes per 32-element block (32 blocks per 256-thread WG): each lane owns 1 vec4 (4 floats = 2 BF16 u32s).
     if (pc.op_mode <= 1u) {
-        if (gid >= pc.count) return;
-        const uint b_u32 = pc.param_a + gid * 16u;
-        const bool is_q4 = (pc.param_e != 0u);
-        const float qdiv = is_q4 ? 1.0 : 127.0;
-        const uint q_str = is_q4 ? 5u : 9u;
-        const uint q_base = gid * q_str;
+        const uint blk_id = gid >> 3u;
+        const uint lane   = tid & 7u;
+        if (blk_id >= pc.count) return;
 
+        const uint  b_u32  = pc.param_a + blk_id * 16u + lane * 2u;
+        const bool  is_q4  = (pc.param_e != 0u);
+        const float qdiv   = is_q4 ? 1.0 : 127.0;
+        const uint  q_base = blk_id * (is_q4 ? 5u : 9u);
+
+        vec4 v;
         if (pc.op_mode == 1u) {
             const float d_in = uintBitsToFloat(src_a[q_base]);
-            float amax = 0.0;
-            for (uint i = 0u; i < 16u; ++i) {
-                const int qw = int(src_a[q_base + 1u + (is_q4 ? (i >> 2u) : (i >> 1u))]);
-                const int sh = int(is_q4 ? ((i & 3u) * 8u) : ((i & 1u) * 16u));
-                float f0 = deq_qval(bitfieldExtract(qw, sh, is_q4 ? 4 : 8), is_q4, d_in);
-                float f1 = deq_qval(bitfieldExtract(qw, sh + (is_q4 ? 4 : 8), is_q4 ? 4 : 8), is_q4, d_in);
-                if (pc.param_b != 0u) {
-                    const uint w = src_b[b_u32 + i];
-                    f0 += uintBitsToFloat(w << 16u);
-                    f1 += uintBitsToFloat(w & 0xFFFF0000u);
-                }
-                const uint p = pack_bf16x2(f0, f1);
-                dst_a[b_u32 + i] = p;
-                if (pc.param_c != 0u) {
-                    amax = max(amax, max(abs(uintBitsToFloat(p << 16u)), abs(uintBitsToFloat(p & 0xFFFF0000u))));
-                }
+            if (is_q4) {
+                const uint qw = src_a[q_base + 1u + (lane >> 1u)];
+                const int  sh = int((lane & 1u) * 16u);
+                v = vec4(
+                    deq_qval(int(bitfieldExtract(qw, sh +  0, 4)), true, d_in),
+                    deq_qval(int(bitfieldExtract(qw, sh +  4, 4)), true, d_in),
+                    deq_qval(int(bitfieldExtract(qw, sh +  8, 4)), true, d_in),
+                    deq_qval(int(bitfieldExtract(qw, sh + 12, 4)), true, d_in));
+                v = fwht32_8lane(v, lane, 0.125);
+            } else {
+                const int qw = int(src_a[q_base + 1u + lane]);
+                v = vec4(
+                    float(bitfieldExtract(qw,  0, 8)),
+                    float(bitfieldExtract(qw,  8, 8)),
+                    float(bitfieldExtract(qw, 16, 8)),
+                    float(bitfieldExtract(qw, 24, 8))) * d_in;
             }
-            if (pc.param_c == 0u) return;
-
-            const float d_out = amax / qdiv;
-            const float inv_d = (d_out > 0.0) ? (1.0 / d_out) : 0.0;
-            dst_b[q_base] = floatBitsToUint(d_out);
-            const uint n_words = is_q4 ? 4u : 8u;
-            const uint pairs_per_w = is_q4 ? 4u : 2u;
-            const uint bits = is_q4 ? 4u : 8u;
-            const uint mask = is_q4 ? 0xFu : 0xFFu;
-            for (uint g = 0u; g < n_words; ++g) {
-                uint pk = 0u;
-                for (uint j = 0u; j < pairs_per_w; ++j) {
-                    const uint idx = b_u32 + g * pairs_per_w + j;
-                    const uint w = dst_a[idx];
-                    const int i0 = enc_qval(uintBitsToFloat(w << 16u), is_q4, inv_d);
-                    const int i1 = enc_qval(uintBitsToFloat(w & 0xFFFF0000u), is_q4, inv_d);
-                    pk |= ((uint(i0) & mask) << (2u * j * bits)) | ((uint(i1) & mask) << ((2u * j + 1u) * bits));
-                    dst_a[idx] = pack_bf16x2(deq_qval(i0, is_q4, d_out), deq_qval(i1, is_q4, d_out));
-                }
-                dst_b[q_base + 1u + g] = pk;
+            if (pc.param_b != 0u) {
+                v += ld_bf16_v4(src_b[b_u32 + 0u], src_b[b_u32 + 1u]);
             }
-            return;
+            if (pc.param_c == 0u) {
+                dst_a[b_u32 + 0u] = pack_bf16x2(v.x, v.y);
+                dst_a[b_u32 + 1u] = pack_bf16x2(v.z, v.w);
+                return;
+            }
+            v = round_bf16_v4(v);
+        } else {
+            v = ld_bf16_v4(src_a[b_u32 + 0u], src_a[b_u32 + 1u]);
         }
 
-        float amax = 0.0;
-        for (uint i = 0u; i < 16u; ++i) {
-            const uint w = src_a[b_u32 + i];
-            amax = max(amax, max(abs(uintBitsToFloat(w << 16u)), abs(uintBitsToFloat(w & 0xFFFF0000u))));
+        if (is_q4) {
+            v = fwht32_8lane(v, lane, 0.25);
         }
-        const float d = amax / qdiv;
-        const float inv_d = (d > 0.0) ? (1.0 / d) : 0.0;
-        dst_a[q_base] = floatBitsToUint(d);
-        const uint n_words = is_q4 ? 4u : 8u;
-        const uint pairs_per_w = is_q4 ? 4u : 2u;
-        const uint bits = is_q4 ? 4u : 8u;
-        const uint mask = is_q4 ? 0xFu : 0xFFu;
-        for (uint g = 0u; g < n_words; ++g) {
-            uint pk = 0u;
-            for (uint j = 0u; j < pairs_per_w; ++j) {
-                const uint w = src_a[b_u32 + g * pairs_per_w + j];
-                const int i0 = enc_qval(uintBitsToFloat(w << 16u), is_q4, inv_d);
-                const int i1 = enc_qval(uintBitsToFloat(w & 0xFFFF0000u), is_q4, inv_d);
-                pk |= ((uint(i0) & mask) << (2u * j * bits)) | ((uint(i1) & mask) << ((2u * j + 1u) * bits));
+        const vec4 av = abs(v);
+        float amax = max(max(av.x, av.y), max(av.z, av.w));
+        for (uint d = 1u; d <= 4u; d <<= 1u) {
+            amax = max(amax, subgroupShuffleXor(amax, d));
+        }
+        const float d_out = amax / qdiv;
+        const float inv_d = (d_out > 0.0) ? (1.0 / d_out) : 0.0;
+        const bool re_enc = (pc.op_mode == 1u);
+        if (lane == 0u) {
+            if (re_enc) dst_b[q_base] = floatBitsToUint(d_out);
+            else        dst_a[q_base] = floatBitsToUint(d_out);
+        }
+
+        const int q0 = enc_qval(v.x, is_q4, inv_d);
+        const int q1 = enc_qval(v.y, is_q4, inv_d);
+        const int q2 = enc_qval(v.z, is_q4, inv_d);
+        const int q3 = enc_qval(v.w, is_q4, inv_d);
+
+        if (is_q4) {
+            const uint lo16 = (uint(q0) & 0xFu) | ((uint(q1) & 0xFu) << 4u) |
+                              ((uint(q2) & 0xFu) << 8u) | ((uint(q3) & 0xFu) << 12u);
+            const uint hi16 = subgroupShuffleXor(lo16, 1u);
+            if ((lane & 1u) == 0u) {
+                const uint pk = lo16 | (hi16 << 16u);
+                if (re_enc) dst_b[q_base + 1u + (lane >> 1u)] = pk;
+                else        dst_a[q_base + 1u + (lane >> 1u)] = pk;
             }
-            dst_a[q_base + 1u + g] = pk;
+            if (re_enc) {
+                vec4 dq = vec4(
+                    deq_qval(q0, true, d_out), deq_qval(q1, true, d_out),
+                    deq_qval(q2, true, d_out), deq_qval(q3, true, d_out));
+                dq = fwht32_8lane(dq, lane, 0.125);
+                dst_a[b_u32 + 0u] = pack_bf16x2(dq.x, dq.y);
+                dst_a[b_u32 + 1u] = pack_bf16x2(dq.z, dq.w);
+            }
+        } else {
+            const uint pk = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u) |
+                            ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+            if (re_enc) {
+                dst_b[q_base + 1u + lane] = pk;
+                const vec4 dq = vec4(float(q0), float(q1), float(q2), float(q3)) * d_out;
+                dst_a[b_u32 + 0u] = pack_bf16x2(dq.x, dq.y);
+                dst_a[b_u32 + 1u] = pack_bf16x2(dq.z, dq.w);
+            } else {
+                dst_a[q_base + 1u + lane] = pk;
+            }
         }
         return;
     }
