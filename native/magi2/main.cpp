@@ -707,8 +707,8 @@ void handle_http_client(
         const std::uint32_t tc = engine.header().text_in_channels;
         const std::uint32_t hw = lh.video_tokens / lh.video_t_frames;
 
-        const bool has_ff       = (lh.has_first_frame & 1u) != 0u;
-        const bool enable_spark = (lh.has_first_frame & 2u) != 0u;
+        const auto rtf          = magi2::LoopRuntimeTradeoffFlags::decode(lh.has_first_frame);
+        const bool has_ff       = rtf.has_first_frame;
         const std::size_t sx_b  = static_cast<std::size_t>(lh.total) * 64u * sizeof(float);
         const std::size_t vi_b  = static_cast<std::size_t>(lh.video_tokens) * vc * sizeof(float);
         const std::size_t ai_b  = static_cast<std::size_t>(lh.audio_tokens) * ac * sizeof(float);
@@ -798,9 +798,21 @@ void handle_http_client(
                         ok = false;
                         break;
                     }
-                    ctx.use_spark_step     = enable_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
-                    ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
-                    ctx.use_moe_prune_step = false;
+                    ctx.use_spark_step = (rtf.spark_early_steps > 0u)
+                        ? (step < rtf.spark_early_steps)
+                        : (rtf.legacy_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u));
+                    ctx.force_q8_wire_step  = (lh.steps >= 2u && (step + 1u == lh.steps));
+                    ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
+                    ctx.q8_landing_tail     = rtf.q8_landing_tail;
+                    ctx.use_fast_gemm       = rtf.use_fast_gemm;
+                    if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
+                        rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
+                        ctx.use_moe_prune_step = true;
+                        ctx.moe_video_topk     = rtf.video_early_topk;
+                    } else {
+                        ctx.use_moe_prune_step = false;
+                        ctx.moe_video_topk     = 0u;
+                    }
                     if (!engine.run_owned_layers_ptr(ctx, streams_ptr) ||
                         !engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, vel)) {
                         ok = false;

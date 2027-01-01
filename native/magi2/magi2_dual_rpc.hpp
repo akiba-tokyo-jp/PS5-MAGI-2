@@ -226,6 +226,19 @@ public:
         return (rx_got_ >= rx_milestone_) || rx_ok_;
     }
 
+    bool wait_rx_bytes(std::size_t target) noexcept {
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (!in_flight_ || target == 0u) return true;
+        if (target > rx_bytes_) target = rx_bytes_;
+        if (rx_got_ < target && !rx_done_) {
+            if (target > rx_milestone_ || rx_got_ >= rx_milestone_) {
+                rx_milestone_ = target;
+            }
+            cv_done_.wait(lk, [&]() { return rx_done_ || rx_got_ >= target; });
+        }
+        return (rx_got_ >= target) || rx_ok_;
+    }
+
     bool begin_async(const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
         return begin_async_asym(tx_buf, nbytes, rx_buf, nbytes);
     }
@@ -252,6 +265,7 @@ public:
         ch.commit_tx          = &TpFullDuplexExchanger::cb_commit_tx;
         ch.abort_staged       = &TpFullDuplexExchanger::cb_abort_staged;
         ch.wait_rx_milestone  = &TpFullDuplexExchanger::cb_wait_rx_milestone;
+        ch.wait_rx_bytes      = &TpFullDuplexExchanger::cb_wait_rx_bytes;
         ch.wait_async         = &TpFullDuplexExchanger::cb_wait_async;
         ch.user               = this;
         ch.wire_dtype         = wire_dtype;
@@ -329,7 +343,7 @@ private:
             }
             bool ok = true;
             std::size_t got = 0u;
-            static constexpr std::size_t kMaxRecvStep = 524288u;
+            static constexpr std::size_t kMaxRecvStep = 131072u;
             while (got < total) {
                 std::size_t want = (total - got > kMaxRecvStep) ? kMaxRecvStep : (total - got);
                 if (got < mile && (mile - got) < want) {
@@ -345,13 +359,15 @@ private:
                     ok = false;
                     break;
                 }
-                const std::size_t prev = got;
                 got += static_cast<std::size_t>(n);
-                if (prev < mile && got >= mile && got < total) {
-                    {
-                        std::lock_guard<std::mutex> lk(mtx_);
-                        rx_got_ = got;
-                    }
+                bool wake = false;
+                if (got < total) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    rx_got_ = got;
+                    mile    = rx_milestone_;
+                    wake    = (got >= mile);
+                }
+                if (wake) {
                     cv_done_.notify_all();
                 }
             }
@@ -389,6 +405,9 @@ private:
     }
     static bool cb_wait_rx_milestone(void * u) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->wait_rx_milestone();
+    }
+    static bool cb_wait_rx_bytes(void * u, std::size_t target) noexcept {
+        return static_cast<TpFullDuplexExchanger *>(u)->wait_rx_bytes(target);
     }
     static bool cb_wait_async(void * u) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->wait_async();
@@ -1083,8 +1102,8 @@ inline bool serve_tail_rpc_connection(
                 const std::uint32_t ac = tail_engine.header().audio_in_channels;
                 const std::uint32_t tc = tail_engine.header().text_in_channels;
                 const std::uint32_t hw = lh.video_tokens / (lh.video_t_frames > 0u ? lh.video_t_frames : 1u);
-                const bool has_ff       = (lh.has_first_frame & 1u) != 0u;
-                const bool enable_spark = (lh.has_first_frame & 2u) != 0u;
+                const LoopRuntimeTradeoffFlags rtf = LoopRuntimeTradeoffFlags::decode(lh.has_first_frame);
+                const bool has_ff       = rtf.has_first_frame;
                 const std::size_t sx_b  = static_cast<std::size_t>(lh.total) * 64u * sizeof(float);
                 const std::size_t vi_b  = static_cast<std::size_t>(lh.video_tokens) * vc * sizeof(float);
                 const std::size_t ai_b  = static_cast<std::size_t>(lh.audio_tokens) * ac * sizeof(float);
@@ -1157,9 +1176,21 @@ inline bool serve_tail_rpc_connection(
                             ok = false;
                             break;
                         }
-                        cached_ctx.use_spark_step     = enable_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u);
-                        cached_ctx.force_q8_wire_step = (lh.steps >= 2u && (step + 1u == lh.steps));
-                        cached_ctx.use_moe_prune_step = false;
+                        cached_ctx.use_spark_step = (rtf.spark_early_steps > 0u)
+                            ? (step < rtf.spark_early_steps)
+                            : (rtf.legacy_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u));
+                        cached_ctx.force_q8_wire_step  = (lh.steps >= 2u && (step + 1u == lh.steps));
+                        cached_ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
+                        cached_ctx.q8_landing_tail     = rtf.q8_landing_tail;
+                        cached_ctx.use_fast_gemm       = rtf.use_fast_gemm;
+                        if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
+                            rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
+                            cached_ctx.use_moe_prune_step = true;
+                            cached_ctx.moe_video_topk     = rtf.video_early_topk;
+                        } else {
+                            cached_ctx.use_moe_prune_step = false;
+                            cached_ctx.moe_video_topk     = 0u;
+                        }
                         const bool need_euler = (step + 1u < lh.steps);
                         if (!tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr) ||
                             (need_euler && !tail_engine.run_unsort_and_post_adapter_ptr(cached_ctx, streams_ptr, mod_seq, velocity))) {

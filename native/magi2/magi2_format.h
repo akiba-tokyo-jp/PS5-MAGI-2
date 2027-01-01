@@ -205,4 +205,42 @@ static_assert(sizeof(Magi2RpcRespHeader) == 32, "Magi2RpcRespHeader must be 32 b
 
 #ifdef __cplusplus
 }
+
+namespace magi2 {
+
+// v13 Runtime-Toggleable Loop Flags packed into MG2L `has_first_frame` uint32_t (100% backward-compatible: 0 = exact):
+//   bit 0       : has_first_frame (I2V first-frame payload attached)
+//   bit 1       : legacy enable_spark (all steps after 20% warmup)
+//   bits 2..5   : spark_early_steps (0 = off; N = run Spark on early steps [0 .. N-1], Full-Attn on [N .. steps-1])
+//   bits 6..9   : video_early_steps (0 = off; N = run Video-only Top-K pruning on early steps [0 .. N-1])
+//   bits 10..13 : video_early_topk  (0 or >=8 = off; 2..7 = Video Top-K cap during video_early_steps)
+//   bits 14..17 : fast_edge_steps   (0 = off; N = allow edge layers 0,1,38,39 to use q4_hybrid Video wire on steps [0 .. N-1])
+//   bits 18..22 : q8_landing_cfg    (0 = default 10 tail layers; 1 + M = upgrade M tail layers [0..16] on final step)
+//   bit 23      : use_fast_gemm     (1 = dispatch high-occupancy BM=64 + 256-elem v_pk_fma_f16 kPipeV3GemmFast)
+struct LoopRuntimeTradeoffFlags {
+    bool     has_first_frame   = false;
+    bool     legacy_spark      = false;
+    bool     use_fast_gemm     = false;
+    uint32_t spark_early_steps = 0u;
+    uint32_t video_early_steps = 0u;
+    uint32_t video_early_topk  = 0u;
+    uint32_t fast_edge_steps   = 0u;
+    uint32_t q8_landing_tail   = 10u;
+
+    static LoopRuntimeTradeoffFlags decode(uint32_t raw) noexcept {
+        LoopRuntimeTradeoffFlags f{};
+        f.has_first_frame   = (raw & 1u) != 0u;
+        f.legacy_spark      = (raw & 2u) != 0u;
+        f.spark_early_steps = (raw >> 2u) & 0xFu;
+        f.video_early_steps = (raw >> 6u) & 0xFu;
+        f.video_early_topk  = (raw >> 10u) & 0xFu;
+        f.fast_edge_steps   = (raw >> 14u) & 0xFu;
+        const uint32_t q8_cfg = (raw >> 18u) & 0x1Fu;
+        f.q8_landing_tail   = (q8_cfg > 0u) ? ((q8_cfg - 1u <= 16u) ? (q8_cfg - 1u) : 16u) : 10u;
+        f.use_fast_gemm     = ((raw >> 23u) & 1u) != 0u;
+        return f;
+    }
+};
+
+} // namespace magi2
 #endif

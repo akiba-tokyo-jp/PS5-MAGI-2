@@ -41,7 +41,8 @@ enum Magi2PipeId : std::uint32_t {
     kPipeV3Gemm      = 5, // ps5_magi2_v3_gemm.comp (6 bindings, 32 B push)
     kPipeV3Attn      = 6, // ps5_magi2_v3_flash_attn.comp (13 bindings, 32 B push)
     kPipeV3Comm      = 7, // ps5_magi2_v3_tp_comm.comp (6 bindings, 32 B push)
-    kPipeCount       = 8,
+    kPipeV3GemmFast  = 8, // ps5_magi2_v3_gemm_fast.comp (6 bindings, 32 B push)
+    kPipeCount       = 9,
 };
 
 struct PushMhc {
@@ -156,7 +157,7 @@ inline BufferSpan make_span(const UmaBuffer & b, std::size_t off = 0, std::size_
 class Magi2VulkanContext {
 public:
     static constexpr std::uint32_t kMaxSetsPerPipe = 256u;
-    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u, 6u};
+    static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u, 6u, 6u};
 
     Magi2VulkanContext() noexcept = default;
     ~Magi2VulkanContext() noexcept { shutdown(); }
@@ -306,6 +307,7 @@ public:
             kSpvPs5Magi2V3Gemm,
             kSpvPs5Magi2V3FlashAttn,
             kSpvPs5Magi2V3TpComm,
+            kSpvPs5Magi2V3GemmFast,
         };
         const std::size_t spv_sizes[kPipeCount] = {
             sizeof(kSpvPs5Magi2RmsnormMhc),
@@ -316,6 +318,7 @@ public:
             sizeof(kSpvPs5Magi2V3Gemm),
             sizeof(kSpvPs5Magi2V3FlashAttn),
             sizeof(kSpvPs5Magi2V3TpComm),
+            sizeof(kSpvPs5Magi2V3GemmFast),
         };
 
         const std::uint32_t v3_first_pipe = info_.shader_fp16 ? kPipeCount : 4u;
@@ -330,7 +333,7 @@ public:
         // Pre-allocate 2-bank double-buffered descriptor pool + command pools + fences (v12 A-5: zero CPU<->GPU fence drain)
         VkDescriptorPoolSize pool_sz{};
         pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_sz.descriptorCount = 2u * kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u + 6u);
+        pool_sz.descriptorCount = 2u * kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u + 6u + 6u);
 
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;

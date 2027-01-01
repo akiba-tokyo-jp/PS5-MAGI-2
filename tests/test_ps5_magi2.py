@@ -2058,6 +2058,49 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 self.assertGreater(vid_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 video parity failed: {vid_cos:.6f}")
                 self.assertGreater(aud_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 audio parity failed: {aud_cos:.6f}")
 
+                # Verify v13 ② runtime-toggleable fast flags (BM=64 256-elem FP16-accum GEMM + early Spark/Top-K/wire)
+                # AND verify toggling ② back OFF on the same live server reproduces exact bit-for-bit output (max_abs == 0.0)!
+                import magi2_client_pipeline as mcp
+
+                fg_only_flags = mcp.encode_loop_runtime_flags(fast_gemm=True)
+                all_on_flags = mcp.encode_loop_runtime_flags(
+                    fast_gemm=True,
+                    spark_early_steps=3,
+                    video_early_steps=3,
+                    video_early_topk=4,
+                    fast_edge_steps=3,
+                    q8_landing_layers=2,
+                )
+                for tag_id, flg, wdt in (
+                    (953, fg_only_flags, converter.MAGI2_DTYPE_Q8_0),
+                    (954, all_on_flags, converter.MAGI2_DTYPE_Q4_HYBRID),
+                    (955, 0, converter.MAGI2_DTYPE_Q8_0),
+                ):
+                    lhdr_t = struct.pack("<4s10I2fI", b"MG2L", tot_l, val_l, vid_l, 4, aud_l, n_txt_tot, 10, 6, flg, wdt, 7.0, 3.0, tag_id)
+                    lbody_t = b"".join([
+                        lhdr_t,
+                        struct.pack(f"<{tot_l * 64}f", *([0.0] * (tot_l * 64))),
+                        struct.pack(f"<{vid_l * 16}f", *vid_i),
+                        struct.pack(f"<{aud_l * 16}f", *aud_i),
+                        struct.pack(f"<{n_txt_tot * 256}f", *txt_l),
+                        struct.pack(f"<{tot_l * 10}f", *coords_l),
+                        struct.pack(f"<{tot_l}i", *mod_loop),
+                    ])
+                    lreq_t = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody_t, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq_t, timeout=90) as lresp_t:
+                        outs[tag_id] = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp_t.read()))
+
+                fg_vcos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[953][: vid_l * 16])
+                fg_acos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[953][vid_l * 16 :])
+                self.assertGreater(fg_vcos, 0.9990, f"v13 fast_gemm video parity failed: {fg_vcos:.6f}")
+                self.assertGreater(fg_acos, 0.9990, f"v13 fast_gemm audio parity failed: {fg_acos:.6f}")
+                all_vcos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[954][: vid_l * 16])
+                all_acos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[954][vid_l * 16 :])
+                self.assertGreater(all_vcos, 0.9700, f"v13 all-on tradeoff video parity failed: {all_vcos:.6f}")
+                self.assertGreater(all_acos, 0.9850, f"v13 all-on tradeoff audio parity failed: {all_acos:.6f}")
+                revert_max_diff = max(abs(a - b) for a, b in zip(outs[converter.MAGI2_DTYPE_Q8_0], outs[955]))
+                self.assertEqual(revert_max_diff, 0.0, f"Toggling ② OFF must bit-identically restore exact mode: max_diff={revert_max_diff}")
+
                 # Verify 4-bank MoE arena + 4-window wait_async & GPU overlap profiler in /health
                 for port_i in (hh, th):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port_i}/health", timeout=2.0) as pr:

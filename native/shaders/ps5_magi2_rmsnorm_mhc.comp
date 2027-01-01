@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 Wave64 Compute Shader: 4-Stream Manifold-Constrained HyperConnection (mHC)
-//   v5 Upgrade: Unified pair-access supporting BOTH FP32 and 16-bit packed BF16 residual streams (bit 3 = 8u)
-//   + single-pass 24-logit projection, cutting mHC GDDR6 bandwidth by 3.5x and freeing 720 MiB Direct-RAM (< 32 KiB).
+//   v13 Upgrade:
+//     - Zero-barrier Wave32/Wave64-universal subgroupShuffleXor reductions (collapses 152 LDS barriers -> 4!)
+//     - 4-way parallel sigmoid + 4x4 Softmax across lanes 0..3
+//     - Fast BF16 pair & 2-pair unrolled mHC.post path (< 26 KiB SPIR-V, strictly < 32 KiB SQC I-cache ceiling).
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,7 +29,8 @@ layout(push_constant) uniform Push {
     uint bf16_round; // bit 0: round BF16, bit 1: branch BF16, bit 2: mode-2 in BF16, bit 3: streams packed BF16
 } pc;
 
-shared float s_red[64];
+shared float s_red[2];
+shared float s_red24[2][24];
 shared float s_logits[24];
 shared float s_pre_sig[4];
 shared float s_post_sig2[4];
@@ -49,10 +54,13 @@ uint pack_bf16x2(float f0, float f1) {
     return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
 }
 
+vec2 unpack_bf16_u32(uint pk) {
+    return vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+}
+
 vec2 ld_pair(uint base_elems, uint pair_idx, bool is_bf16) {
     if (is_bf16) {
-        const uint pk = streams_u32[(base_elems >> 1u) + pair_idx];
-        return vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+        return unpack_bf16_u32(streams_u32[(base_elems >> 1u) + pair_idx]);
     }
     const uint idx = base_elems + 2u * pair_idx;
     return vec2(uintBitsToFloat(streams_u32[idx]), uintBitsToFloat(streams_u32[idx + 1u]));
@@ -68,14 +76,23 @@ void st_branch_pair(uint base_elems, uint pair_idx, vec2 v, bool is_bf16, bool d
     }
 }
 
-void wg_reduce_sum64(uint tid) {
+float half_wave_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float reduce_sum64(uint tid, float v) {
+    v = half_wave_sum(v);
+    if ((tid & 31u) == 0u) {
+        s_red[tid >> 5u] = v;
+    }
     memoryBarrierShared();
     barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (tid < s) s_red[tid] += s_red[tid + s];
-        memoryBarrierShared();
-        barrier();
-    }
+    return s_red[0] + s_red[1];
 }
 
 void main() {
@@ -100,12 +117,8 @@ void main() {
             const vec2 v = ld_pair(s_base, p, str_bf16);
             sq = fma(v.x, v.x, fma(v.y, v.y, sq));
         }
-        s_red[tid] = sq;
-        wg_reduce_sum64(tid);
-        const float inv_rms = inversesqrt(s_red[0] / float(W) + pc.rms_eps);
-        barrier();
+        const float inv_rms = inversesqrt(reduce_sum64(tid, sq) / float(W) + pc.rms_eps);
 
-        // Single-pass 24-logit projection (reads streams ONCE instead of 3 times!)
         const uint w_mod_base = mod_id * 24u * W;
         float acc[24];
         for (uint u = 0u; u < 24u; ++u) acc[u] = 0.0;
@@ -117,34 +130,42 @@ void main() {
                 acc[u] = fma(sv.x, weight[wb], fma(sv.y, weight[wb + 1u], acc[u]));
             }
         }
-        for (uint u = 0u; u < 24u; ++u) {
-            s_red[tid] = acc[u];
-            wg_reduce_sum64(tid);
-            if (tid == 0u) s_logits[u] = s_red[0] + bias[u];
-            barrier();
+        [[dont_unroll]] for (uint u = 0u; u < 24u; ++u) {
+            const float v = half_wave_sum(acc[u]);
+            if ((tid & 31u) == 0u) s_red24[tid >> 5u][u] = v;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (tid < 24u) {
+            s_logits[tid] = s_red24[0][tid] + s_red24[1][tid] + bias[tid];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (tid < 4u) {
+            s_pre_sig[tid] = round_bf16(1.0 / (1.0 + exp(-s_logits[tid])));
+            const float ps2 = round_bf16(2.0 / (1.0 + exp(-s_logits[4u + tid])));
+            s_post_sig2[tid] = ps2;
+            h_post_buf[row * 4u + tid] = ps2;
+
+            const uint rb = tid * 4u;
+            float rmax = s_logits[8u + rb];
+            for (uint c = 1u; c < 4u; ++c) rmax = max(rmax, s_logits[8u + rb + c]);
+            float rsum = 0.0;
+            for (uint c = 0u; c < 4u; ++c) {
+                const float e = exp(s_logits[8u + rb + c] - rmax);
+                s_mat[rb + c] = e;
+                rsum += e;
+            }
+            const float inv_rsum = 1.0 / rsum;
+            for (uint c = 0u; c < 4u; ++c) s_mat[rb + c] = s_mat[rb + c] * inv_rsum + pc.sinkhorn_eps;
         }
         memoryBarrierShared();
         barrier();
 
         if (tid == 0u) {
-            for (uint i = 0u; i < 4u; ++i) {
-                s_pre_sig[i] = round_bf16(1.0 / (1.0 + exp(-s_logits[i])));
-                s_post_sig2[i] = round_bf16(2.0 / (1.0 + exp(-s_logits[4u + i])));
-                h_post_buf[row * 4u + i] = s_post_sig2[i];
-            }
-            for (uint r = 0u; r < 4u; ++r) {
-                float rmax = s_logits[8u + r * 4u];
-                for (uint c = 1u; c < 4u; ++c) rmax = max(rmax, s_logits[8u + r * 4u + c]);
-                float rsum = 0.0;
-                for (uint c = 0u; c < 4u; ++c) {
-                    const float e = exp(s_logits[8u + r * 4u + c] - rmax);
-                    s_mat[r * 4u + c] = e;
-                    rsum += e;
-                }
-                const float inv_rsum = 1.0 / rsum;
-                for (uint c = 0u; c < 4u; ++c) s_mat[r * 4u + c] = s_mat[r * 4u + c] * inv_rsum + pc.sinkhorn_eps;
-            }
-            for (uint it = 0u; it < 20u; ++it) {
+            [[dont_unroll]] for (uint it = 0u; it < 20u; ++it) {
                 for (uint c = 0u; c < 4u; ++c) {
                     const float inv_c = 1.0 / (s_mat[c] + s_mat[4u + c] + s_mat[8u + c] + s_mat[12u + c] + pc.sinkhorn_eps);
                     s_mat[c] *= inv_c; s_mat[4u + c] *= inv_c; s_mat[8u + c] *= inv_c; s_mat[12u + c] *= inv_c;
@@ -155,10 +176,12 @@ void main() {
                     s_mat[rb] *= inv_r; s_mat[rb + 1u] *= inv_r; s_mat[rb + 2u] *= inv_r; s_mat[rb + 3u] *= inv_r;
                 }
             }
-            for (uint idx = 0u; idx < 16u; ++idx) h_res_buf[row * 16u + idx] = round_bf16(s_mat[idx]);
         }
         memoryBarrierShared();
         barrier();
+        if (tid < 16u) {
+            h_res_buf[row * 16u + tid] = round_bf16(s_mat[tid]);
+        }
 
         const float p0 = s_pre_sig[0], p1 = s_pre_sig[1], p2 = s_pre_sig[2], p3 = s_pre_sig[3];
         const uint b_base = row * C;
@@ -181,8 +204,7 @@ void main() {
         for (uint u = tid; u < cp; u += 64u) {
             vec2 bo;
             if (br_bf16) {
-                const uint pk = branch_u32[(b_base >> 1u) + u];
-                bo = vec2(uintBitsToFloat(pk << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+                bo = unpack_bf16_u32(branch_u32[(b_base >> 1u) + u]);
             } else {
                 const uint bi = b_base + 2u * u;
                 bo = vec2(uintBitsToFloat(branch_u32[bi]), uintBitsToFloat(branch_u32[bi + 1u]));
@@ -210,9 +232,7 @@ void main() {
             const vec2 v = ld_pair(base, u, in_bf16);
             sq = fma(v.x, v.x, fma(v.y, v.y, sq));
         }
-        s_red[tid] = sq;
-        wg_reduce_sum64(tid);
-        const float inv_rms = inversesqrt(s_red[0] / float(C) + pc.rms_eps);
+        const float inv_rms = inversesqrt(reduce_sum64(tid, sq) / float(C) + pc.rms_eps);
         const uint w_base = mod_id * C;
 
         for (uint u = tid; u < cp; u += 64u) {

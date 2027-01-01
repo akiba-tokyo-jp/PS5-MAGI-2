@@ -252,6 +252,34 @@ def run_dual_ps5_denoise_step(
     return torch.from_numpy(arr)
 
 
+def encode_loop_runtime_flags(
+    *,
+    has_first_frame: bool = False,
+    enable_spark: bool = False,
+    spark_early_steps: int = 0,
+    video_early_steps: int = 0,
+    video_early_topk: int = 8,
+    fast_edge_steps: int = 0,
+    q8_landing_layers: int | None = None,
+    fast_gemm: bool = False,
+) -> int:
+    """Pack v13 runtime-toggleable tradeoff flags into MG2L `has_first_frame` uint32 (0 = exact v12/v13 parity)."""
+    flags = (1 if has_first_frame else 0) | (2 if enable_spark else 0)
+    if spark_early_steps > 0:
+        flags |= (min(15, int(spark_early_steps)) & 0xF) << 2
+    if video_early_steps > 0 and 2 <= int(video_early_topk) < 8:
+        flags |= (min(15, int(video_early_steps)) & 0xF) << 6
+        flags |= (int(video_early_topk) & 0xF) << 10
+    if fast_edge_steps > 0:
+        flags |= (min(15, int(fast_edge_steps)) & 0xF) << 14
+    if q8_landing_layers is not None and int(q8_landing_layers) != 10:
+        q_clamped = max(0, min(16, int(q8_landing_layers)))
+        flags |= ((q_clamped + 1) & 0x1F) << 18
+    if fast_gemm:
+        flags |= 1 << 23
+    return flags
+
+
 def run_dual_ps5_denoise_loop(
     head_url: str,
     *,
@@ -264,6 +292,12 @@ def run_dual_ps5_denoise_loop(
     audio_shift: float = 3.0,
     wire_dtype: int = cm.MAGI2_DTYPE_Q4_HYBRID,
     enable_spark: bool = False,
+    spark_early_steps: int = 0,
+    video_early_steps: int = 0,
+    video_early_topk: int = 8,
+    fast_edge_steps: int = 0,
+    q8_landing_layers: int | None = None,
+    fast_gemm: bool = False,
     session_id: int = 1,
     timeout: float = 86400.0,
 ) -> tuple[Any, Any]:
@@ -271,7 +305,16 @@ def run_dual_ps5_denoise_loop(
     c_v, t_len, h_len, w_len = video_init.shape
     v_tok = video_init.flatten(1).transpose(0, 1).contiguous().float()  # [V, C_v]
     a_tok = audio_init.contiguous().float()                              # [A, C_a]
-    has_ff = (1 if first_frame is not None else 0) | (2 if enable_spark else 0)
+    has_ff = encode_loop_runtime_flags(
+        has_first_frame=(first_frame is not None),
+        enable_spark=enable_spark,
+        spark_early_steps=spark_early_steps,
+        video_early_steps=video_early_steps,
+        video_early_topk=video_early_topk,
+        fast_edge_steps=fast_edge_steps,
+        q8_landing_layers=q8_landing_layers,
+        fast_gemm=fast_gemm,
+    )
     ff_bytes = (
         first_frame.flatten(1).transpose(0, 1).contiguous().float().numpy().tobytes()
         if first_frame is not None
@@ -780,13 +823,42 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=352, help="Video height (multiple of 16, default: 352)")
     parser.add_argument("--seconds", type=float, default=5.0, help="Clip duration in seconds (default: 5.0)")
     parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
-    parser.add_argument("--steps", type=int, default=6, help="Euler steps (6 for DMD2 LoRA, 16 for base)")
+    parser.add_argument("--steps", type=int, default=None, help="Euler steps (default: 6 for exact/balanced, 5 for fast, 4 for turbo)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
     parser.add_argument("--wire-quant", choices=("q4_hybrid", "q8_0", "q4_0", "bf16", "f32"), default="q4_hybrid")
-    parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on mid layers (default: OFF / 100%% exact Full-Attention)")
+    parser.add_argument(
+        "--preset",
+        choices=("exact", "balanced", "fast", "turbo"),
+        default="exact",
+        help="Runtime speed/quality preset (default: exact = all ② tradeoffs OFF; fast = ② all ON with 5 steps + exact landing)",
+    )
+    parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on all steps after warmup (default: OFF)")
+    parser.add_argument("--spark-steps", type=int, default=None, help="Run Spark sparse attention only on first N steps, then 100%% Full-Attention landing (0 = OFF)")
+    parser.add_argument("--video-early-topk", type=int, default=None, help="Video-only MoE Top-K cap (2..7) during --video-early-steps (8 = full Top-8)")
+    parser.add_argument("--video-early-steps", type=int, default=None, help="Number of early steps using --video-early-topk before full Top-8 landing (0 = OFF)")
+    parser.add_argument("--fast-edge-steps", type=int, default=None, help="Number of early steps using q4_hybrid Video wire on edge layers 0,1,38,39 (0 = OFF)")
+    parser.add_argument("--q8-landing-layers", type=int, default=None, help="Number of tail layers upgraded to Q8_0 Video wire on final step (default: 10)")
+    parser.add_argument("--fast-gemm", dest="fast_gemm", action="store_true", default=None, help="Enable high-occupancy BM=64 + 256-elem FP16-accum GEMM pipeline")
+    parser.add_argument("--no-fast-gemm", dest="fast_gemm", action="store_false", help="Force exact BM=128 32-elem FP32-flush GEMM pipeline")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
+
+    preset_defaults = {
+        "exact":    {"steps": 6, "fast_gemm": False, "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 0, "q8_tail": 10},
+        "balanced": {"steps": 6, "fast_gemm": True,  "spark_steps": 3, "v_topk": 5, "v_steps": 3, "edge_steps": 3, "q8_tail": 2},
+        "fast":     {"steps": 5, "fast_gemm": True,  "spark_steps": 3, "v_topk": 4, "v_steps": 3, "edge_steps": 3, "q8_tail": 2},
+        "turbo":    {"steps": 4, "fast_gemm": True,  "spark_steps": 2, "v_topk": 4, "v_steps": 2, "edge_steps": 2, "q8_tail": 2},
+    }[args.preset]
+
+    eff_steps       = int(args.steps) if args.steps is not None else int(preset_defaults["steps"])
+    eff_fast_gemm   = bool(args.fast_gemm) if args.fast_gemm is not None else bool(preset_defaults["fast_gemm"])
+    eff_spark_steps = int(args.spark_steps) if args.spark_steps is not None else int(preset_defaults["spark_steps"])
+    eff_v_topk      = int(args.video_early_topk) if args.video_early_topk is not None else int(preset_defaults["v_topk"])
+    eff_v_steps     = int(args.video_early_steps) if args.video_early_steps is not None else int(preset_defaults["v_steps"])
+    eff_edge_steps  = int(args.fast_edge_steps) if args.fast_edge_steps is not None else int(preset_defaults["edge_steps"])
+    eff_q8_tail     = int(args.q8_landing_layers) if args.q8_landing_layers is not None else int(preset_defaults["q8_tail"])
+    args.steps = eff_steps
 
     out_resolved = args.out.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -927,7 +999,9 @@ def main() -> None:
         }
         t_ps5 = time.monotonic()
         print(
-            f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens) to Dual-PS5...",
+            f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens, "
+            f"preset={args.preset}, fast_gemm={eff_fast_gemm}, spark_steps={eff_spark_steps}, "
+            f"vid_topk={eff_v_topk}@{eff_v_steps}, fast_edge={eff_edge_steps}, q8_tail={eff_q8_tail}) to Dual-PS5...",
             flush=True,
         )
         v_lat, a_lat = run_dual_ps5_denoise_loop(
@@ -938,6 +1012,12 @@ def main() -> None:
             steps=args.steps,
             wire_dtype=wmap[args.wire_quant],
             enable_spark=args.enable_spark,
+            spark_early_steps=eff_spark_steps,
+            video_early_steps=eff_v_steps,
+            video_early_topk=eff_v_topk,
+            fast_edge_steps=eff_edge_steps,
+            q8_landing_layers=eff_q8_tail,
+            fast_gemm=eff_fast_gemm,
         )
         ps5_elapsed = time.monotonic() - t_ps5
         preload_thr.join(timeout=30.0)
@@ -960,7 +1040,14 @@ def main() -> None:
                         "fps": fps_val,
                         "steps": args.steps,
                         "seed": args.seed,
-                        "spark_enabled": bool(args.enable_spark),
+                        "preset": args.preset,
+                        "fast_gemm": eff_fast_gemm,
+                        "spark_enabled": bool(args.enable_spark or eff_spark_steps > 0),
+                        "spark_early_steps": eff_spark_steps,
+                        "video_early_topk": eff_v_topk,
+                        "video_early_steps": eff_v_steps,
+                        "fast_edge_steps": eff_edge_steps,
+                        "q8_landing_layers": eff_q8_tail,
                         "prompt": args.prompt,
                         "ps5_denoise_seconds": round(ps5_elapsed, 3),
                     },
