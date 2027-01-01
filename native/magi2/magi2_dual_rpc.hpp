@@ -96,16 +96,20 @@ public:
     bool start(int fd) noexcept {
         stop();
         if (fd < 0) return false;
-        fd_          = fd;
-        stop_        = false;
-        in_flight_   = false;
-        gen_         = 0u;
-        tx_seen_gen_ = 0u;
-        rx_seen_gen_ = 0u;
-        tx_done_     = true;
-        rx_done_     = true;
-        tx_ok_       = true;
-        rx_ok_       = true;
+        fd_           = fd;
+        stop_         = false;
+        in_flight_    = false;
+        tx_aborted_   = false;
+        gen_          = 0u;
+        tx_seen_gen_  = 0u;
+        rx_seen_gen_  = 0u;
+        tx_ready_     = 0u;
+        rx_got_       = 0u;
+        rx_milestone_ = 0u;
+        tx_done_      = true;
+        rx_done_      = true;
+        tx_ok_        = true;
+        rx_ok_        = true;
 
         pthread_attr_t attr;
         if (::pthread_attr_init(&attr) != 0) return false;
@@ -148,26 +152,73 @@ public:
         fd_ = -1;
     }
 
-    bool begin_async_asym(const void * tx_buf, std::size_t tx_bytes, void * rx_buf, std::size_t rx_bytes) noexcept {
-        if (tx_bytes == 0u && rx_bytes == 0u) return true;
+    bool begin_async_staged(
+        const void * tx_buf,
+        std::size_t  tx_ready_init,
+        std::size_t  tx_total,
+        void *       rx_buf,
+        std::size_t  rx_total,
+        std::size_t  rx_milestone = 0u
+    ) noexcept {
+        if (tx_total == 0u && rx_total == 0u) return true;
         if (!tx_started_ || !rx_started_ || fd_ < 0) return false;
-        if ((tx_bytes > 0u && !tx_buf) || (rx_bytes > 0u && !rx_buf)) return false;
+        if ((tx_total > 0u && !tx_buf) || (rx_total > 0u && !rx_buf)) return false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             if (in_flight_) return false;
-            tx_buf_    = tx_buf;
-            rx_buf_    = rx_buf;
-            tx_bytes_  = tx_bytes;
-            rx_bytes_  = rx_bytes;
-            tx_done_   = false;
-            rx_done_   = false;
-            tx_ok_     = false;
-            rx_ok_     = false;
-            in_flight_ = true;
+            tx_buf_       = tx_buf;
+            rx_buf_       = rx_buf;
+            tx_bytes_     = tx_total;
+            tx_ready_     = (tx_ready_init <= tx_total) ? tx_ready_init : tx_total;
+            tx_aborted_   = false;
+            rx_bytes_     = rx_total;
+            rx_got_       = 0u;
+            rx_milestone_ = (rx_milestone > 0u && rx_milestone <= rx_total) ? rx_milestone : rx_total;
+            tx_done_      = false;
+            rx_done_      = false;
+            tx_ok_        = false;
+            rx_ok_        = false;
+            in_flight_    = true;
             ++gen_;
         }
         cv_work_.notify_all();
         return true;
+    }
+
+    bool begin_async_asym(const void * tx_buf, std::size_t tx_bytes, void * rx_buf, std::size_t rx_bytes) noexcept {
+        return begin_async_staged(tx_buf, tx_bytes, tx_bytes, rx_buf, rx_bytes, rx_bytes);
+    }
+
+    void commit_tx(std::size_t new_ready) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!in_flight_) return;
+            if (new_ready > tx_bytes_) new_ready = tx_bytes_;
+            if (new_ready <= tx_ready_) return;
+            tx_ready_ = new_ready;
+        }
+        cv_work_.notify_all();
+    }
+
+    void abort_staged() noexcept {
+        bool need_wait = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (in_flight_) {
+                tx_aborted_ = true;
+                if (fd_ >= 0) (void)::shutdown(fd_, SHUT_RDWR);
+                need_wait = true;
+            }
+        }
+        cv_work_.notify_all();
+        if (need_wait) (void)wait_async();
+    }
+
+    bool wait_rx_milestone() noexcept {
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (!in_flight_) return true;
+        cv_done_.wait(lk, [&]() { return rx_done_ || rx_got_ >= rx_milestone_; });
+        return (rx_got_ >= rx_milestone_) || rx_ok_;
     }
 
     bool begin_async(const void * tx_buf, void * rx_buf, std::size_t nbytes) noexcept {
@@ -189,12 +240,16 @@ public:
 
     TpCommChannel make_channel(int wire_dtype) noexcept {
         TpCommChannel ch{};
-        ch.exchange         = &TpFullDuplexExchanger::cb_exchange;
-        ch.begin_async      = &TpFullDuplexExchanger::cb_begin_async;
-        ch.begin_async_asym = &TpFullDuplexExchanger::cb_begin_async_asym;
-        ch.wait_async       = &TpFullDuplexExchanger::cb_wait_async;
-        ch.user             = this;
-        ch.wire_dtype       = wire_dtype;
+        ch.exchange           = &TpFullDuplexExchanger::cb_exchange;
+        ch.begin_async        = &TpFullDuplexExchanger::cb_begin_async;
+        ch.begin_async_asym   = &TpFullDuplexExchanger::cb_begin_async_asym;
+        ch.begin_async_staged = &TpFullDuplexExchanger::cb_begin_async_staged;
+        ch.commit_tx          = &TpFullDuplexExchanger::cb_commit_tx;
+        ch.abort_staged       = &TpFullDuplexExchanger::cb_abort_staged;
+        ch.wait_rx_milestone  = &TpFullDuplexExchanger::cb_wait_rx_milestone;
+        ch.wait_async         = &TpFullDuplexExchanger::cb_wait_async;
+        ch.user               = this;
+        ch.wire_dtype         = wire_dtype;
         return ch;
     }
 
@@ -210,49 +265,99 @@ private:
 
     void tx_loop() noexcept {
         while (true) {
-            const void * buf = nullptr;
-            std::size_t  len = 0u;
-            std::uint64_t my_gen = 0u;
+            const std::uint8_t * ptr = nullptr;
+            std::size_t          total = 0u;
+            std::uint64_t        my_gen = 0u;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 cv_work_.wait(lk, [&]() { return stop_ || tx_seen_gen_ != gen_; });
                 if (stop_ && tx_seen_gen_ == gen_) break;
                 my_gen = gen_;
-                buf    = tx_buf_;
-                len    = tx_bytes_;
+                ptr    = static_cast<const std::uint8_t *>(tx_buf_);
+                total  = tx_bytes_;
             }
-            const bool ok = (len == 0u) ? true : socket_write_all(fd_, buf, len);
+            bool ok = true;
+            std::size_t sent = 0u;
+            while (sent < total) {
+                std::size_t avail = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(mtx_);
+                    cv_work_.wait(lk, [&]() {
+                        return stop_ || tx_aborted_ || gen_ != my_gen || tx_ready_ > sent;
+                    });
+                    if (stop_ || tx_aborted_ || gen_ != my_gen) {
+                        ok = false;
+                        break;
+                    }
+                    avail = tx_ready_ - sent;
+                }
+                if (!socket_write_all(fd_, ptr + sent, avail)) {
+                    ok = false;
+                    break;
+                }
+                sent += avail;
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 tx_seen_gen_ = my_gen;
                 tx_ok_       = ok;
                 tx_done_     = true;
-                if (rx_done_) cv_done_.notify_one();
+                if (rx_done_) cv_done_.notify_all();
             }
         }
     }
 
     void rx_loop() noexcept {
         while (true) {
-            void *       buf = nullptr;
-            std::size_t  len = 0u;
-            std::uint64_t my_gen = 0u;
+            std::uint8_t * ptr = nullptr;
+            std::size_t    total = 0u;
+            std::size_t    mile = 0u;
+            std::uint64_t  my_gen = 0u;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 cv_work_.wait(lk, [&]() { return stop_ || rx_seen_gen_ != gen_; });
                 if (stop_ && rx_seen_gen_ == gen_) break;
                 my_gen = gen_;
-                buf    = rx_buf_;
-                len    = rx_bytes_;
+                ptr    = static_cast<std::uint8_t *>(rx_buf_);
+                total  = rx_bytes_;
+                mile   = rx_milestone_;
             }
-            const bool ok = (len == 0u) ? true : socket_read_all(fd_, buf, len);
+            bool ok = true;
+            std::size_t got = 0u;
+            static constexpr std::size_t kMaxRecvStep = 262144u;
+            while (got < total) {
+                std::size_t want = (total - got > kMaxRecvStep) ? kMaxRecvStep : (total - got);
+                if (got < mile && (mile - got) < want) {
+                    want = mile - got;
+                }
+                const ssize_t n = ::recv(fd_, ptr + got, want, 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (n == 0) {
+                    ok = false;
+                    break;
+                }
+                const std::size_t prev = got;
+                got += static_cast<std::size_t>(n);
+                if (prev < mile && got >= mile && got < total) {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        rx_got_ = got;
+                    }
+                    cv_done_.notify_all();
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
+                rx_got_      = got;
                 rx_seen_gen_ = my_gen;
                 rx_ok_       = ok;
                 rx_done_     = true;
-                if (tx_done_) cv_done_.notify_one();
             }
+            cv_done_.notify_all();
         }
     }
 
@@ -265,31 +370,50 @@ private:
     static bool cb_begin_async_asym(void * u, const void * tx, std::size_t tx_b, void * rx, std::size_t rx_b) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->begin_async_asym(tx, tx_b, rx, rx_b);
     }
+    static bool cb_begin_async_staged(
+        void * u, const void * tx, std::size_t tx_r0, std::size_t tx_tot,
+        void * rx, std::size_t rx_tot, std::size_t rx_mile
+    ) noexcept {
+        return static_cast<TpFullDuplexExchanger *>(u)->begin_async_staged(tx, tx_r0, tx_tot, rx, rx_tot, rx_mile);
+    }
+    static void cb_commit_tx(void * u, std::size_t ready) noexcept {
+        static_cast<TpFullDuplexExchanger *>(u)->commit_tx(ready);
+    }
+    static void cb_abort_staged(void * u) noexcept {
+        static_cast<TpFullDuplexExchanger *>(u)->abort_staged();
+    }
+    static bool cb_wait_rx_milestone(void * u) noexcept {
+        return static_cast<TpFullDuplexExchanger *>(u)->wait_rx_milestone();
+    }
     static bool cb_wait_async(void * u) noexcept {
         return static_cast<TpFullDuplexExchanger *>(u)->wait_async();
     }
 
-    int                     fd_          = -1;
+    int                     fd_           = -1;
     pthread_t               tx_tid_{};
     pthread_t               rx_tid_{};
-    bool                    tx_started_  = false;
-    bool                    rx_started_  = false;
+    bool                    tx_started_   = false;
+    bool                    rx_started_   = false;
     std::mutex              mtx_;
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
-    bool                    stop_        = false;
-    bool                    in_flight_   = false;
-    std::uint64_t           gen_         = 0u;
-    std::uint64_t           tx_seen_gen_ = 0u;
-    std::uint64_t           rx_seen_gen_ = 0u;
-    const void *            tx_buf_      = nullptr;
-    void *                  rx_buf_      = nullptr;
-    std::size_t             tx_bytes_    = 0u;
-    std::size_t             rx_bytes_    = 0u;
-    bool                    tx_done_     = true;
-    bool                    rx_done_     = true;
-    bool                    tx_ok_       = true;
-    bool                    rx_ok_       = true;
+    bool                    stop_         = false;
+    bool                    in_flight_    = false;
+    bool                    tx_aborted_   = false;
+    std::uint64_t           gen_          = 0u;
+    std::uint64_t           tx_seen_gen_  = 0u;
+    std::uint64_t           rx_seen_gen_  = 0u;
+    const void *            tx_buf_       = nullptr;
+    void *                  rx_buf_       = nullptr;
+    std::size_t             tx_bytes_     = 0u;
+    std::size_t             tx_ready_     = 0u;
+    std::size_t             rx_bytes_     = 0u;
+    std::size_t             rx_got_       = 0u;
+    std::size_t             rx_milestone_ = 0u;
+    bool                    tx_done_      = true;
+    bool                    rx_done_      = true;
+    bool                    tx_ok_        = true;
+    bool                    rx_ok_        = true;
 };
 
 // Fallback stateless lockstep exchange (used only when TpFullDuplexExchanger is not active)

@@ -447,7 +447,7 @@ void handle_http_client(
                 g_infer_mtx.unlock();
             }
         }
-        char json[2560];
+        char json[3072];
         const auto & hdr  = engine.header();
         const auto & bud  = engine.budget();
         const auto & vk   = engine.vulkan_info();
@@ -470,6 +470,9 @@ void handle_http_client(
             "  \"peer_connected\": %s,\n"
             "  \"direct_ram_banks\": %u,\n"
             "  \"resident_trunk_bytes\": %llu,\n"
+            "  \"gpu_workspace_bytes\": %llu,\n"
+            "  \"device_local_heap_bytes\": %llu,\n"
+            "  \"moe_unpack_banks\": %u,\n"
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
@@ -510,6 +513,9 @@ void handle_http_client(
             g_peer_connected.load() ? "true" : "false",
             bud.direct_ram_banks,
             static_cast<unsigned long long>(bud.resident_trunk_bytes),
+            static_cast<unsigned long long>(bud.activation_bytes),
+            static_cast<unsigned long long>(engine.device_local_heap_bytes()),
+            engine.moe_unpack_banks(),
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,

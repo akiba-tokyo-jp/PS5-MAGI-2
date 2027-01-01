@@ -1589,7 +1589,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
                         ]
                     )
                     lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
-                    with urllib.request.urlopen(lreq, timeout=30) as lresp:
+                    with urllib.request.urlopen(lreq, timeout=90) as lresp:
                         lout = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
                     self.assertTrue(all(math.isfinite(v) for v in lout))
                     self.assertNotEqual(lout[: vid_l * 16], vid_i)
@@ -2027,8 +2027,9 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 if not hlth["vulkan_initialized"]:
                     self.skipTest("No runtime Vulkan ICD available in test environment")
 
-                # T=140, T_0=128: exercises v9 SP+TP overlapped 6-layer 6-step loop (10-slot trunk arena + dual MoE banks + Pre-Gather GEMM + Split-Query)
-                tot_l, val_l, vid_l, aud_l = 140, 138, 128, 4
+                # T=276, T_0=192, T_1=84 (T_p0=64 on TP0, T_p0=128 on TP1): exercises full v10 4-bank aliased MoE +
+                # Own U Peer Union unpack + 2-chunk staged Tr1 RS & milestone AG + forward Split-KV on BOTH TP0 & TP1!
+                tot_l, val_l, vid_l, aud_l = 276, 274, 256, 8
                 n_txt_tot = tot_l - vid_l - aud_l
                 mod_loop = [0] * vid_l + [1] * aud_l + [2] * n_txt_tot
                 txt_l = ut((n_txt_tot, 256), 0.5).reshape(-1).tolist()
@@ -2049,7 +2050,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
                         struct.pack(f"<{tot_l}i", *mod_loop),
                     ])
                     lreq = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody, method="POST", headers={"Content-Type": "application/octet-stream"})
-                    with urllib.request.urlopen(lreq, timeout=30) as lresp:
+                    with urllib.request.urlopen(lreq, timeout=90) as lresp:
                         outs[dt] = list(struct.unpack(f"<{(vid_l + aud_l) * 16}f", lresp.read()))
 
                 vid_cos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[converter.MAGI2_DTYPE_Q8_0][: vid_l * 16])
@@ -2057,10 +2058,12 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 self.assertGreater(vid_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 video parity failed: {vid_cos:.6f}")
                 self.assertGreater(aud_cos, 0.9995, f"6-layer 6-step v9 overlapped Q8_0 vs BF16 audio parity failed: {aud_cos:.6f}")
 
-                # Verify 4-window wait_async & GPU overlap profiler in /health
+                # Verify 4-bank MoE arena + 4-window wait_async & GPU overlap profiler in /health
                 for port_i in (hh, th):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port_i}/health", timeout=2.0) as pr:
-                        pst = json.loads(pr.read().decode("utf-8"))["v5_last_step_profile"]
+                        ph = json.loads(pr.read().decode("utf-8"))
+                    self.assertGreaterEqual(ph["moe_unpack_banks"], 3)
+                    pst = ph["v5_last_step_profile"]
                     self.assertEqual(pst["layers"], 6)
                     for k in ("tr1_rs_gpu_us", "tr1_rs_wait_us", "tr1_ag_gpu_us", "tr1_ag_wait_us", "tr2_rs_gpu_us", "tr2_rs_wait_us", "tr2_ag_gpu_us", "tr2_ag_wait_us", "nvme_wait_us"):
                         self.assertIn(k, pst)

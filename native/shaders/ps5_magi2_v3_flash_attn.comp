@@ -168,7 +168,7 @@ void main() {
             const uint qi = qi_base + r, ql = qi / gqa, sr = seq_row0 + ql;
             if (sr >= pc.seq_valid || sr >= pc.seq_total) continue;
             const uint q_head = qh0 + (qi - ql * gqa);
-            const uint pb = part_u32_0 + ((sr - row_off) * pc.num_heads_q + q_head) * 130u;
+            const uint pb = part_u32_0 + (sr * pc.num_heads_q + q_head) * 130u;
             const uint ab = pb + lane16 * 8u;
             acc[r * 2u + 0u] = vec4(uintBitsToFloat(out_u32[ab + 0u]), uintBitsToFloat(out_u32[ab + 1u]),
                                     uintBitsToFloat(out_u32[ab + 2u]), uintBitsToFloat(out_u32[ab + 3u]));
@@ -290,7 +290,7 @@ void main() {
         if (sr >= pc.seq_valid || sr >= pc.seq_total) continue;
         const uint q_head = qh0 + (qi - ql * gqa);
         if (pm == 2u) {
-            const uint pb = part_u32_0 + ((sr - row_off) * pc.num_heads_q + q_head) * 130u;
+            const uint pb = part_u32_0 + (sr * pc.num_heads_q + q_head) * 130u;
             const uint ab = pb + lane16 * 8u;
             out_u32[ab + 0u] = floatBitsToUint(acc[r * 2u + 0u].x);
             out_u32[ab + 1u] = floatBitsToUint(acc[r * 2u + 0u].y);

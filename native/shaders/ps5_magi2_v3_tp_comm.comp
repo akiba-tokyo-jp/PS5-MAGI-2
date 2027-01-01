@@ -118,7 +118,7 @@ void main() {
         const uint  q4_blks = (pc.param_e != 0u) ? pc.param_d : 0u;
         const bool  is_q4   = (blk_id < q4_blks);
         const float qdiv    = is_q4 ? 1.0 : 127.0;
-        const uint  q_base  = is_q4 ? (blk_id * 5u) : (q4_blks * 5u + (blk_id - q4_blks) * 9u);
+        const uint  q_base  = pc.dim + (is_q4 ? (blk_id * 5u) : (q4_blks * 5u + (blk_id - q4_blks) * 9u));
 
         vec4 v;
         if (pc.op_mode == 1u) {

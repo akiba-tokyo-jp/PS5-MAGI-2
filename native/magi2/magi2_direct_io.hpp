@@ -989,10 +989,11 @@ private:
     std::atomic<bool>       op_ok_{true};
 };
 
-// Persistent 8 MiB-stack Async MoE Prefetch Coordinator (zero per-head pthread_create overhead; supports 1..3 spans)
+// Persistent 8 MiB-stack Streaming FIFO Async MoE Prefetch Coordinator (per-head sequence completion; SSD never idles!)
 class AsyncMoePrefetcher {
 public:
-    static constexpr std::uint32_t kMaxReqs = 3u;
+    static constexpr std::uint32_t kMaxReqs  = 3u;
+    static constexpr std::uint32_t kQueueCap = 8u;
 
     struct SpanReq {
         StripedMoeStore *             stripe_store = nullptr;
@@ -1015,9 +1016,11 @@ public:
 
     bool ensure_started() noexcept {
         if (started_) return true;
-        stop_      = false;
-        in_flight_ = false;
-        gen_       = 0u;
+        stop_     = false;
+        head_seq_ = 0u;
+        tail_seq_ = 0u;
+        done_seq_ = 0u;
+        err_      = false;
         pthread_attr_t attr;
         if (::pthread_attr_init(&attr) != 0) return false;
         (void)::pthread_attr_setstacksize(&attr, 8u << 20);
@@ -1035,33 +1038,44 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             stop_ = true;
         }
-        cv_go_.notify_one();
+        cv_go_.notify_all();
         (void)::pthread_join(tid_, nullptr);
         started_ = false;
     }
 
-    bool begin_batch(const SpanReq * reqs, std::uint32_t n_reqs) noexcept {
-        if (n_reqs > kMaxReqs) return false;
-        SpanReq filtered[kMaxReqs]{};
-        std::uint32_t valid_n = 0u;
-        for (std::uint32_t i = 0u; i < n_reqs; ++i) {
-            if ((reqs[i].stripe_store || reqs[i].reader) && reqs[i].count > 0u) {
-                filtered[valid_n++] = reqs[i];
-            }
+    bool enqueue(const SpanReq & req, std::uint64_t * out_seq = nullptr) noexcept {
+        if (!((req.stripe_store || req.reader) && req.count > 0u)) {
+            if (out_seq) *out_seq = 0u;
+            return true; // cache hit!
         }
-        if (valid_n == 0u) return true; // all cache hits!
         if (!ensure_started()) return false;
         {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (in_flight_) return false;
-            for (std::uint32_t i = 0u; i < valid_n; ++i) reqs_[i] = filtered[i];
-            num_reqs_  = valid_n;
-            ok_        = true;
-            done_      = false;
-            in_flight_ = true;
-            ++gen_;
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [&]() { return (tail_seq_ - head_seq_) < kQueueCap; });
+            q_[tail_seq_ % kQueueCap] = req;
+            const std::uint64_t seq = ++tail_seq_;
+            if (out_seq) *out_seq = seq;
         }
         cv_go_.notify_one();
+        return true;
+    }
+
+    bool wait_seq(std::uint64_t seq) noexcept {
+        if (seq == 0u || !started_) return true;
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_done_.wait(lk, [&]() { return done_seq_ >= seq; });
+        const bool ok = !err_;
+        if (done_seq_ == tail_seq_) err_ = false;
+        return ok;
+    }
+
+    bool begin_batch(const SpanReq * reqs, std::uint32_t n_reqs) noexcept {
+        if (n_reqs > kMaxReqs) return false;
+        for (std::uint32_t i = 0u; i < n_reqs; ++i) {
+            if ((reqs[i].stripe_store || reqs[i].reader) && reqs[i].count > 0u) {
+                if (!enqueue(reqs[i], nullptr)) return false;
+            }
+        }
         return true;
     }
 
@@ -1070,14 +1084,21 @@ public:
         return begin_batch(arr, r1 ? 2u : 1u);
     }
 
-    bool is_in_flight() const noexcept { return in_flight_; }
+    bool is_in_flight() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return done_seq_ < tail_seq_;
+    }
 
     bool wait() noexcept {
-        if (!started_ || !in_flight_) return true;
+        if (!started_) return true;
         std::unique_lock<std::mutex> lk(mtx_);
-        cv_done_.wait(lk, [&]() { return done_; });
-        in_flight_ = false;
-        return ok_;
+        const std::uint64_t target = tail_seq_;
+        if (done_seq_ < target) {
+            cv_done_.wait(lk, [&]() { return done_seq_ >= target; });
+        }
+        const bool ok = !err_;
+        if (done_seq_ == tail_seq_) err_ = false;
+        return ok;
     }
 
 private:
@@ -1087,23 +1108,21 @@ private:
     }
 
     void worker_loop() noexcept {
-        std::uint64_t seen = 0u;
         for (;;) {
-            SpanReq local_reqs[kMaxReqs]{};
-            std::uint32_t n = 0u;
+            SpanReq       sr{};
+            std::uint64_t my_seq = 0u;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_go_.wait(lk, [&]() { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                n = num_reqs_;
-                for (std::uint32_t i = 0u; i < n; ++i) local_reqs[i] = reqs_[i];
+                cv_go_.wait(lk, [&]() { return stop_ || head_seq_ < tail_seq_; });
+                if (stop_ && head_seq_ == tail_seq_) return;
+                sr     = q_[head_seq_ % kQueueCap];
+                my_seq = ++head_seq_;
             }
-            bool all_ok = true;
-            for (std::uint32_t i = 0u; i < n; ++i) {
-                const SpanReq & sr = local_reqs[i];
-                if (sr.count == 0u) continue;
-                bool one_ok = false;
+            cv_done_.notify_all();
+
+            bool one_ok = true;
+            if (sr.count > 0u) {
+                one_ok = false;
                 if (sr.stripe_store && sr.stripe_store->is_open()) {
                     if (sr.out_lead_off) *sr.out_lead_off = 0u;
                     one_ok = sr.stripe_store->read_head_span(
@@ -1116,18 +1135,14 @@ private:
                         one_ok = sr.reader->read_expert_span_raw(sr.first_expert, sr.count, sr.dst, sr.dst_cap);
                     }
                 }
-                if (!one_ok) {
-                    all_ok = false;
-                    break;
-                }
-                if (sr.mark_cached) *sr.mark_cached = true;
+                if (one_ok && sr.mark_cached) *sr.mark_cached = true;
             }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                ok_   = all_ok;
-                done_ = true;
+                if (!one_ok) err_ = true;
+                done_seq_ = my_seq;
             }
-            cv_done_.notify_one();
+            cv_done_.notify_all();
         }
     }
 
@@ -1135,14 +1150,13 @@ private:
     std::condition_variable cv_go_;
     std::condition_variable cv_done_;
     pthread_t               tid_{};
-    bool                    started_   = false;
-    bool                    stop_      = false;
-    bool                    in_flight_ = false;
-    bool                    done_      = false;
-    bool                    ok_        = true;
-    std::uint64_t           gen_       = 0u;
-    SpanReq                 reqs_[kMaxReqs]{};
-    std::uint32_t           num_reqs_  = 0u;
+    bool                    started_  = false;
+    bool                    stop_     = false;
+    bool                    err_      = false;
+    std::uint64_t           head_seq_ = 0u;
+    std::uint64_t           tail_seq_ = 0u;
+    std::uint64_t           done_seq_ = 0u;
+    SpanReq                 q_[kQueueCap]{};
 };
 
 // Persistent 4-Way (3 helper pthreads + caller, 8 MiB stack each) CPU Parallel-For Team (zero per-layer pthread_create!)
