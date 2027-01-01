@@ -883,6 +883,10 @@ void handle_http_client(
                 engine.set_tp_comm(magi2::TpCommChannel{});
                 std::uint32_t peer_us = 0u;
                 if (!tail_rpc.finish_tp_call(&peer_us)) ok = false;
+                if (!ok) {
+                    tail_rpc.disconnect();
+                    g_peer_connected.store(false);
+                }
             }
         } else {
             for (std::uint32_t step = 0; step < lh.steps; ++step) {
@@ -939,16 +943,17 @@ void handle_http_client(
             }
         }
         g_active_step.store(0u, std::memory_order_relaxed);
+        engine.release_transient_cpu_caches();
+        std::vector<float>().swap(vel);
+        std::vector<float>().swap(time_feat);
+        std::vector<float>().swap(raw_t);
+        std::vector<float>().swap(x_step);
+        std::vector<std::uint8_t>().swap(body);
 
         if (!ok) {
             std::string err = std::string("loop failed: ") + engine.last_error();
             send_http_response(client_fd, 500, "Internal Server Error", "text/plain", err.c_str(), err.size());
         } else {
-            std::vector<float>().swap(vel);
-            std::vector<float>().swap(time_feat);
-            std::vector<float>().swap(raw_t);
-            std::vector<float>().swap(x_step);
-            std::vector<std::uint8_t>().swap(body);
             const std::size_t vid_bytes   = video.size() * sizeof(float);
             const std::size_t aud_bytes   = audio.size() * sizeof(float);
             const std::size_t total_bytes = vid_bytes + aud_bytes;

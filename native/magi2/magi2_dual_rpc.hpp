@@ -95,10 +95,15 @@ public:
     TpFullDuplexExchanger & operator=(const TpFullDuplexExchanger &) = delete;
 
     bool start(int tx_fd, int rx_fd = -1) noexcept {
-        stop();
         if (tx_fd < 0) return false;
+        const int eff_rx = (rx_fd >= 0) ? rx_fd : tx_fd;
+        if (tx_started_ && rx_started_ && !stop_ && !tx_aborted_ && tx_fd_ == tx_fd && rx_fd_ == eff_rx) {
+            (void)wait_async();
+            return true;
+        }
+        stop();
         tx_fd_        = tx_fd;
-        rx_fd_        = (rx_fd >= 0) ? rx_fd : tx_fd;
+        rx_fd_        = eff_rx;
         stop_         = false;
         in_flight_    = false;
         tx_aborted_   = false;
@@ -817,7 +822,7 @@ public:
     }
 
     bool finish_tp_call_ex(std::uint32_t * out_tail_us = nullptr) noexcept {
-        exchanger_.stop();
+        (void)exchanger_.wait_async();
         return finish_tp_call(out_tail_us);
     }
 
@@ -871,7 +876,7 @@ public:
     }
 
     bool finish_tp_call(std::uint32_t * out_tail_us = nullptr) noexcept {
-        exchanger_.stop();
+        (void)exchanger_.wait_async();
         if (fd_ < 0) return false;
         Magi2RpcRespHeader resp{};
         if (!socket_read_all(fd_, &resp, sizeof(resp)) ||
@@ -913,6 +918,7 @@ inline bool serve_tail_rpc_connection(
         }
     } aux_guard{aux_tx_fd};
     std::uint32_t active_session = 0;
+    TpFullDuplexExchanger srv_ex;
     ForwardContext cached_ctx{};
     std::vector<std::uint8_t> payload;
     std::vector<std::uint8_t> wire_chunk;
@@ -931,6 +937,10 @@ inline bool serve_tail_rpc_connection(
         if (req.cmd != MAGI2_RPC_FORWARD_TAIL) {
             if (req.payload_bytes > kMaxRpcPayloadBytes) {
                 return false;
+            }
+            if (req.payload_bytes > payload.capacity()) {
+                std::vector<std::uint8_t>().swap(payload);
+                payload.reserve(req.payload_bytes);
             }
             payload.resize(req.payload_bytes);
             if (req.payload_bytes > 0 && !socket_read_all(client_fd, payload.data(), req.payload_bytes)) {
@@ -1047,7 +1057,6 @@ inline bool serve_tail_rpc_connection(
                 const auto * coords_seq = reinterpret_cast<const float *>(p);        p += crd_b;
                 const auto * mod_seq    = reinterpret_cast<const std::int32_t *>(p); p += mod_b;
                 const auto * time_seq   = reinterpret_cast<const float *>(p);
-                TpFullDuplexExchanger srv_ex;
                 TpCommChannel comm{};
                 if (srv_ex.start(aux_tx_fd >= 0 ? aux_tx_fd : client_fd, client_fd)) {
                     comm = srv_ex.make_channel(static_cast<int>(req.wire_dtype));
@@ -1065,7 +1074,7 @@ inline bool serve_tail_rpc_connection(
                          T, V, cached_ctx, streams_ptr) &&
                      tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr);
                 tail_engine.set_tp_comm(TpCommChannel{});
-                srv_ex.stop();
+                (void)srv_ex.wait_async();
             }
             const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count();
@@ -1131,7 +1140,6 @@ inline bool serve_tail_rpc_connection(
                     std::vector<float> time_feat(static_cast<std::size_t>(lh.total) * 64u);
                     const std::uint32_t out_dim = std::max(vc, ac);
 
-                    TpFullDuplexExchanger srv_ex;
                     TpCommChannel comm{};
                     if (srv_ex.start(aux_tx_fd >= 0 ? aux_tx_fd : client_fd, client_fd)) {
                         comm = srv_ex.make_channel(static_cast<int>(req.wire_dtype));
@@ -1221,9 +1229,15 @@ inline bool serve_tail_rpc_connection(
                         if (out_steps_done) out_steps_done->store(step + 1u);
                     }
                     tail_engine.set_tp_comm(TpCommChannel{});
-                    srv_ex.stop();
+                    (void)srv_ex.wait_async();
                 }
             }
+            // Free per-clip CPU vectors immediately so back-to-back clips never fragment or exhaust PS5 Flexible RAM
+            tail_engine.release_transient_cpu_caches();
+            cached_ctx = ForwardContext{};
+            std::vector<std::uint8_t>().swap(payload);
+            std::vector<float>().swap(velocity);
+            std::vector<float>().swap(hidden_sorted);
             resp.status = ok ? 0u : 6u;
             resp.tail_compute_us = last_dt_us;
             if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
@@ -1239,6 +1253,7 @@ inline bool serve_tail_rpc_connection(
                     int afd = ::accept(rpc_listen_fd_opt, reinterpret_cast<sockaddr *>(&laddr), &llen);
                     if (afd >= 0) {
                         enable_tcp_nodelay(afd);
+                        srv_ex.stop();
                         if (aux_tx_fd >= 0) ::close(aux_tx_fd);
                         aux_tx_fd = afd;
                         lane_ok   = true;

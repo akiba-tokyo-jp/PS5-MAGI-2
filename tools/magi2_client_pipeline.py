@@ -952,6 +952,19 @@ def main() -> None:
             else:
                 raise
         print(f"[1.5/4] Prompt features ready ({tuple(text_feat.shape)}) in {time.monotonic() - t_enc0:.2f}s", flush=True)
+        # Guard PS5's upfront 15,360-token RADV UMA workspace allocation against oversized prompts
+        # so consecutive runs never trigger runtime VkDeviceMemory reallocation on 16 GB consoles.
+        is_ps5_hw = "PlayStation 5" in str(health.get("vulkan_device", ""))
+        ps5_ws_token_cap = 15360
+        base_va_tokens = v_t * h_lat * w_lat + a_t
+        if is_ps5_hw and base_va_tokens < ps5_ws_token_cap and base_va_tokens + int(text_feat.shape[0]) > ps5_ws_token_cap:
+            max_txt = max(1, ps5_ws_token_cap - base_va_tokens)
+            print(
+                f"[INFO] Clamping prompt features {int(text_feat.shape[0])} -> {max_txt} tokens "
+                f"to fit PS5 {ps5_ws_token_cap}-token pre-allocated workspace",
+                flush=True,
+            )
+            text_feat = text_feat[:max_txt].contiguous()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

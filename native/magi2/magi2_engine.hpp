@@ -539,6 +539,16 @@ public:
         return cpu_fallback.data();
     }
 
+    // Release per-clip CPU prompt/RoPE caches after a multi-step clip completes so consecutive
+    // videos with varying prompt lengths never hit 2x std::vector reallocation spikes in PS5 Flexible RAM.
+    void release_transient_cpu_caches() noexcept {
+        pa_cache_sig_     = 0ull;
+        pa_cache_ctx_sig_ = 0ull;
+        pa_cache_ctx_     = ForwardContext{};
+        std::vector<float>().swap(pa_cache_text_);
+        std::vector<std::uint32_t>().swap(pa_cache_seq_to_tidx_);
+    }
+
     // v12 A-3 / A-7: Pre-warm GPU workspace and enqueue first MoE layer (Layer 2) Heads 0..2 NVMe DMA early!
     bool warmup_for_step(std::uint32_t total) noexcept {
         if (!loaded_) return false;
@@ -617,6 +627,8 @@ public:
         if (ctx_hit) {
             out_ctx = pa_cache_ctx_;
         } else {
+            pa_cache_ctx_ = ForwardContext{};
+            std::vector<std::uint32_t>().swap(pa_cache_seq_to_tidx_);
             out_ctx = build_forward_context(mod_seq, total, valid);
             out_ctx.rope_seq.resize(static_cast<std::size_t>(total) * hdr_.head_dim);
             compute_fourier_rope(
@@ -669,10 +681,16 @@ public:
                                          ws_scratch_a_, ws_moe_interm_, 0u, false, false) &&
                        vk_ctx_.submit_and_wait());
                 if (ok_te) {
-                    pa_cache_text_.resize(static_cast<std::size_t>(n_text) * W);
-                    std::memcpy(pa_cache_text_.data(), ws_moe_interm_.ptr, ty_bytes);
-                    pa_cache_sig_      = sig;
-                    text_f32_ptr       = &pa_cache_text_;
+                    const bool will_use_gpu_pa =
+                        use_v3_gpu() && streams_v3_bf16() &&
+                        (reinterpret_cast<const std::uint8_t *>(dst_sorted) == ws_streams_.ptr);
+                    if (!will_use_gpu_pa) {
+                        std::vector<float>().swap(pa_cache_text_);
+                        pa_cache_text_.resize(static_cast<std::size_t>(n_text) * W);
+                        std::memcpy(pa_cache_text_.data(), ws_moe_interm_.ptr, ty_bytes);
+                        pa_cache_sig_ = sig;
+                        text_f32_ptr  = &pa_cache_text_;
+                    }
                     gpu_text_in_interm = true;
                 }
             }
