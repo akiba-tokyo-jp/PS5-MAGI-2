@@ -92,7 +92,8 @@ void main() {
         const uint nrows = pc.rows_or_tokens;
         const uint cols  = pc.cols_or_dim;
         const uint bits  = pc.param_a;
-        const uint items_per_mat = nrows * (cols >> 3u);
+        const uint j16_per_row = cols >> 4u;
+        const uint items_per_mat = nrows * j16_per_row;
         const uint active_slot = is_moe ? gl_WorkGroupID.y : 0u;
         const uint item = is_moe ? (gl_WorkGroupID.x * 256u + tid) : gid;
         if ((is_moe && active_slot >= pc.param_d) || item >= items_per_mat) return;
@@ -101,46 +102,48 @@ void main() {
         const uint q_base = is_moe ? (exp_id * pc.param_b + pc.param_e) : 64u;
         const uint q_bytes = nrows * ((bits == 3u) ? ((cols * 3u) >> 3u) : (cols >> 1u));
         const uint sr_base = q_base + q_bytes;
-        const uint sc_base = sr_base + nrows * (cols >> 4u);
+        const uint sc_base = sr_base + nrows * j16_per_row;
 
-        const uint j8_per_row = cols >> 3u;
-        const uint row = item / j8_per_row;
-        const uint j8  = item - row * j8_per_row;
+        const uint row = item / j16_per_row;
+        const uint j16 = item - row * j16_per_row;
 
-        const uint sr_byte = sr_base + row * (cols >> 4u) + (j8 >> 1u);
+        const uint sr_byte = sr_base + row * j16_per_row + j16;
         const uint sr_u8 = (src_a[sr_byte >> 2u] >> ((sr_byte & 3u) * 8u)) & 0xFFu;
         const float scale = fp8_e4m3_to_f32(sr_u8);
 
         uint lo32 = 0u;
-        uint hi8  = 0u;
+        uint hi32 = 0u;
         if (bits == 3u) {
             const uint row_q0 = q_base + row * ((cols * 3u) >> 3u);
-            const uint lo_byte = row_q0 + j8 * 2u;
-            const uint lo_w = src_a[lo_byte >> 2u];
-            lo32 = ((lo_byte & 2u) != 0u) ? (lo_w >> 16u) : (lo_w & 0xFFFFu);
-            const uint hi_byte = row_q0 + (cols >> 2u) + j8;
-            hi8 = (src_a[hi_byte >> 2u] >> ((hi_byte & 3u) * 8u)) & 0xFFu;
+            lo32 = src_a[(row_q0 >> 2u) + j16];
+            const uint hi_byte = row_q0 + (cols >> 2u) + j16 * 2u;
+            hi32 = (src_a[hi_byte >> 2u] >> ((j16 & 1u) * 16u)) & 0xFFFFu;
         } else {
-            const uint q_byte = q_base + row * (cols >> 1u) + j8 * 4u;
-            lo32 = src_a[q_byte >> 2u];
+            const uint q_u32 = ((q_base + row * (cols >> 1u)) >> 2u) + j16 * 2u;
+            lo32 = src_a[q_u32 + 0u];
+            hi32 = src_a[q_u32 + 1u];
         }
 
-        uint p0 = 0u;
-        uint p1 = 0u;
-        for (uint b = 0u; b < 8u; ++b) {
-            const uint code = (bits == 3u)
-                ? (((lo32 >> (2u * b)) & 3u) | (((hi8 >> b) & 1u) << 2u))
-                : ((lo32 >> (4u * b)) & 15u);
-            const float cb_v = s_cb[code];
-            const uint u8 = uint(clamp(int(roundEven(scale * cb_v)), -127, 127)) & 0xFFu;
-            if (b < 4u) p0 |= (u8 << (8u * b));
-            else        p1 |= (u8 << (8u * (b - 4u)));
+        uint pk[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint w = 0u; w < 4u; ++w) {
+            uint pw = 0u;
+            for (uint z = 0u; z < 4u; ++z) {
+                const uint b = w * 4u + z;
+                const uint code = (bits == 3u)
+                    ? (((lo32 >> (2u * b)) & 3u) | (((hi32 >> b) & 1u) << 2u))
+                    : (((b < 8u) ? (lo32 >> (4u * b)) : (hi32 >> (4u * (b - 8u)))) & 15u);
+                const uint u8 = uint(clamp(int(roundEven(scale * s_cb[code])), -127, 127)) & 0xFFu;
+                pw |= (u8 << (8u * z));
+            }
+            pk[w] = pw;
         }
 
-        const uint dst_u32_base = active_slot * items_per_mat * 2u;
-        dst_a[dst_u32_base + item * 2u + 0u] = p0;
-        dst_a[dst_u32_base + item * 2u + 1u] = p1;
-        if (j8 == 0u) {
+        const uint dst_u32_base = (active_slot * items_per_mat + item) * 4u;
+        dst_a[dst_u32_base + 0u] = pk[0];
+        dst_a[dst_u32_base + 1u] = pk[1];
+        dst_a[dst_u32_base + 2u] = pk[2];
+        dst_a[dst_u32_base + 3u] = pk[3];
+        if (j16 == 0u) {
             dst_b[active_slot * nrows + row] = uintBitsToFloat(src_a[(sc_base >> 2u) + row]);
         }
         return;

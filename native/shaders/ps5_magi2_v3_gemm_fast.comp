@@ -219,7 +219,16 @@ void run_tile_64x64(
                 : (acc[ri][p] * sc_g[p] + bi_p[p]);
             if (y_bf16) {
                 if (c0 + 1u < sc1) {
-                    y_u32[(r * out_stride + c0) >> 1u] = pack_bf16x2(rv.x, rv.y);
+                    const uint y_idx = (r * out_stride + c0) >> 1u;
+                    if ((pc.flags & 32u) != 0u) {
+                        const uint s_pk = aux_u32[y_idx];
+                        const uint m_pk = mp_u32[y_idx];
+                        const float sm0 = round_bf16(uintBitsToFloat(s_pk << 16u) + uintBitsToFloat(m_pk << 16u));
+                        const float sm1 = round_bf16(uintBitsToFloat(s_pk & 0xFFFF0000u) + uintBitsToFloat(m_pk & 0xFFFF0000u));
+                        y_u32[y_idx] = pack_bf16x2(round_bf16(rv.x) + sm0, round_bf16(rv.y) + sm1);
+                    } else {
+                        y_u32[y_idx] = pack_bf16x2(rv.x, rv.y);
+                    }
                 }
             } else {
                 for (uint b = 0u; b < 2u; ++b) {

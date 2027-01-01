@@ -225,25 +225,26 @@ void main() {
                 if ((step & 1u) != 0u) {
                     vec4 sc[2] = vec4[2](vec4(-1.0e30), vec4(-1.0e30));
                     if ((seq_row0 + (qi_pair / gqa)) < pc.seq_valid) {
-                        vec4 d0 = vec4(0.0), d1 = vec4(0.0);
-                        for (uint blk = 0u; blk < 32u; blk += 8u) {
-                            f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0), a2 = f16vec4(0.0), a3 = f16vec4(0.0);
-                            f16vec4 b0 = f16vec4(0.0), b1 = f16vec4(0.0), b2 = f16vec4(0.0), b3 = f16vec4(0.0);
-                            for (uint u4 = blk; u4 < blk + 8u; ++u4) {
-                                const f16vec4 q0 = s_q[(qi_pair + 0u) * 33u + u4];
-                                const f16vec4 q1 = s_q[(qi_pair + 1u) * 33u + u4];
-                                const f16vec4 k0 = s_kv[(kj_base + 0u) * 33u + u4];
-                                const f16vec4 k1 = s_kv[(kj_base + 1u) * 33u + u4];
-                                const f16vec4 k2 = s_kv[(kj_base + 2u) * 33u + u4];
-                                const f16vec4 k3 = s_kv[(kj_base + 3u) * 33u + u4];
-                                a0 = fma(q0, k0, a0); b0 = fma(q1, k0, b0);
-                                a1 = fma(q0, k1, a1); b1 = fma(q1, k1, b1);
-                                a2 = fma(q0, k2, a2); b2 = fma(q1, k2, b2);
-                                a3 = fma(q0, k3, a3); b3 = fma(q1, k3, b3);
-                            }
-                            d0 += vec4(dot(vec4(a0), vec4(1.0)), dot(vec4(a1), vec4(1.0)), dot(vec4(a2), vec4(1.0)), dot(vec4(a3), vec4(1.0)));
-                            d1 += vec4(dot(vec4(b0), vec4(1.0)), dot(vec4(b1), vec4(1.0)), dot(vec4(b2), vec4(1.0)), dot(vec4(b3), vec4(1.0)));
+                        f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0), a2 = f16vec4(0.0), a3 = f16vec4(0.0);
+                        f16vec4 b0 = f16vec4(0.0), b1 = f16vec4(0.0), b2 = f16vec4(0.0), b3 = f16vec4(0.0);
+                        for (uint u4 = 0u; u4 < 32u; ++u4) {
+                            const f16vec4 q0 = s_q[(qi_pair + 0u) * 33u + u4];
+                            const f16vec4 q1 = s_q[(qi_pair + 1u) * 33u + u4];
+                            const f16vec4 k0 = s_kv[(kj_base + 0u) * 33u + u4];
+                            const f16vec4 k1 = s_kv[(kj_base + 1u) * 33u + u4];
+                            const f16vec4 k2 = s_kv[(kj_base + 2u) * 33u + u4];
+                            const f16vec4 k3 = s_kv[(kj_base + 3u) * 33u + u4];
+                            a0 = fma(q0, k0, a0); b0 = fma(q1, k0, b0);
+                            a1 = fma(q0, k1, a1); b1 = fma(q1, k1, b1);
+                            a2 = fma(q0, k2, a2); b2 = fma(q1, k2, b2);
+                            a3 = fma(q0, k3, a3); b3 = fma(q1, k3, b3);
                         }
+                        const f16vec2 s00 = a0.xy + a0.zw, s01 = a1.xy + a1.zw, s02 = a2.xy + a2.zw, s03 = a3.xy + a3.zw;
+                        const f16vec2 s10 = b0.xy + b0.zw, s11 = b1.xy + b1.zw, s12 = b2.xy + b2.zw, s13 = b3.xy + b3.zw;
+                        const vec4 d0 = vec4(float(s00.x) + float(s00.y), float(s01.x) + float(s01.y),
+                                             float(s02.x) + float(s02.y), float(s03.x) + float(s03.y));
+                        const vec4 d1 = vec4(float(s10.x) + float(s10.y), float(s11.x) + float(s11.y),
+                                             float(s12.x) + float(s12.y), float(s13.x) + float(s13.y));
                         for (uint z = 0u; z < 4u; ++z) {
                             if (kj_base + z < cnt) {
                                 sc[0][z] = d0[z] * sm_scale_log2;

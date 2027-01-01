@@ -15,7 +15,7 @@ layout(set = 0, binding = 1) readonly buffer BufWeight { float weight[]; };
 layout(set = 0, binding = 2) readonly buffer BufBias { float bias[]; };
 layout(set = 0, binding = 3) buffer BufBranch { uint branch_u32[]; };
 layout(set = 0, binding = 4) buffer BufHPost { float h_post_buf[]; };
-layout(set = 0, binding = 5) buffer BufHRes { float h_res_buf[]; };
+layout(set = 0, binding = 5) buffer BufHRes { uint h_res_u32[]; };
 layout(set = 0, binding = 6) readonly buffer BufMod { int modality[]; };
 
 layout(push_constant) uniform Push {
@@ -95,6 +95,14 @@ float reduce_sum64(uint tid, float v) {
     return s_red[0] + s_red[1];
 }
 
+vec4 h4_vec(vec4 x) {
+    const float ab = x.x + x.y;
+    const float cd = x.z + x.w;
+    const float u  = x.x - x.y;
+    const float v  = x.z - x.w;
+    return vec4(ab + v, ab - v, cd + u, cd - u);
+}
+
 void main() {
     const uint row = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
@@ -166,11 +174,11 @@ void main() {
 
         if (tid == 0u) {
             [[dont_unroll]] for (uint it = 0u; it < 20u; ++it) {
-                for (uint c = 0u; c < 4u; ++c) {
+                [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
                     const float inv_c = 1.0 / (s_mat[c] + s_mat[4u + c] + s_mat[8u + c] + s_mat[12u + c] + pc.sinkhorn_eps);
                     s_mat[c] *= inv_c; s_mat[4u + c] *= inv_c; s_mat[8u + c] *= inv_c; s_mat[12u + c] *= inv_c;
                 }
-                for (uint r = 0u; r < 4u; ++r) {
+                [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
                     const uint rb = r * 4u;
                     const float inv_r = 1.0 / (s_mat[rb] + s_mat[rb + 1u] + s_mat[rb + 2u] + s_mat[rb + 3u] + pc.sinkhorn_eps);
                     s_mat[rb] *= inv_r; s_mat[rb + 1u] *= inv_r; s_mat[rb + 2u] *= inv_r; s_mat[rb + 3u] *= inv_r;
@@ -180,22 +188,20 @@ void main() {
         memoryBarrierShared();
         barrier();
         if (tid < 16u) {
-            h_res_buf[row * 16u + tid] = round_bf16(s_mat[tid]);
+            h_res_u32[row * 16u + tid] = floatBitsToUint(round_bf16(s_mat[tid]));
         }
 
-        const float p0 = s_pre_sig[0], p1 = s_pre_sig[1], p2 = s_pre_sig[2], p3 = s_pre_sig[3];
         const uint b_base = row * C;
         for (uint u = tid; u < cp; u += 64u) {
-            const vec2 m =
-                p0 * ld_pair(s_base, u, str_bf16) +
-                p1 * ld_pair(s_base + C, u, str_bf16) +
-                p2 * ld_pair(s_base + 2u * C, u, str_bf16) +
-                p3 * ld_pair(s_base + 3u * C, u, str_bf16);
+            vec2 m = vec2(0.0);
+            [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
+                m += s_pre_sig[i] * ld_pair(s_base + i * C, u, str_bf16);
+            }
             st_branch_pair(b_base, u, m, br_bf16, true);
         }
     } else if (pc.mode == 1u) {
         if (tid < 4u)  s_post_sig2[tid] = h_post_buf[row * 4u + tid];
-        if (tid < 16u) s_mat[tid] = h_res_buf[row * 16u + tid];
+        if (tid < 16u) s_mat[tid] = uintBitsToFloat(h_res_u32[row * 16u + tid]);
         memoryBarrierShared();
         barrier();
 
@@ -213,7 +219,7 @@ void main() {
             const vec2 s1 = ld_pair(s_base + C, u, str_bf16);
             const vec2 s2 = ld_pair(s_base + 2u * C, u, str_bf16);
             const vec2 s3 = ld_pair(s_base + 3u * C, u, str_bf16);
-            for (uint i = 0u; i < 4u; ++i) {
+            [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
                 const uint mb = i * 4u;
                 const vec2 acc = s_mat[mb] * s0 + s_mat[mb + 1u] * s1 + s_mat[mb + 2u] * s2 + s_mat[mb + 3u] * s3 + s_post_sig2[i] * bo;
                 const uint dst_e = s_base + i * C;
@@ -234,6 +240,58 @@ void main() {
         }
         const float inv_rms = inversesqrt(reduce_sum64(tid, sq) / float(C) + pc.rms_eps);
         const uint w_base = mod_id * C;
+
+        if (pc.mode == 3u) {
+            // v14 A-2b: Zero-GDDR6-roundtrip Fused RMSNorm + Wave64 ConvRot-256 (optional dual unrotated output to h_res_u32!)
+            const bool emit_unrot = (pc.bf16_round & 16u) != 0u;
+            const uint num_g      = C >> 8u;
+            const uint n_iters    = (num_g + 3u) >> 2u;
+            const uint lane       = tid & 15u;
+            [[dont_unroll]] for (uint it = 0u; it < n_iters; ++it) {
+                const uint g = it * 4u + (tid >> 4u);
+                vec4 rv[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+                if (g < num_g) {
+                    [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
+                        const uint p0 = g * 128u + lane * 2u + i * 32u;
+                        const uint sp = (base >> 1u) + p0;
+                        vec2 v0 = unpack_bf16_u32(streams_u32[sp + 0u]) * inv_rms;
+                        vec2 v1 = unpack_bf16_u32(streams_u32[sp + 1u]) * inv_rms;
+                        if (pc.has_weight != 0u) {
+                            const uint wi = w_base + 2u * p0;
+                            v0 *= vec2(weight[wi + 0u], weight[wi + 1u]);
+                            v1 *= vec2(weight[wi + 2u], weight[wi + 3u]);
+                        }
+                        if (emit_unrot) {
+                            h_res_u32[sp + 0u] = pack_bf16x2(v0.x, v0.y);
+                            h_res_u32[sp + 1u] = pack_bf16x2(v1.x, v1.y);
+                        }
+                        const vec4 hv = h4_vec(vec4(round_bf16(v0.x), round_bf16(v0.y), round_bf16(v1.x), round_bf16(v1.y)));
+                        if (i == 0u) rv[0] = hv;
+                        else if (i == 1u) rv[1] = hv;
+                        else if (i == 2u) rv[2] = hv;
+                        else rv[3] = hv;
+                    }
+                }
+                [[dont_unroll]] for (uint dist = 1u; dist <= 4u; dist <<= 2u) {
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const vec4 p = subgroupShuffleXor(rv[i], dist);
+                        rv[i] = (rv[i] + p) + subgroupShuffleXor(rv[i] - p, dist << 1u);
+                    }
+                }
+                const vec4 c0 = h4_vec(vec4(rv[0].x, rv[1].x, rv[2].x, rv[3].x)) * 0.0625;
+                const vec4 c1 = h4_vec(vec4(rv[0].y, rv[1].y, rv[2].y, rv[3].y)) * 0.0625;
+                const vec4 c2 = h4_vec(vec4(rv[0].z, rv[1].z, rv[2].z, rv[3].z)) * 0.0625;
+                const vec4 c3 = h4_vec(vec4(rv[0].w, rv[1].w, rv[2].w, rv[3].w)) * 0.0625;
+                if (g < num_g) {
+                    const uint dp = (base >> 1u) + g * 128u + lane * 2u;
+                    [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
+                        branch_u32[dp + i * 32u + 0u] = pack_bf16x2(c0[i], c1[i]);
+                        branch_u32[dp + i * 32u + 1u] = pack_bf16x2(c2[i], c3[i]);
+                    }
+                }
+            }
+            return;
+        }
 
         for (uint u = tid; u < cp; u += 64u) {
             vec2 v = ld_pair(base, u, in_bf16) * inv_rms;

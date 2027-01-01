@@ -846,7 +846,7 @@ def main() -> None:
 
     preset_defaults = {
         "exact":    {"steps": 6, "fast_gemm": False, "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 0, "q8_tail": 10},
-        "balanced": {"steps": 6, "fast_gemm": True,  "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 4, "q8_tail": 2},
+        "balanced": {"steps": 6, "fast_gemm": True,  "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 5, "q8_tail": 2},
         "fast":     {"steps": 5, "fast_gemm": True,  "spark_steps": 3, "v_topk": 4, "v_steps": 3, "edge_steps": 3, "q8_tail": 2},
         "turbo":    {"steps": 4, "fast_gemm": True,  "spark_steps": 2, "v_topk": 4, "v_steps": 2, "edge_steps": 2, "q8_tail": 2},
     }[args.preset]
