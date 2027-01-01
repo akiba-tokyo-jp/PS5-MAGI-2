@@ -16,16 +16,16 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 
 ## 実機での生成速度（現行版 v13）
 
-標準ベンチマーク条件（解像度 **`640×352`**・長さ **`5.0秒`**・**`12.5 fps`**・有効 **`15,273 トークン`**・**`44.1 kHz` ステレオ音声同時生成**）における、PS5 × 2台の実測値は以下のとおりです。既定モードは **② のトレードオフ高速化をすべてオフにした `--preset exact`（6ステップ・100% 厳密 Full-Attention・フル `Top-8` MoE）** であり、リクエスト単位の CLI パラメータ（`--preset fast` 等、PS5 再起動・重み再パック不要）で高速モードへ切り替え・いつでも `exact`（1ステップ実機復元 `max_abs = 0.0` 確認済）へ戻せます。
+標準ベンチマーク条件（解像度 **`640×352`**・長さ **`5.0秒`**・**`12.5 fps`**・有効 **`15,273 トークン`**・**`44.1 kHz` ステレオ音声同時生成**）における、PS5 × 2台の実測値は以下のとおりです。クライアント既定（正）は **全6ステップ 100% 厳密 Full-Attention・フル `Top-8` MoE を維持したまま `--fast-gemm` と端層/着地通信最適化を有効にした `--preset balanced`（`8分08.9秒`）** であり、リクエスト単位の CLI パラメータ（PS5 再起動・重み再パック不要）で旧厳密モード `--preset exact`（② 全てオフ、1ステップ実機復元 `max_abs = 0.0` 確認済）やラフ確認用 `--preset fast` へ自在に切り替えられます。
 
-| 項目 | 既定 `--preset exact`（② 全てオフ・6 step） | 推奨 `--preset balanced`（Full-Attn & `Top-8` 維持・6 step） | 高速 `--preset fast`（② 全てオン・5 step） |
+| 項目 | **既定（正） `--preset balanced`**（Full-Attn & `Top-8` 維持・6 step） | 厳密基準 `--preset exact`（② 全てオフ・6 step） | ラフ高速 `--preset fast`（② 全てオン・5 step） |
 | :--- | :--- | :--- | :--- |
-| **PS5 × 2台 推論時間（`q4_hybrid`）** | **`8分43.6秒`**（`523.55秒`） | **`8分08.9秒`**（`488.86秒`、初期比 **`36.3倍`**） | **`6分40.8秒`**（`400.76秒`、初期比 `44.2倍`） |
-| **エンドツーエンド総所要時間（ホスト前後処理・MP4 結合込）** | **キャッシュ時 `約 8分50秒`（`530.1秒`）** | **キャッシュ時 `約 8分16秒`（`495.6秒`）** | **キャッシュ時 `約 6分47秒`（`407.4秒`）** |
-| **1レイヤーあたりの処理時間（序盤〜中盤ステップ）** | **`2.118〜2.138秒 / レイヤー`** | **`約 2.018秒 / レイヤー`**（Steps 1〜4） | **`約 1.929秒 / レイヤー`**（Steps 1〜3） |
-| **1レイヤーあたりの処理時間（最終着地ステップ / 全体平均）** | **`2.393秒`**（全体平均 **`2.181秒 / 層`**） | **`2.105秒`**（全体平均 **`2.037秒 / 層`**） | **`2.122秒`**（全体平均 **`2.004秒 / 層`**） |
-| **Attention / MoE 構成** | 全6step **100% Full-Attn & フル `Top-8`** | 全6step **100% Full-Attn & フル `Top-8`**（`fast_gemm`＋通信最適化のみ） | 序盤3step `Spark`+`Top-4` → 後半2step Full-Attn & `Top-8` |
-| **潜在コサイン類似度（再現測定値）** | 対 v12: 映像 `0.9641`・音声 `0.9951`<br>対 完全 `Q8_0`: 映像 `0.9162`・音声 `0.9606` | **対 v13 `exact`: 映像 `0.9498`（`24.73 dB`）・音声 `0.9800`（`26.90 dB`）** | 対 v13 `exact`: 映像 `0.8769`（`20.85 dB`）・音声 `0.9637`（`24.39 dB`） |
+| **PS5 × 2台 推論時間（`q4_hybrid`）** | **`8分08.9秒`**（`488.86秒`、初期比 **`36.3倍`**） | **`8分43.6秒`**（`523.55秒`、初期比 `33.9倍`） | **`6分40.8秒`**（`400.76秒`、初期比 `44.2倍`） |
+| **エンドツーエンド総所要時間（ホスト前後処理・MP4 結合込）** | **キャッシュ時 `約 8分16秒`（`495.6秒`）** | **キャッシュ時 `約 8分50秒`（`530.1秒`）** | **キャッシュ時 `約 6分47秒`（`407.4秒`）** |
+| **1レイヤーあたりの処理時間（序盤〜中盤ステップ）** | **`約 2.018秒 / レイヤー`**（Steps 1〜4） | **`2.118〜2.138秒 / レイヤー`** | **`約 1.929秒 / レイヤー`**（Steps 1〜3） |
+| **1レイヤーあたりの処理時間（最終着地ステップ / 全体平均）** | **`2.105秒`**（全体平均 **`2.037秒 / 層`**） | **`2.393秒`**（全体平均 **`2.181秒 / 層`**） | **`2.122秒`**（全体平均 **`2.004秒 / 層`**） |
+| **Attention / MoE 構成** | 全6step **100% Full-Attn & フル `Top-8`**（`fast_gemm`＋通信最適化のみ） | 全6step **100% Full-Attn & フル `Top-8`** | 序盤3step `Spark`+`Top-4` → 後半2step Full-Attn & `Top-8` |
+| **潜在コサイン類似度（再現測定値）** | **対 v13 `exact`: 映像 `0.9498`（`24.73 dB`）・音声 `0.9800`（`26.90 dB`）** | 対 v12: 映像 `0.9641`・音声 `0.9951`<br>対 完全 `Q8_0`: 映像 `0.9162`・音声 `0.9606` | 対 v13 `exact`: 映像 `0.8769`（`20.85 dB`）・音声 `0.9637`（`24.39 dB`） |
 
 ---
 
@@ -144,7 +144,16 @@ python3 tools/stage_magi2_runtime.py \
   --converted-dir /path/to/magi2-packed-w3a8 \
   --tail-ip <TAIL_PS5_IP>
 
-# 6a. PS5 × 2台による音声・映像同時生成（既定 --preset exact: ② トレードオフ全てオフ・100% Full-Attention・6ステップ・8分43.6秒）
+# 6a. PS5 × 2台による音声・映像同時生成（既定 --preset balanced: 全6step 100% Full-Attention & フル Top-8 維持＋fast_gemm/通信最適化・8分08.9秒）
+python3 tools/magi2_client_pipeline.py \
+  --head-url http://<HEAD_PS5_IP>:8090 \
+  --models-dir /path/to/magi2-models \
+  --prompt "2D Japanese anime action scene, cel-shaded sakuga animation, blazing blue katana slash on a rain-soaked neon rooftop at night" \
+  --width 640 --height 352 --seconds 5.0 --fps 12.5 \
+  --host-device auto \
+  --out /path/to/output.mp4
+
+# 6b. 厳密基準モード（--preset exact: ② トレードオフ全てオフ・6ステップ・8分43.6秒）
 python3 tools/magi2_client_pipeline.py \
   --head-url http://<HEAD_PS5_IP>:8090 \
   --models-dir /path/to/magi2-models \
@@ -152,15 +161,6 @@ python3 tools/magi2_client_pipeline.py \
   --width 640 --height 352 --seconds 5.0 --fps 12.5 \
   --preset exact --host-device auto \
   --out /path/to/output_exact.mp4
-
-# 6b. 品質維持バランス高速モード（--preset balanced: 全6step 100% Full-Attention & フル Top-8 維持＋fast_gemm/通信最適化・8分08.9秒）
-python3 tools/magi2_client_pipeline.py \
-  --head-url http://<HEAD_PS5_IP>:8090 \
-  --models-dir /path/to/magi2-models \
-  --prompt "2D Japanese anime action scene, cel-shaded sakuga animation, blazing blue katana slash on a rain-soaked neon rooftop at night" \
-  --width 640 --height 352 --seconds 5.0 --fps 12.5 \
-  --preset balanced --host-device auto \
-  --out /path/to/output_balanced.mp4
 
 # 6c. ラフ確認用高速モード（--preset fast: ② 全てオン・5ステップ・6分40.8秒、PS5 再起動不要でいつでも exact/balanced に戻せます）
 python3 tools/magi2_client_pipeline.py \
@@ -201,8 +201,8 @@ python3 tools/magi2_client_pipeline.py \
 
 ### Measured Performance (v13 · `640×352` · `5.0s` · `12.5 fps` · `15,273 tokens` · 44.1 kHz Stereo Audio · `q4_hybrid`)
 
-* **Default Exact Mode (`--preset exact`, ALL ② Tradeoffs OFF · `6 steps` · 100% Exact Full-Attention · Full `Top-8` MoE)**: **`8m 43.6s`** (`523.55s` Dual-PS5 denoising; **`~8m 50s` (`530.1s`) total cached end-to-end including `6.57s` host decode & MP4 mux** — **`33.9×` faster** than the initial `4h 55m 30s` pipeline baseline), running at **`2.118–2.138s / layer`** on Steps 1–5, **`2.393s / layer`** (`95.73s`) on `Q8_0` landing Step 6, and **`2.181s / layer`** (`87.26s / step`) averaged across all 240 layer-executions.
-* **Runtime-Toggleable Balanced Mode (`--preset balanced`, `6 steps` · 100% Exact Full-Attention & Full `Top-8` MoE Preserved + `--fast-gemm` & Edge/Landing Wire Optimization)**: **`8m 08.9s`** (`488.86s` Dual-PS5 denoising; **`~8m 15.6s` (`495.6s`) total cached end-to-end** — **`-34.7s` faster** than `exact` and **`36.3×` faster** than the initial baseline while preserving the full 6-step trajectory at **`video_cos = 0.9498` (`PSNR = 24.73 dB`) / `audio_cos = 0.9800` (`PSNR = 26.90 dB`)** vs `exact`!), averaging **`2.037s / layer`** (`81.48s / step`; `~2.018s / layer` on Steps 1–4 and `2.105s / layer` on landing Step 6).
+* **Default Canonical Balanced Mode (`--preset balanced`, Client Default · `6 steps` · 100% Exact Full-Attention & Full `Top-8` MoE Preserved + `--fast-gemm` & Edge/Landing Wire Optimization)**: **`8m 08.9s`** (`488.86s` Dual-PS5 denoising; **`~8m 15.6s` (`495.6s`) total cached end-to-end** — **`-34.7s` faster** than `exact` and **`36.3×` faster** than the initial baseline while preserving the full 6-step trajectory at **`video_cos = 0.9498` (`PSNR = 24.73 dB`) / `audio_cos = 0.9800` (`PSNR = 26.90 dB`)** vs `exact`!), averaging **`2.037s / layer`** (`81.48s / step`; `~2.018s / layer` on Steps 1–4 and `2.105s / layer` on landing Step 6).
+* **Strict Reference Mode (`--preset exact`, ALL ② Tradeoffs OFF · `6 steps` · 100% Exact Full-Attention · Full `Top-8` MoE)**: **`8m 43.6s`** (`523.55s` Dual-PS5 denoising; **`~8m 50s` (`530.1s`) total cached end-to-end including `6.57s` host decode & MP4 mux** — **`33.9×` faster** than the initial `4h 55m 30s` pipeline baseline), running at **`2.118–2.138s / layer`** on Steps 1–5, **`2.393s / layer`** (`95.73s`) on `Q8_0` landing Step 6, and **`2.181s / layer`** (`87.26s / step`) averaged across all 240 layer-executions.
 * **Runtime-Toggleable Draft Fast Mode (`--preset fast`, ② All Tradeoffs ON · `5 steps` · Zero PS5 Reboot Needed)**: **`6m 40.8s`** (`400.76s` Dual-PS5 denoising; **`~6m 47s` (`407.4s`) total cached end-to-end including `6.60s` host decode & MP4 mux** — **`-122.8s` (`-23.5%`) faster** than `exact` and **`44.2×` faster** than the initial baseline!), running at **`~1.929s / layer`** (`~77.15s / step`, breaking the `2.0s / layer` barrier) on early Steps 1–3, **`2.122s / layer`** (`84.88s`) on 100% Exact Full-Attention + Full `Top-8` landing Step 5, and **`2.004s / layer`** (`80.15s / step`) averaged across all 200 layer-executions. Toggling back to `--preset exact` on the next HTTP request restores exact mode bit-for-bit (**verified `max_abs = 0.000000`, `PSNR = inf dB` on live Dual-PS5 hardware without restarting either console**).
 * **4-Window LAN & NVMe Overlap Telemetry (`/health` `v5_last_step_profile`)**: combining RADV Onion WB `HOST_CACHED` wire/readback buffers, unidirectional 2-socket `:8091` TCP, 4-chunk (`25% × 4`) Pre-Send `Tr1`/`Tr2 RS`, and **`50% → 75% → 100%` Multi-Milestone Receiver `AG` (`wait_rx_bytes`)** cuts `Tr1 AG` exposed wait in half from `74.4 ms -> 36.2–41.9 ms/layer` (`1.45–1.67s/step`, total 1-step LAN wait `222–257 ms/layer`), with exposed NVMe wait at `52.9–53.5 ms/layer`.
 * **On-Console Cold NVMe Throughput**: **`2,365.6 MiB/s`** (`~2.31 GiB/s`, `3.85×` faster than 4KiB fallback) across all 36 MoE layers via zero-rewrite `16 KiB`-page `QD=8` `O_DIRECT` DMA into `VkDeviceMemory` (`+8,192 B` `VkBuffer` lead offset), Step-Start `Layer 2 Heads 0..2` prefetching (`/v1/magi2/warmup`), early `Heads 0..1` unpack + `Heads 3..4` DMA launch behind `Own-Half FlashAttention`, and per-head sequence-tracked FIFO prefetching (`enqueue` / `wait_seq`).

@@ -1898,6 +1898,7 @@ class TestPS5Magi2Suite(unittest.TestCase):
             [sys.executable, str(ROOT / "tools/magi2_client_pipeline.py"), "--help"], text=True
         )
         self.assertIn("--wire-quant {q4_hybrid,q8_0,q4_0,bf16,f32}", help_client)
+        self.assertIn("default: balanced", help_client)
 
         if not Path("/usr/include/vulkan/vulkan.h").is_file() or converter.torch is None:
             self.skipTest("Vulkan headers or PyTorch not installed on host")

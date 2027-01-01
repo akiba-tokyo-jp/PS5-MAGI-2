@@ -829,8 +829,8 @@ def main() -> None:
     parser.add_argument(
         "--preset",
         choices=("exact", "balanced", "fast", "turbo"),
-        default="exact",
-        help="Runtime speed/quality preset (default: exact = all ② tradeoffs OFF; fast = ② all ON with 5 steps + exact landing)",
+        default="balanced",
+        help="Runtime speed/quality preset (default: balanced = 6-step 100%% Full-Attn & Top-8 + fast_gemm/fast_wire; exact = all ② OFF; fast = 5-step draft)",
     )
     parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on all steps after warmup (default: OFF)")
     parser.add_argument("--spark-steps", type=int, default=None, help="Run Spark sparse attention only on first N steps, then 100%% Full-Attention landing (0 = OFF)")
