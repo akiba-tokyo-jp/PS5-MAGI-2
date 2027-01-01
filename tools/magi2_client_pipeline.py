@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import struct
 import subprocess
@@ -30,6 +31,9 @@ import urllib.error
 import urllib.request
 import wave
 from typing import Any
+
+# Enable ROCm Flash / Memory-Efficient SDPA kernels on AMD GPUs before importing torch
+os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 
 try:
     import numpy as np
@@ -337,6 +341,81 @@ def _find_subseq(ids: list[int], needle: list[int], after: int = 0) -> int:
     raise ValueError(f"Missing Qwen chat-template marker {needle}")
 
 
+def _dequant_w4a8_to_bf16_on_dev(
+    qdata: Any,
+    s_rel: Any,
+    s_channel: Any,
+    codebook: Any,
+    *,
+    group_size: int,
+    convrot_groupsize: int,
+    dev: Any,
+    h_cache: dict[int, Any],
+    chunk_rows: int = 16384,
+) -> Any:
+    """Bit-exact GPU-resident BF16 dequantizer (eliminates 162 GB GPU->CPU->GPU PCIe bounce & int64 index blowup)."""
+    if dev.type == "cpu":
+        return cm.dequant_latentflow_w4a8(
+            qdata,
+            s_rel,
+            s_channel,
+            codebook,
+            group_size=group_size,
+            convrot_groupsize=convrot_groupsize,
+            device=dev,
+        ).to(device=dev, dtype=torch.bfloat16)
+
+    orig_leading = qdata.shape[:-1]
+    n_groups = int(s_rel.shape[-1])
+    k_cols = n_groups * group_size
+    n_codes = int(codebook.numel())
+    if n_codes != 16:
+        return cm.dequant_latentflow_w4a8(
+            qdata,
+            s_rel,
+            s_channel,
+            codebook,
+            group_size=group_size,
+            convrot_groupsize=convrot_groupsize,
+            device=dev,
+        ).to(device=dev, dtype=torch.bfloat16)
+
+    row_q_bytes = k_cols // 2
+    q_all = qdata.view(torch.uint8).reshape(-1, row_q_bytes)
+    sr_all = s_rel.reshape(-1, n_groups)
+    sc_all = s_channel.reshape(-1, 1)
+    n_rows = int(q_all.shape[0])
+
+    cb_f = codebook.to(device=dev, dtype=torch.float32).reshape(16)
+    idx_b = torch.arange(256, device=dev, dtype=torch.long)
+    byte_lut = torch.stack((cb_f[idx_b & 0x0F], cb_f[(idx_b >> 4) & 0x0F]), dim=-1)
+
+    h_mat = None
+    if convrot_groupsize:
+        h_mat = h_cache.get(convrot_groupsize)
+        if h_mat is None:
+            h_mat = cm.hadamard_convrot(convrot_groupsize, dev).to(torch.bfloat16).float()
+            h_cache[convrot_groupsize] = h_mat
+
+    out = torch.empty((n_rows, k_cols), dtype=torch.bfloat16, device=dev)
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        rc = r1 - r0
+        q_i32 = q_all[r0:r1].to(device=dev, non_blocking=True).to(torch.int32)
+        sr = sr_all[r0:r1].to(device=dev, dtype=torch.float32, non_blocking=True)
+        sc = sc_all[r0:r1].to(device=dev, dtype=torch.float32, non_blocking=True)
+        cb_picked = byte_lut[q_i32].view(rc, n_groups, group_size)
+        del q_i32
+        cb_picked.mul_(sr.unsqueeze(-1)).round_().clamp_(-127.0, 127.0)
+        rot = cb_picked.view(rc, k_cols)
+        rot.mul_(sc)
+        if h_mat is not None:
+            rot = (rot.view(rc, k_cols // convrot_groupsize, convrot_groupsize) @ h_mat).view(rc, k_cols)
+        out[r0:r1] = rot.to(torch.bfloat16)
+        del rot, sr, sc
+    return out.view(*orig_leading, k_cols)
+
+
 def encode_prompt_qwen35_w4a8(
     prompt: str,
     models_dir: Path,
@@ -398,90 +477,143 @@ def encode_prompt_qwen35_w4a8(
     prompt_start = separator + len(delimiter_ids)
 
     dev = torch.device(device)
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5TextRotaryEmbedding,
+    )
 
-    with torch.device("meta"):
-        full_model = Qwen3_5ForConditionalGeneration(cfg)
-    lang = full_model.model.language_model
-
-    with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
-        all_keys = set(f.keys())
-        emb_w = f.get_tensor("model.language_model.embed_tokens.weight")
-        emb_s = f.get_tensor("model.language_model.embed_tokens.weight_scale")
-        ids_t = torch.tensor([ids], dtype=torch.long)
-        hidden = (emb_w[ids_t].float() * emb_s[ids_t].float()).to(device=dev, dtype=torch.bfloat16)
-
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
-
-        rotary = Qwen3_5TextRotaryEmbedding(text_cfg).to(dev)
-        pos_ids = torch.arange(hidden.shape[1], device=dev).expand(3, 1, -1)
-        pos_emb = rotary(hidden, pos_ids)
-        attn_mask = None
+    with torch.inference_mode():
+        with torch.device("meta"):
+            full_model = Qwen3_5ForConditionalGeneration(cfg)
+        lang = full_model.model.language_model
 
         n_layers = len(lang.layers)
         # hidden_states tuple is [emb, out_0, out_1, ..., out_{N-1}] (length N+1), so [-3] is out_{N-3} (layer 61 of 64)
         stop_after_layer = n_layers - 3
+        h_cache: dict[int, Any] = {}
 
-        for li in range(stop_after_layer + 1):
-            layer = lang.layers[li]
-            pstrip = f"model.language_model.layers.{li}."
-            lkeys = [k for k in all_keys if k.startswith(pstrip)]
-            lset = set(lkeys)
-            consumed = set()
+        with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
+            layer_keys_map: list[list[str]] = [[] for _ in range(stop_after_layer + 1)]
+            prefix_root = "model.language_model.layers."
+            for k in f.keys():
+                if k.startswith(prefix_root):
+                    rest = k[len(prefix_root) :]
+                    dot = rest.find(".")
+                    if dot > 0:
+                        li_s = rest[:dot]
+                        if li_s.isdigit():
+                            li_v = int(li_s)
+                            if li_v <= stop_after_layer:
+                                layer_keys_map[li_v].append(k)
 
-            for k in lkeys:
-                if not k.endswith(".comfy_quant"):
-                    continue
-                pfx = k[: -len(".comfy_quant")]
-                cq = json.loads(bytes(f.get_tensor(k).numpy().tobytes()).decode("utf-8").strip("\x00"))
-                fmt = cq.get("format", "")
-                local = pfx[len(pstrip) :]
-                sub = layer.get_submodule(local)
-                consumed.add(k)
-                b_key = f"{pfx}.bias"
-                bias = f.get_tensor(b_key).to(device=dev, dtype=torch.bfloat16) if b_key in lset else None
-                if bias is not None:
-                    consumed.add(b_key)
+            emb_w = f.get_tensor("model.language_model.embed_tokens.weight")
+            emb_s = f.get_tensor("model.language_model.embed_tokens.weight_scale")
+            ids_t = torch.tensor([ids], dtype=torch.long)
+            hidden = (emb_w[ids_t].float() * emb_s[ids_t].float()).to(device=dev, dtype=torch.bfloat16)
+            del emb_w, emb_s
 
-                if fmt == "int8_tensorwise":
-                    wk, sk = f"{pfx}.weight", f"{pfx}.weight_scale"
-                    consumed.update((wk, sk))
-                    w_deq = (f.get_tensor(wk).to(dev).float() * f.get_tensor(sk).to(dev).float()).to(torch.bfloat16)
-                else:
-                    wk, srk, sck, cbk = (
-                        f"{pfx}.weight",
-                        f"{pfx}.weight_s_rel",
-                        f"{pfx}.weight_s_channel",
-                        f"{pfx}.weight_codebook",
-                    )
-                    consumed.update((wk, srk, sck, cbk))
-                    w_deq = cm.dequant_latentflow_w4a8(
-                        f.get_tensor(wk),
-                        f.get_tensor(srk),
-                        f.get_tensor(sck),
-                        f.get_tensor(cbk),
-                        group_size=int(cq.get("group_size", 16)),
-                        convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
-                        device=dev,
-                    ).to(device=dev, dtype=torch.bfloat16)
+            rotary = Qwen3_5TextRotaryEmbedding(text_cfg).to(dev)
+            pos_ids = torch.arange(hidden.shape[1], device=dev).expand(3, 1, -1)
+            pos_emb = rotary(hidden, pos_ids)
+            attn_mask = None
 
-                sub.weight = nn.Parameter(w_deq, requires_grad=False)
-                if bias is not None:
-                    sub.bias = nn.Parameter(bias, requires_grad=False)
+            # 1-layer-ahead background safetensors CPU tensor prefetcher (overlaps SSD/mmap page-in with GPU dequant + forward)
+            pf_q: queue.Queue[Any] = queue.Queue(maxsize=2)
+            stop_evt = threading.Event()
 
-            for k in lkeys:
-                if k in consumed:
-                    continue
-                local = k[len(pstrip) :]
-                parts = local.split(".")
-                parent = layer.get_submodule(".".join(parts[:-1])) if len(parts) > 1 else layer
-                setattr(parent, parts[-1], nn.Parameter(f.get_tensor(k).to(device=dev), requires_grad=False))
+            def _prefetch_worker() -> None:
+                try:
+                    for p_li in range(stop_after_layer + 1):
+                        if stop_evt.is_set():
+                            break
+                        lkeys_p = layer_keys_map[p_li]
+                        tmap = {tk: f.get_tensor(tk) for tk in lkeys_p}
+                        pf_q.put((p_li, lkeys_p, tmap))
+                except BaseException as exc:
+                    pf_q.put(exc)
 
-            out = layer(hidden, attention_mask=attn_mask, position_ids=pos_ids[0], position_embeddings=pos_emb)
-            hidden = out[0] if isinstance(out, tuple) else out
-            lang.layers[li] = nn.Identity()
+            pf_thr = threading.Thread(target=_prefetch_worker, daemon=True)
+            pf_thr.start()
+            try:
+                for li in range(stop_after_layer + 1):
+                    item = pf_q.get()
+                    if isinstance(item, BaseException):
+                        raise item
+                    _, lkeys, tmap = item
+                    layer = lang.layers[li]
+                    pstrip = f"model.language_model.layers.{li}."
+                    consumed: set[str] = set()
 
-    feat = hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
+                    for k in lkeys:
+                        if not k.endswith(".comfy_quant"):
+                            continue
+                        pfx = k[: -len(".comfy_quant")]
+                        cq = json.loads(bytes(tmap[k].numpy().tobytes()).decode("utf-8").strip("\x00"))
+                        fmt = cq.get("format", "")
+                        local = pfx[len(pstrip) :]
+                        sub = layer.get_submodule(local)
+                        consumed.add(k)
+                        b_key = f"{pfx}.bias"
+                        bias = tmap[b_key].to(device=dev, dtype=torch.bfloat16, non_blocking=True) if b_key in tmap else None
+                        if bias is not None:
+                            consumed.add(b_key)
+
+                        if fmt == "int8_tensorwise":
+                            wk, sk = f"{pfx}.weight", f"{pfx}.weight_scale"
+                            consumed.update((wk, sk))
+                            w_deq = (
+                                tmap[wk].to(device=dev, non_blocking=True).float()
+                                * tmap[sk].to(device=dev, non_blocking=True).float()
+                            ).to(torch.bfloat16)
+                        else:
+                            wk, srk, sck, cbk = (
+                                f"{pfx}.weight",
+                                f"{pfx}.weight_s_rel",
+                                f"{pfx}.weight_s_channel",
+                                f"{pfx}.weight_codebook",
+                            )
+                            consumed.update((wk, srk, sck, cbk))
+                            w_deq = _dequant_w4a8_to_bf16_on_dev(
+                                tmap[wk],
+                                tmap[srk],
+                                tmap[sck],
+                                tmap[cbk],
+                                group_size=int(cq.get("group_size", 16)),
+                                convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
+                                dev=dev,
+                                h_cache=h_cache,
+                            )
+
+                        sub.weight = nn.Parameter(w_deq, requires_grad=False)
+                        if bias is not None:
+                            sub.bias = nn.Parameter(bias, requires_grad=False)
+
+                    for k in lkeys:
+                        if k in consumed:
+                            continue
+                        local = k[len(pstrip) :]
+                        parts = local.split(".")
+                        parent = layer.get_submodule(".".join(parts[:-1])) if len(parts) > 1 else layer
+                        setattr(
+                            parent,
+                            parts[-1],
+                            nn.Parameter(tmap[k].to(device=dev, non_blocking=True), requires_grad=False),
+                        )
+
+                    del tmap
+                    out = layer(hidden, attention_mask=attn_mask, position_ids=pos_ids[0], position_embeddings=pos_emb)
+                    hidden = out[0] if isinstance(out, tuple) else out
+                    lang.layers[li] = nn.Identity()
+            finally:
+                stop_evt.set()
+                while not pf_q.empty():
+                    try:
+                        pf_q.get_nowait()
+                    except queue.Empty:
+                        break
+                pf_thr.join(timeout=5.0)
+
+        feat = hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
     if cache_path is not None:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
