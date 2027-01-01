@@ -37,13 +37,8 @@ shared float s_post_sig2[4];
 shared float s_mat[16];
 
 uint f32_to_bf16_u16(float f) {
-    uint b = floatBitsToUint(f);
-    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
-        b += 0x00007FFFu + ((b >> 16u) & 1u);
-    } else {
-        b |= 0x00400000u;
-    }
-    return b >> 16u;
+    const uint b = floatBitsToUint(f);
+    return (((b & 0x7FFFFFFFu) <= 0x7F800000u) ? (b + 0x00007FFFu + ((b >> 16u) & 1u)) : (b | 0x00400000u)) >> 16u;
 }
 
 float round_bf16(float f) {
@@ -273,7 +268,7 @@ void main() {
                     }
                 }
                 [[dont_unroll]] for (uint dist = 1u; dist <= 4u; dist <<= 2u) {
-                    for (uint i = 0u; i < 4u; ++i) {
+                    [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
                         const vec4 p = subgroupShuffleXor(rv[i], dist);
                         rv[i] = (rv[i] + p) + subgroupShuffleXor(rv[i] - p, dist << 1u);
                     }

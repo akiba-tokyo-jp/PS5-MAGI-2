@@ -35,13 +35,8 @@ shared f16vec4 s_x[8][65];
 shared f16vec4 s_w[8][65];
 
 uint f32_to_bf16_u16(float f) {
-    uint b = floatBitsToUint(f);
-    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
-        b += 0x00007FFFu + ((b >> 16u) & 1u);
-    } else {
-        b |= 0x00400000u;
-    }
-    return b >> 16u;
+    const uint b = floatBitsToUint(f);
+    return (((b & 0x7FFFFFFFu) <= 0x7F800000u) ? (b + 0x00007FFFu + ((b >> 16u) & 1u)) : (b | 0x00400000u)) >> 16u;
 }
 
 float round_bf16(float f) {
@@ -252,7 +247,21 @@ void main() {
     const bool is_swiglu = (pc.op_mode == 1u || pc.op_mode == 2u);
     const uint tile_cols = is_swiglu ? 32u : 64u;
     const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
-    const uint col0 = gl_WorkGroupID.x * tile_cols;
+    const uint num_x = gl_NumWorkGroups.x;
+    const uint num_y = gl_NumWorkGroups.y;
+    uint wg_x = gl_WorkGroupID.x;
+    uint wg_y = gl_WorkGroupID.y;
+    if (!is_moe && num_x > 1u && num_y > 1u) {
+        // v16 Y-Band GL2 Swizzle (GROUP_Y = 4 = 256 rows = 3.0 MiB of BF16 X < 4 MiB PS5 GL2 cache!):
+        // Keeps X 100% GL2-resident across all wg_x columns (1x X read) while 4 adjacent workgroups share each 384 KiB W tile (4x W reuse)!
+        const uint y_base = wg_y & ~3u;
+        const uint cur_gy = min(4u, num_y - y_base);
+        const uint loc    = (wg_y - y_base) * num_x + wg_x;
+        wg_x = (cur_gy == 4u) ? (loc >> 2u) : (loc / cur_gy);
+        wg_y = y_base + ((cur_gy == 4u) ? (loc & 3u) : (loc - wg_x * cur_gy));
+    }
+
+    const uint col0 = wg_x * tile_cols;
     if (col0 >= target_cols) return;
     const uint col_end = min(col0 + tile_cols, target_cols);
 
@@ -260,13 +269,13 @@ void main() {
     uint r_end = 0u;
     uint active_slot = 0u;
     if (is_moe) {
-        const uint tile_id = gl_WorkGroupID.y;
+        const uint tile_id = wg_y;
         if (tile_id >= pc.num_rows) return;
         active_slot = aux_u32[tile_id * 4u + 0u];
         r0          = aux_u32[tile_id * 4u + 1u];
         r_end       = r0 + aux_u32[tile_id * 4u + 2u];
     } else {
-        r0 = gl_WorkGroupID.y * 64u;
+        r0 = wg_y * 64u;
         if (r0 >= pc.num_rows) return;
         r_end = min(r0 + 64u, pc.num_rows);
     }
