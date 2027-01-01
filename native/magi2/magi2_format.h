@@ -164,6 +164,8 @@ enum Magi2RpcCommand {
     MAGI2_RPC_CLOSE_SESSION = 4,
     MAGI2_RPC_TP_STEP       = 5, // TP=2: Lockstep 40-layer single step with full-duplex Ring All-Reduces
     MAGI2_RPC_TP_LOOP       = 6, // TP=2: Lockstep 40-layer N-step shifted Euler loop with full-duplex Ring All-Reduces
+    MAGI2_RPC_OPEN_RX_LANE  = 7, // v12 A-1: Opens dedicated unidirectional Tail->Head TCP socket on :8091 (zero inpcb lock contention)
+    MAGI2_RPC_WARMUP_IO     = 8, // v12 A-7: Pre-warms GPU workspace & Layer 2 Heads 0..2 NVMe DMA while host encodes cold prompt
 };
 
 typedef struct Magi2RpcReqHeader {

@@ -545,6 +545,37 @@ void handle_http_client(
         return;
     }
 
+    if (method == "POST" && path == "/v1/magi2/warmup") {
+        std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
+        std::uint32_t req_T = 16000u;
+        if (body.size() >= sizeof(std::uint32_t)) {
+            std::memcpy(&req_T, body.data(), sizeof(std::uint32_t));
+            if (req_T == 0u || req_T > 262144u) req_T = 16000u;
+        }
+        bool peer_ok = true;
+        if (engine.is_tp2()) {
+            if (!tail_rpc.is_connected() && !cfg.peer_host.empty()) {
+                if (tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
+                    g_peer_connected.store(true);
+                }
+            }
+            if (tail_rpc.is_connected()) {
+                peer_ok = tail_rpc.warmup_peer_io(req_T);
+            }
+        }
+        const bool loc_ok = engine.warmup_for_step(req_T);
+        const bool ok = loc_ok && peer_ok;
+        char json[160];
+        const int len = std::snprintf(
+            json, sizeof(json),
+            "{\"status\":\"%s\",\"tokens\":%u,\"peer_warmed\":%s}\n",
+            ok ? "ok" : "error", req_T, peer_ok ? "true" : "false");
+        send_http_response(client_fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                           "application/json", json, static_cast<std::size_t>(len > 0 ? len : 0));
+        ::close(client_fd);
+        return;
+    }
+
     if (method == "POST" && path == "/v1/magi2/bench_nvme") {
         std::lock_guard<std::mutex> infer_lk(g_infer_mtx);
         const double rd_mbs = engine.benchmark_nvme_read_mib_s(8u);
@@ -743,8 +774,10 @@ void handle_http_client(
                     const float at_next = shift_schedule(t_next, lh.audio_shift);
 
                     hold_first_frame();
-                    std::memcpy(x_step.data(), static_x, sx_b);
-                    std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                    if (step == 0u) {
+                        std::memcpy(x_step.data(), static_x, sx_b);
+                        std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                    }
                     for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
                         std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
                                     video.data() + static_cast<std::size_t>(i) * vc, vc * sizeof(float));
@@ -950,7 +983,7 @@ int main(int argc, char ** argv) {
                 }
                 magi2::enable_tcp_nodelay(cfd);
                 (void)magi2::serve_tail_rpc_connection(
-                    cfd, engine, &g_tail_last_compute_us, &g_tail_steps_completed);
+                    cfd, engine, &g_tail_last_compute_us, &g_tail_steps_completed, rpc_listen_fd);
                 ::close(cfd);
             }
         });

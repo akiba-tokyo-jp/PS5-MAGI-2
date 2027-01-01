@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <new>
+#include <poll.h>
 #include <pthread.h>
 #include <string>
 #include <sys/socket.h>
@@ -34,7 +35,7 @@ inline bool socket_write_all(int fd, const void * buf, std::size_t len) noexcept
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    static constexpr std::size_t kMaxSendStep = 262144u; // 256 KiB BSD/Orbis-safe syscall slice
+    static constexpr std::size_t kMaxSendStep = 524288u; // 512 KiB BSD/Orbis-safe syscall slice
     std::size_t sent = 0;
     while (sent < len) {
         const std::size_t chunk = (len - sent > kMaxSendStep) ? kMaxSendStep : (len - sent);
@@ -51,7 +52,7 @@ inline bool socket_write_all(int fd, const void * buf, std::size_t len) noexcept
 
 inline bool socket_read_all(int fd, void * buf, std::size_t len) noexcept {
     auto * p = static_cast<std::uint8_t *>(buf);
-    static constexpr std::size_t kMaxRecvStep = 262144u; // 256 KiB BSD/Orbis-safe syscall slice
+    static constexpr std::size_t kMaxRecvStep = 524288u; // 512 KiB BSD/Orbis-safe syscall slice
     std::size_t got = 0;
     while (got < len) {
         const std::size_t chunk = (len - got > kMaxRecvStep) ? kMaxRecvStep : (len - got);
@@ -93,10 +94,11 @@ public:
     TpFullDuplexExchanger(const TpFullDuplexExchanger &) = delete;
     TpFullDuplexExchanger & operator=(const TpFullDuplexExchanger &) = delete;
 
-    bool start(int fd) noexcept {
+    bool start(int tx_fd, int rx_fd = -1) noexcept {
         stop();
-        if (fd < 0) return false;
-        fd_           = fd;
+        if (tx_fd < 0) return false;
+        tx_fd_        = tx_fd;
+        rx_fd_        = (rx_fd >= 0) ? rx_fd : tx_fd;
         stop_         = false;
         in_flight_    = false;
         tx_aborted_   = false;
@@ -132,7 +134,8 @@ public:
 
     void stop() noexcept {
         if (!tx_started_ && !rx_started_) {
-            fd_ = -1;
+            tx_fd_ = -1;
+            rx_fd_ = -1;
             return;
         }
         (void)wait_async();
@@ -149,7 +152,8 @@ public:
             (void)::pthread_join(rx_tid_, nullptr);
             rx_started_ = false;
         }
-        fd_ = -1;
+        tx_fd_ = -1;
+        rx_fd_ = -1;
     }
 
     bool begin_async_staged(
@@ -161,7 +165,7 @@ public:
         std::size_t  rx_milestone = 0u
     ) noexcept {
         if (tx_total == 0u && rx_total == 0u) return true;
-        if (!tx_started_ || !rx_started_ || fd_ < 0) return false;
+        if (!tx_started_ || !rx_started_ || tx_fd_ < 0 || rx_fd_ < 0) return false;
         if ((tx_total > 0u && !tx_buf) || (rx_total > 0u && !rx_buf)) return false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
@@ -206,7 +210,8 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             if (in_flight_) {
                 tx_aborted_ = true;
-                if (fd_ >= 0) (void)::shutdown(fd_, SHUT_RDWR);
+                if (tx_fd_ >= 0) (void)::shutdown(tx_fd_, SHUT_RDWR);
+                if (rx_fd_ >= 0 && rx_fd_ != tx_fd_) (void)::shutdown(rx_fd_, SHUT_RDWR);
                 need_wait = true;
             }
         }
@@ -291,7 +296,7 @@ private:
                     }
                     avail = tx_ready_ - sent;
                 }
-                if (!socket_write_all(fd_, ptr + sent, avail)) {
+                if (!socket_write_all(tx_fd_, ptr + sent, avail)) {
                     ok = false;
                     break;
                 }
@@ -324,13 +329,13 @@ private:
             }
             bool ok = true;
             std::size_t got = 0u;
-            static constexpr std::size_t kMaxRecvStep = 262144u;
+            static constexpr std::size_t kMaxRecvStep = 524288u;
             while (got < total) {
                 std::size_t want = (total - got > kMaxRecvStep) ? kMaxRecvStep : (total - got);
                 if (got < mile && (mile - got) < want) {
                     want = mile - got;
                 }
-                const ssize_t n = ::recv(fd_, ptr + got, want, 0);
+                const ssize_t n = ::recv(rx_fd_, ptr + got, want, 0);
                 if (n < 0) {
                     if (errno == EINTR) continue;
                     ok = false;
@@ -389,7 +394,8 @@ private:
         return static_cast<TpFullDuplexExchanger *>(u)->wait_async();
     }
 
-    int                     fd_           = -1;
+    int                     tx_fd_        = -1;
+    int                     rx_fd_        = -1;
     pthread_t               tx_tid_{};
     pthread_t               rx_tid_{};
     bool                    tx_started_   = false;
@@ -596,11 +602,40 @@ public:
             return false;
         }
         fd_ = fd;
-        return ping();
+        if (!ping()) {
+            disconnect();
+            return false;
+        }
+        // v12 A-1: Negotiate dedicated unidirectional Tail->Head RX TCP lane on :8091 (zero FreeBSD inpcb lock contention!)
+        int rxfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (rxfd >= 0) {
+            enable_tcp_nodelay(rxfd);
+            Magi2RpcReqHeader lreq{};
+            lreq.magic      = MAGI2_RPC_REQ_MAGIC;
+            lreq.cmd        = MAGI2_RPC_OPEN_RX_LANE;
+            lreq.session_id = 0x5832474Du; // "MG2X"
+            if (socket_write_all(fd_, &lreq, sizeof(lreq)) &&
+                ::connect(rxfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+                Magi2RpcRespHeader lresp{};
+                std::uint32_t lane_tok = 0u;
+                if (socket_read_all(fd_, &lresp, sizeof(lresp)) &&
+                    lresp.magic == MAGI2_RPC_RESP_MAGIC && lresp.status == 0u &&
+                    socket_read_all(rxfd, &lane_tok, sizeof(lane_tok)) && lane_tok == 0x5832474Du) {
+                    rx_fd_ = rxfd;
+                    rxfd   = -1;
+                }
+            }
+            if (rxfd >= 0) ::close(rxfd);
+        }
+        return true;
     }
 
     void disconnect() noexcept {
         exchanger_.stop();
+        if (rx_fd_ >= 0) {
+            ::close(rx_fd_);
+            rx_fd_ = -1;
+        }
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
@@ -740,7 +775,7 @@ public:
     int           raw_fd() const noexcept { return fd_; }
 
     TpCommChannel make_tp_comm(int wire_dtype) noexcept {
-        if (fd_ >= 0 && exchanger_.start(fd_)) {
+        if (fd_ >= 0 && exchanger_.start(fd_, rx_fd_)) {
             return exchanger_.make_channel(wire_dtype);
         }
         TpCommChannel ch{};
@@ -748,6 +783,18 @@ public:
         ch.user       = &fd_;
         ch.wire_dtype = wire_dtype;
         return ch;
+    }
+
+    bool warmup_peer_io(std::uint32_t total_tokens) noexcept {
+        if (fd_ < 0) return false;
+        Magi2RpcReqHeader req{};
+        req.magic     = MAGI2_RPC_REQ_MAGIC;
+        req.cmd       = MAGI2_RPC_WARMUP_IO;
+        req.seq_total = total_tokens;
+        if (!socket_write_all(fd_, &req, sizeof(req))) return false;
+        Magi2RpcRespHeader resp{};
+        return socket_read_all(fd_, &resp, sizeof(resp)) &&
+               resp.magic == MAGI2_RPC_RESP_MAGIC && resp.status == 0u;
     }
 
     bool finish_tp_call_ex(std::uint32_t * out_tail_us = nullptr) noexcept {
@@ -819,6 +866,7 @@ public:
 
 private:
     int                       fd_           = -1;
+    int                       rx_fd_        = -1;
     std::string               host_;
     int                       port_         = 8091;
     std::uint32_t             last_tail_us_ = 0;
@@ -831,9 +879,20 @@ inline bool serve_tail_rpc_connection(
     int                          client_fd,
     Magi2Engine &                tail_engine,
     std::atomic<std::uint32_t> * out_tail_us = nullptr,
-    std::atomic<std::uint32_t> * out_steps_done = nullptr
+    std::atomic<std::uint32_t> * out_steps_done = nullptr,
+    int                          rpc_listen_fd_opt = -1
 ) noexcept {
     enable_tcp_nodelay(client_fd);
+    int aux_tx_fd = -1;
+    struct AuxFdGuard {
+        int & fd;
+        ~AuxFdGuard() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    } aux_guard{aux_tx_fd};
     std::uint32_t active_session = 0;
     ForwardContext cached_ctx{};
     std::vector<std::uint8_t> payload;
@@ -971,7 +1030,7 @@ inline bool serve_tail_rpc_connection(
                 const auto * time_seq   = reinterpret_cast<const float *>(p);
                 TpFullDuplexExchanger srv_ex;
                 TpCommChannel comm{};
-                if (srv_ex.start(client_fd)) {
+                if (srv_ex.start(aux_tx_fd >= 0 ? aux_tx_fd : client_fd, client_fd)) {
                     comm = srv_ex.make_channel(static_cast<int>(req.wire_dtype));
                 } else {
                     comm.exchange   = &fd_tp_exchange_cb;
@@ -1055,7 +1114,7 @@ inline bool serve_tail_rpc_connection(
 
                     TpFullDuplexExchanger srv_ex;
                     TpCommChannel comm{};
-                    if (srv_ex.start(client_fd)) {
+                    if (srv_ex.start(aux_tx_fd >= 0 ? aux_tx_fd : client_fd, client_fd)) {
                         comm = srv_ex.make_channel(static_cast<int>(req.wire_dtype));
                     } else {
                         comm.exchange   = &fd_tp_exchange_cb;
@@ -1074,8 +1133,10 @@ inline bool serve_tail_rpc_connection(
                         const float at_next = tp_shift_schedule(t_next, lh.audio_shift);
 
                         if (ff_tok) std::memcpy(video.data(), ff_tok, static_cast<std::size_t>(hw) * vc * sizeof(float));
-                        std::memcpy(x_step.data(), static_x, sx_b);
-                        std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                        if (step == 0u) {
+                            std::memcpy(x_step.data(), static_x, sx_b);
+                            std::fill(raw_t.begin(), raw_t.end(), 0.0f);
+                        }
                         for (std::uint32_t i = 0; i < lh.video_tokens; ++i) {
                             std::memcpy(x_step.data() + static_cast<std::size_t>(i) * 64u,
                                         video.data() + static_cast<std::size_t>(i) * vc, vc * sizeof(float));
@@ -1133,6 +1194,37 @@ inline bool serve_tail_rpc_connection(
             }
             resp.status = ok ? 0u : 6u;
             resp.tail_compute_us = last_dt_us;
+            if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
+        } else if (req.cmd == MAGI2_RPC_OPEN_RX_LANE) {
+            bool lane_ok = false;
+            if (rpc_listen_fd_opt >= 0) {
+                pollfd pfd{};
+                pfd.fd     = rpc_listen_fd_opt;
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1u, 3000) > 0 && (pfd.revents & POLLIN) != 0) {
+                    sockaddr_in laddr{};
+                    socklen_t llen = sizeof(laddr);
+                    int afd = ::accept(rpc_listen_fd_opt, reinterpret_cast<sockaddr *>(&laddr), &llen);
+                    if (afd >= 0) {
+                        enable_tcp_nodelay(afd);
+                        if (aux_tx_fd >= 0) ::close(aux_tx_fd);
+                        aux_tx_fd = afd;
+                        lane_ok   = true;
+                    }
+                }
+            }
+            resp.status = lane_ok ? 0u : 1u;
+            if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
+            if (lane_ok) {
+                const std::uint32_t lane_tok = req.session_id ? req.session_id : 0x5832474Du;
+                if (!socket_write_all(aux_tx_fd, &lane_tok, sizeof(lane_tok))) {
+                    ::close(aux_tx_fd);
+                    aux_tx_fd = -1;
+                }
+            }
+        } else if (req.cmd == MAGI2_RPC_WARMUP_IO) {
+            const bool wok = tail_engine.warmup_for_step(req.seq_total);
+            resp.status = wok ? 0u : 1u;
             if (!socket_write_all(client_fd, &resp, sizeof(resp))) return false;
         } else if (req.cmd == MAGI2_RPC_CLOSE_SESSION) {
             active_session = 0;

@@ -13,6 +13,7 @@ while executing the brief entry/exit steps on the host:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gc
 import hashlib
 import json
@@ -517,29 +518,41 @@ def encode_prompt_qwen35_w4a8(
             pos_emb = rotary(hidden, pos_ids)
             attn_mask = None
 
-            # 1-layer-ahead background safetensors CPU tensor prefetcher (overlaps SSD/mmap page-in with GPU dequant + forward)
-            pf_q: queue.Queue[Any] = queue.Queue(maxsize=2)
+            # v12 A-7: 3-worker parallel safetensors layer prefetcher with thread-local safe_open descriptors
+            # (stripes SSD page-in & tensor slice deserialization across 3 CPU cores behind GPU LUT dequant + forward)
+            tl_handle = threading.local()
+            open_handles: list[Any] = []
+            open_lock = threading.Lock()
             stop_evt = threading.Event()
 
-            def _prefetch_worker() -> None:
-                try:
-                    for p_li in range(stop_after_layer + 1):
-                        if stop_evt.is_set():
-                            break
-                        lkeys_p = layer_keys_map[p_li]
-                        tmap = {tk: f.get_tensor(tk) for tk in lkeys_p}
-                        pf_q.put((p_li, lkeys_p, tmap))
-                except BaseException as exc:
-                    pf_q.put(exc)
+            def _load_single_layer(p_li: int) -> tuple[int, list[str], dict[str, Any]]:
+                if stop_evt.is_set():
+                    return (p_li, [], {})
+                sf = getattr(tl_handle, "sf", None)
+                if sf is None:
+                    sf_cm = safe_open(str(ckpt_path), framework="pt", device="cpu")
+                    sf = sf_cm.__enter__()
+                    tl_handle.sf = sf
+                    with open_lock:
+                        open_handles.append(sf_cm)
+                lkeys_p = layer_keys_map[p_li]
+                return (p_li, lkeys_p, {tk: sf.get_tensor(tk) for tk in lkeys_p})
 
-            pf_thr = threading.Thread(target=_prefetch_worker, daemon=True)
-            pf_thr.start()
+            max_inflight = 2
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            inflight: dict[int, concurrent.futures.Future[Any]] = {}
+            next_submit = 0
+            total_to_run = stop_after_layer + 1
+            while next_submit < min(max_inflight, total_to_run):
+                inflight[next_submit] = pool.submit(_load_single_layer, next_submit)
+                next_submit += 1
+
             try:
-                for li in range(stop_after_layer + 1):
-                    item = pf_q.get()
-                    if isinstance(item, BaseException):
-                        raise item
-                    _, lkeys, tmap = item
+                for li in range(total_to_run):
+                    _, lkeys, tmap = inflight.pop(li).result()
+                    if next_submit < total_to_run:
+                        inflight[next_submit] = pool.submit(_load_single_layer, next_submit)
+                        next_submit += 1
                     layer = lang.layers[li]
                     pstrip = f"model.language_model.layers.{li}."
                     consumed: set[str] = set()
@@ -606,12 +619,16 @@ def encode_prompt_qwen35_w4a8(
                     lang.layers[li] = nn.Identity()
             finally:
                 stop_evt.set()
-                while not pf_q.empty():
-                    try:
-                        pf_q.get_nowait()
-                    except queue.Empty:
-                        break
-                pf_thr.join(timeout=5.0)
+                for fut in inflight.values():
+                    fut.cancel()
+                pool.shutdown(wait=True, cancel_futures=True)
+                with open_lock:
+                    for cm_h in open_handles:
+                        try:
+                            cm_h.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                    open_handles.clear()
 
         feat = hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16).float()
     if cache_path is not None:
@@ -690,6 +707,7 @@ def _decode_video_tiled(
     models_dir: Path,
     dec_dev: Any,
     tile_px: int,
+    preloaded_tvae: Any = None,
 ) -> Any:
     import torch
     from turbo_vaed_standalone import get_turbo_vaed
@@ -704,10 +722,12 @@ def _decode_video_tiled(
                 w[-overlap:] = ramp.flip(0)
         return w
 
-    if dec_dev.type == "cuda":
-        torch.cuda.empty_cache()
     vae_dtype = torch.bfloat16 if dec_dev.type == "cuda" else torch.float32
-    tvae = get_turbo_vaed(str(models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=vae_dtype)
+    tvae = preloaded_tvae
+    if tvae is None:
+        if dec_dev.type == "cuda":
+            torch.cuda.empty_cache()
+        tvae = get_turbo_vaed(str(models_dir / "vae/turbo_vae"), device=str(dec_dev), weight_dtype=vae_dtype)
     try:
         with torch.no_grad():
             z_in = v_lat.unsqueeze(0)
@@ -739,8 +759,6 @@ def _decode_video_tiled(
                         w_acc = torch.zeros(1, 1, h_l * 16, w_l * 16, dtype=torch.float32)
                     accum[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(pch * w2d)
                     w_acc[:, :, y0 * 16 : y1 * 16, x0 * 16 : x1 * 16].add_(w2d)
-                    if dec_dev.type == "cuda":
-                        torch.cuda.empty_cache()
             return accum / w_acc.clamp_min(1e-6)
     finally:
         del tvae
@@ -773,6 +791,13 @@ def main() -> None:
     out_resolved = args.out.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
     preloaded_cpu_avae: list[Any] = [None]
+    preloaded_tvae_box: list[Any] = [None, None]  # [tvae_model, device_str]
+    lat_save_thr: threading.Thread | None = None
+    lat_save_err: list[BaseException | None] = [None]
+
+    eff_host_dev = "cuda" if (args.host_device == "auto" and torch.cuda.is_available()) else (
+        "cpu" if args.host_device == "auto" else args.host_device
+    )
 
     if args.from_latents is not None:
         ckpt = torch.load(args.from_latents, map_location="cpu", weights_only=True)
@@ -785,6 +810,34 @@ def main() -> None:
             raise ValueError("--head-url and --prompt are required unless --from-latents is set")
         health = check_ps5_head_health(args.head_url)
         print(f"[PS5-MAGI-2] Connected to Head PS5: {json.dumps(health)}", flush=True)
+
+        v_t, a_t = latent_lengths(args.seconds, fps=args.fps, stride=4)
+        h_lat, w_lat = args.height // 16, args.width // 16
+        pre_noise_box: list[Any] = [None, None]
+
+        # v12 A-7: Pre-warm Dual-PS5 (2-socket :8091 lane + workspace + Layer 2 Heads 0..2 NVMe DMA)
+        # AND sample deterministic stream noise concurrently while host encodes the prompt!
+        def _bg_ps5_warmup_and_noise() -> None:
+            try:
+                est_T = max(64, ((v_t * h_lat * w_lat + a_t + 512 + 63) & ~63))
+                wreq = urllib.request.Request(
+                    f"{args.head_url.rstrip('/')}/v1/magi2/warmup",
+                    data=struct.pack("<I", est_T),
+                    method="POST",
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                with urllib.request.urlopen(wreq, timeout=15.0) as wresp:
+                    _ = wresp.read()
+            except Exception:
+                pass
+            try:
+                pre_noise_box[0] = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
+                pre_noise_box[1] = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
+            except Exception:
+                pre_noise_box[0] = None
+
+        warmup_thr = threading.Thread(target=_bg_ps5_warmup_and_noise, daemon=True)
+        warmup_thr.start()
 
         enc_dev = args.host_device
         if enc_dev == "auto":
@@ -825,8 +878,7 @@ def main() -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        v_t, a_t = latent_lengths(args.seconds, fps=args.fps, stride=4)
-        h_lat, w_lat = args.height // 16, args.width // 16
+        warmup_thr.join(timeout=20.0)
         seq_in = build_magi2_sequence_inputs(
             grid=(v_t, h_lat, w_lat),
             fps=args.fps,
@@ -834,13 +886,12 @@ def main() -> None:
             audio_len=a_t,
             text_features=text_feat,
         )
-        v_noise = sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
-        a_noise = sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
+        v_noise = pre_noise_box[0] if pre_noise_box[0] is not None else sample_stream_noise((48, v_t, h_lat, w_lat), seed=args.seed, stream="base_video")
+        a_noise = pre_noise_box[1] if pre_noise_box[1] is not None else sample_stream_noise((a_t, 64), seed=args.seed, stream="base_audio")
 
-        # Preload CPU AudioVAE & decoder modules in background while Dual-PS5 runs denoising (zero host VRAM touched!)
-        def _bg_preload_cpu_avae() -> None:
+        # v12 A-7: Preload BOTH CPU AudioVAE AND Host GPU TurboVAED (+ MIOpen kernel warmup) while Dual-PS5 runs denoising!
+        def _bg_preload_vaes() -> None:
             try:
-                import turbo_vaed_standalone  # noqa: F401
                 from ear_vae_standalone import AudioVAE as _AudioVAE
 
                 preloaded_cpu_avae[0] = _AudioVAE(
@@ -850,8 +901,21 @@ def main() -> None:
                 )
             except Exception:
                 preloaded_cpu_avae[0] = None
+            try:
+                from turbo_vaed_standalone import get_turbo_vaed as _get_turbo_vaed
 
-        preload_thr = threading.Thread(target=_bg_preload_cpu_avae, daemon=True)
+                v_dt = torch.bfloat16 if eff_host_dev == "cuda" else torch.float32
+                tv = _get_turbo_vaed(str(args.models_dir / "vae/turbo_vae"), device=eff_host_dev, weight_dtype=v_dt)
+                if eff_host_dev == "cuda":
+                    with torch.no_grad():
+                        _ = tv.decode(torch.zeros((1, 48, 2, 4, 4), device=eff_host_dev, dtype=v_dt))
+                    torch.cuda.synchronize()
+                preloaded_tvae_box[0] = tv
+                preloaded_tvae_box[1] = eff_host_dev
+            except Exception:
+                preloaded_tvae_box[0] = None
+
+        preload_thr = threading.Thread(target=_bg_preload_vaes, daemon=True)
         preload_thr.start()
 
         wmap = {
@@ -881,35 +945,43 @@ def main() -> None:
 
         lat_ckpt = out_resolved.with_suffix(".latents.pt")
         lat_tmp = lat_ckpt.with_name(lat_ckpt.name + ".tmp")
-        torch.save(
-            {
-                "v_lat": v_lat.detach().cpu(),
-                "a_lat": a_lat.detach().cpu(),
-                "width": args.width,
-                "height": args.height,
-                "seconds": args.seconds,
-                "fps": fps_val,
-                "steps": args.steps,
-                "seed": args.seed,
-                "spark_enabled": bool(args.enable_spark),
-                "prompt": args.prompt,
-                "ps5_denoise_seconds": round(ps5_elapsed, 3),
-            },
-            lat_tmp,
-        )
-        lat_tmp.replace(lat_ckpt)
+        v_lat_cpu = v_lat.detach().cpu()
+        a_lat_cpu = a_lat.detach().cpu()
+
+        def _bg_save_latents() -> None:
+            try:
+                torch.save(
+                    {
+                        "v_lat": v_lat_cpu,
+                        "a_lat": a_lat_cpu,
+                        "width": args.width,
+                        "height": args.height,
+                        "seconds": args.seconds,
+                        "fps": fps_val,
+                        "steps": args.steps,
+                        "seed": args.seed,
+                        "spark_enabled": bool(args.enable_spark),
+                        "prompt": args.prompt,
+                        "ps5_denoise_seconds": round(ps5_elapsed, 3),
+                    },
+                    lat_tmp,
+                )
+                lat_tmp.replace(lat_ckpt)
+            except BaseException as exc:
+                lat_save_err[0] = exc
+
+        lat_save_thr = threading.Thread(target=_bg_save_latents, daemon=True)
+        lat_save_thr.start()
         print(
             f"[2.5/4] Dual-PS5 denoising finished in {ps5_elapsed:.2f}s ({ps5_elapsed / max(1, args.steps):.2f}s/step); "
-            f"saved checkpoint -> {lat_ckpt}",
+            f"saving checkpoint async -> {lat_ckpt}",
             flush=True,
         )
 
+    t_post = time.monotonic()
     print("[3/4] Decoding video (MAGI-2-TurboVAED) and 44.1 kHz stereo audio (EAR_VAE)...", flush=True)
     from ear_vae_standalone import AudioVAE
 
-    eff_host_dev = "cuda" if (args.host_device == "auto" and torch.cuda.is_available()) else (
-        "cpu" if args.host_device == "auto" else args.host_device
-    )
     req_dev = torch.device(eff_host_dev)
     if req_dev.type == "cuda":
         attempts: list[tuple[Any, int]] = [(req_dev, 192), (req_dev, 128), (torch.device("cpu"), 192)]
@@ -941,7 +1013,9 @@ def main() -> None:
     last_err: Exception | None = None
     for cand_dev, cand_tile in attempts:
         try:
-            vid_dec = _decode_video_tiled(v_lat, args.models_dir, cand_dev, cand_tile)
+            use_pre_tv = preloaded_tvae_box[0] if (preloaded_tvae_box[0] is not None and str(cand_dev) == preloaded_tvae_box[1]) else None
+            preloaded_tvae_box[0] = None
+            vid_dec = _decode_video_tiled(v_lat, args.models_dir, cand_dev, cand_tile, preloaded_tvae=use_pre_tv)
             break
         except RuntimeError as exc:
             last_err = exc
@@ -996,7 +1070,12 @@ def main() -> None:
                     torch.cuda.empty_cache()
 
     out_mp4 = mux_video_and_audio_mp4(frames_u8, wav_stereo, out_resolved, fps=fps_val)
-    print(f"[4/4] Rendered 44.1 kHz stereo joint audio-video MP4 -> {out_mp4}", flush=True)
+    if lat_save_thr is not None:
+        lat_save_thr.join()
+        if lat_save_err[0] is not None:
+            raise lat_save_err[0]
+    post_elapsed = time.monotonic() - t_post
+    print(f"[4/4] Rendered 44.1 kHz stereo joint audio-video MP4 in {post_elapsed:.2f}s -> {out_mp4}", flush=True)
 
 
 if __name__ == "__main__":

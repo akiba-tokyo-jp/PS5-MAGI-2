@@ -327,14 +327,14 @@ public:
             }
         }
 
-        // Pre-allocate reusable descriptor pool + sets (zero runtime allocations in denoising loop)
+        // Pre-allocate 2-bank double-buffered descriptor pool + command pools + fences (v12 A-5: zero CPU<->GPU fence drain)
         VkDescriptorPoolSize pool_sz{};
         pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_sz.descriptorCount = kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u + 6u);
+        pool_sz.descriptorCount = 2u * kMaxSetsPerPipe * (7u + 13u + 6u + 6u + 6u + 6u + 13u + 6u);
 
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = kMaxSetsPerPipe * kPipeCount;
+        dpci.maxSets = 2u * kMaxSetsPerPipe * kPipeCount;
         dpci.poolSizeCount = 1;
         dpci.pPoolSizes = &pool_sz;
         if (pfn_create_desc_pool_(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -342,44 +342,49 @@ public:
             return false;
         }
 
-        for (std::uint32_t p = 0; p < v3_first_pipe; ++p) {
-            VkDescriptorSetLayout layouts[kMaxSetsPerPipe];
-            for (std::uint32_t i = 0; i < kMaxSetsPerPipe; ++i) layouts[i] = ds_layouts_[p];
-            VkDescriptorSetAllocateInfo dsai{};
-            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            dsai.descriptorPool = desc_pool_;
-            dsai.descriptorSetCount = kMaxSetsPerPipe;
-            dsai.pSetLayouts = layouts;
-            if (pfn_alloc_desc_sets_(device_, &dsai, desc_sets_[p]) != VK_SUCCESS) {
+        for (std::uint32_t s = 0; s < 2u; ++s) {
+            for (std::uint32_t p = 0; p < v3_first_pipe; ++p) {
+                VkDescriptorSetLayout layouts[kMaxSetsPerPipe];
+                for (std::uint32_t i = 0; i < kMaxSetsPerPipe; ++i) layouts[i] = ds_layouts_[p];
+                VkDescriptorSetAllocateInfo dsai{};
+                dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                dsai.descriptorPool = desc_pool_;
+                dsai.descriptorSetCount = kMaxSetsPerPipe;
+                dsai.pSetLayouts = layouts;
+                if (pfn_alloc_desc_sets_(device_, &dsai, desc_sets_[s][p]) != VK_SUCCESS) {
+                    shutdown();
+                    return false;
+                }
+            }
+
+            VkCommandPoolCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            cpci.queueFamilyIndex = chosen_qf;
+            if (pfn_create_cmd_pool_(device_, &cpci, nullptr, &cmd_pools_[s]) != VK_SUCCESS) {
                 shutdown();
                 return false;
             }
-        }
 
-        VkCommandPoolCreateInfo cpci{};
-        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        cpci.queueFamilyIndex = chosen_qf;
-        if (pfn_create_cmd_pool_(device_, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) {
-            shutdown();
-            return false;
-        }
+            VkCommandBufferAllocateInfo cbai{};
+            cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cbai.commandPool = cmd_pools_[s];
+            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbai.commandBufferCount = 1;
+            if (pfn_alloc_cmd_bufs_(device_, &cbai, &cmds_[s]) != VK_SUCCESS) {
+                shutdown();
+                return false;
+            }
 
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = cmd_pool_;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        if (pfn_alloc_cmd_bufs_(device_, &cbai, &cmd_) != VK_SUCCESS) {
-            shutdown();
-            return false;
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            if (pfn_create_fence_(device_, &fci, nullptr, &fences_[s]) != VK_SUCCESS) {
+                shutdown();
+                return false;
+            }
+            slot_submitted_[s] = false;
         }
-
-        VkFenceCreateInfo fci{};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        if (pfn_create_fence_(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
-            shutdown();
-            return false;
-        }
+        cur_slot_  = 0u;
+        recording_ = false;
 
         info_.initialized = true;
         return true;
@@ -388,14 +393,17 @@ public:
     void shutdown() noexcept {
         if (device_ != VK_NULL_HANDLE) {
             if (pfn_device_wait_idle_) pfn_device_wait_idle_(device_);
-            if (fence_ != VK_NULL_HANDLE && pfn_destroy_fence_) {
-                pfn_destroy_fence_(device_, fence_, nullptr);
-                fence_ = VK_NULL_HANDLE;
-            }
-            if (cmd_pool_ != VK_NULL_HANDLE && pfn_destroy_cmd_pool_) {
-                pfn_destroy_cmd_pool_(device_, cmd_pool_, nullptr);
-                cmd_pool_ = VK_NULL_HANDLE;
-                cmd_ = VK_NULL_HANDLE;
+            for (std::uint32_t s = 0; s < 2u; ++s) {
+                if (fences_[s] != VK_NULL_HANDLE && pfn_destroy_fence_) {
+                    pfn_destroy_fence_(device_, fences_[s], nullptr);
+                    fences_[s] = VK_NULL_HANDLE;
+                }
+                if (cmd_pools_[s] != VK_NULL_HANDLE && pfn_destroy_cmd_pool_) {
+                    pfn_destroy_cmd_pool_(device_, cmd_pools_[s], nullptr);
+                    cmd_pools_[s] = VK_NULL_HANDLE;
+                    cmds_[s] = VK_NULL_HANDLE;
+                }
+                slot_submitted_[s] = false;
             }
             if (desc_pool_ != VK_NULL_HANDLE && pfn_destroy_desc_pool_) {
                 pfn_destroy_desc_pool_(device_, desc_pool_, nullptr);
@@ -427,7 +435,9 @@ public:
             instance_ = VK_NULL_HANDLE;
         }
         recording_ = false;
-        submitted_ = false;
+        cur_slot_  = 0u;
+        slot_submitted_[0] = false;
+        slot_submitted_[1] = false;
         info_ = VulkanDeviceInfo{};
     }
 
@@ -445,7 +455,7 @@ public:
         return best;
     }
 
-    bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out) noexcept {
+    bool alloc_uma_buffer(std::size_t nbytes, UmaBuffer & out, bool prefer_host_cached = false) noexcept {
         free_uma_buffer(out);
         if (!info_.initialized || nbytes == 0) return false;
         const std::size_t aligned = (nbytes + MAGI2_PS5_PAGE_ALIGN - 1u) & ~static_cast<std::size_t>(MAGI2_PS5_PAGE_ALIGN - 1u);
@@ -468,12 +478,22 @@ public:
             return false;
         }
 
-        const VkMemoryPropertyFlags wants[2] = {
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        };
+        // v12 A-1: When prefer_host_cached is true (e.g. 1GbE TCP wire TX/RX & CPU router/adapter readback buffers),
+        // prefer PS5 RADV Onion WB HOST_CACHED coherent memory (20+ GB/s CPU reads vs ~300 MB/s uncached WC!).
+        VkMemoryPropertyFlags wants[4]{};
+        int n_passes = 0;
+        if (prefer_host_cached) {
+            wants[n_passes++] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            wants[n_passes++] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        }
+        wants[n_passes++] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        wants[n_passes++] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
         bool allocated = false;
-        for (int pass = 0; pass < 2 && !allocated; ++pass) {
+        for (int pass = 0; pass < n_passes && !allocated; ++pass) {
             for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
                 if ((reqs.memoryTypeBits & (1u << i)) == 0u) continue;
                 const auto flags = mem_props_.memoryTypes[i].propertyFlags;
@@ -529,17 +549,37 @@ public:
         buf = UmaBuffer{};
     }
 
+    bool wait_slot(std::uint32_t s) noexcept {
+        if (!slot_submitted_[s]) return true;
+        // Avoid UINT64_MAX -> signed int64_t(-1) overflow on FreeBSD/PS5 winsys; poll in safe 2s windows up to 180s
+        VkResult r = VK_TIMEOUT;
+        for (int tries = 0; tries < 90 && r == VK_TIMEOUT; ++tries) {
+            r = pfn_wait_fences_(device_, 1, &fences_[s], VK_TRUE, 2000000000ull);
+        }
+        slot_submitted_[s] = false;
+        if (r != VK_SUCCESS) {
+            std::snprintf(last_err_, sizeof(last_err_), "vkWaitForFences=%d", static_cast<int>(r));
+            return false;
+        }
+        return true;
+    }
+
     bool begin_batch() noexcept {
         if (!info_.initialized) return false;
         if (recording_) return true;
-        if (submitted_ && !wait_submitted()) return false;
-        if (pfn_reset_cmd_pool_(device_, cmd_pool_, 0) != VK_SUCCESS) return false;
+        const std::uint32_t s = cur_slot_;
+        if (slot_submitted_[s] && !wait_slot(s)) return false;
+        if (pfn_reset_cmd_pool_(device_, cmd_pools_[s], 0) != VK_SUCCESS) return false;
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (pfn_begin_cmd_(cmd_, &cbbi) != VK_SUCCESS) return false;
+        if (pfn_begin_cmd_(cmds_[s], &cbbi) != VK_SUCCESS) return false;
         for (std::uint32_t p = 0; p < kPipeCount; ++p) set_cursor_[p] = 0;
         recording_ = true;
+        // Synchronize memory visibility across back-to-back async command buffers on the same VkQueue
+        if (slot_submitted_[s ^ 1u]) {
+            cmd_compute_barrier();
+        }
         return true;
     }
 
@@ -550,7 +590,7 @@ public:
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         pfn_cmd_barrier_(
-            cmd_,
+            cmds_[cur_slot_],
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0,
@@ -567,9 +607,10 @@ public:
         if (!recording_ && !begin_batch()) return false;
         if (num_spans != kPipeBindings[pid]) return false;
         if (set_cursor_[pid] >= kMaxSetsPerPipe) {
-            if (!submit_and_wait() || !begin_batch()) return false;
+            if (!submit_async() || !begin_batch()) return false;
         }
-        VkDescriptorSet ds = desc_sets_[pid][set_cursor_[pid]++];
+        const std::uint32_t s = cur_slot_;
+        VkDescriptorSet ds = desc_sets_[s][pid][set_cursor_[pid]++];
         VkDescriptorBufferInfo dbis[16]{};
         VkWriteDescriptorSet writes[16]{};
         for (std::uint32_t i = 0; i < num_spans; ++i) {
@@ -584,8 +625,8 @@ public:
             writes[i].pBufferInfo = &dbis[i];
         }
         pfn_update_desc_sets_(device_, num_spans, writes, 0, nullptr);
-        pfn_cmd_bind_pipe_(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pid]);
-        pfn_cmd_bind_ds_(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layouts_[pid], 0, 1, &ds, 0, nullptr);
+        pfn_cmd_bind_pipe_(cmds_[s], VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pid]);
+        pfn_cmd_bind_ds_(cmds_[s], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layouts_[pid], 0, 1, &ds, 0, nullptr);
         return true;
     }
 
@@ -598,8 +639,9 @@ public:
         std::uint32_t gz = 1u
     ) noexcept {
         if (!recording_ || gx == 0 || gy == 0 || gz == 0) return;
-        pfn_cmd_push_(cmd_, pipe_layouts_[pid], VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
-        pfn_cmd_dispatch_(cmd_, gx, gy, gz);
+        const VkCommandBuffer cb = cmds_[cur_slot_];
+        pfn_cmd_push_(cb, pipe_layouts_[pid], VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
+        pfn_cmd_dispatch_(cb, gx, gy, gz);
     }
 
     bool record_dispatch(
@@ -622,14 +664,15 @@ public:
 
     bool submit_async() noexcept {
         if (!recording_) return true;
-        if (submitted_ && !wait_submitted()) return false;
+        const std::uint32_t s = cur_slot_;
+        if (slot_submitted_[s] && !wait_slot(s)) return false;
         recording_ = false;
-        VkResult r = pfn_end_cmd_(cmd_);
+        VkResult r = pfn_end_cmd_(cmds_[s]);
         if (r != VK_SUCCESS) {
             std::snprintf(last_err_, sizeof(last_err_), "vkEndCommandBuffer=%d", static_cast<int>(r));
             return false;
         }
-        r = pfn_reset_fences_(device_, 1, &fence_);
+        r = pfn_reset_fences_(device_, 1, &fences_[s]);
         if (r != VK_SUCCESS) {
             std::snprintf(last_err_, sizeof(last_err_), "vkResetFences=%d", static_cast<int>(r));
             return false;
@@ -637,34 +680,50 @@ public:
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd_;
-        r = pfn_queue_submit_(queue_, 1, &si, fence_);
+        si.pCommandBuffers = &cmds_[s];
+        r = pfn_queue_submit_(queue_, 1, &si, fences_[s]);
         if (r != VK_SUCCESS) {
             std::snprintf(last_err_, sizeof(last_err_), "vkQueueSubmit=%d", static_cast<int>(r));
             return false;
         }
-        submitted_ = true;
+        slot_submitted_[s] = true;
+        cur_slot_ = s ^ 1u;
         return true;
     }
 
     bool wait_submitted() noexcept {
-        if (!submitted_) return true;
-        // Avoid UINT64_MAX -> signed int64_t(-1) overflow on FreeBSD/PS5 winsys; poll in safe 2s windows up to 180s
-        VkResult r = VK_TIMEOUT;
-        for (int tries = 0; tries < 90 && r == VK_TIMEOUT; ++tries) {
-            r = pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 2000000000ull);
-        }
-        submitted_ = false;
-        if (r != VK_SUCCESS) {
-            std::snprintf(last_err_, sizeof(last_err_), "vkWaitForFences=%d", static_cast<int>(r));
-            return false;
-        }
+        const std::uint32_t prev = cur_slot_ ^ 1u;
+        // Wait in FIFO submission order: older slot (cur_slot_) first if both are in flight, then most recent (prev)
+        if (slot_submitted_[cur_slot_] && !wait_slot(cur_slot_)) return false;
+        if (slot_submitted_[prev] && !wait_slot(prev)) return false;
         return true;
     }
 
+    bool has_in_flight() const noexcept {
+        return slot_submitted_[0] || slot_submitted_[1];
+    }
+
+    bool is_current_slot_busy() const noexcept {
+        return slot_submitted_[cur_slot_];
+    }
+
+    bool wait_current_slot() noexcept {
+        return slot_submitted_[cur_slot_] ? wait_slot(cur_slot_) : true;
+    }
+
+    bool is_gpu_busy() const noexcept {
+        for (std::uint32_t s = 0u; s < 2u; ++s) {
+            if (slot_submitted_[s] &&
+                pfn_wait_fences_(device_, 1, &fences_[s], VK_TRUE, 0ull) == VK_TIMEOUT) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool submit_and_wait() noexcept {
-        if (!recording_) return submitted_ ? wait_submitted() : true;
-        return submit_async() && wait_submitted();
+        if (recording_ && !submit_async()) return false;
+        return wait_submitted();
     }
 
 private:
@@ -864,13 +923,14 @@ private:
     VkPipelineLayout                        pipe_layouts_[kPipeCount]{};
     VkPipeline                              pipelines_[kPipeCount]{};
     VkDescriptorPool                        desc_pool_                 = VK_NULL_HANDLE;
-    VkDescriptorSet                         desc_sets_[kPipeCount][kMaxSetsPerPipe]{};
+    VkDescriptorSet                         desc_sets_[2][kPipeCount][kMaxSetsPerPipe]{};
     std::uint32_t                           set_cursor_[kPipeCount]{};
-    VkCommandPool                           cmd_pool_                  = VK_NULL_HANDLE;
-    VkCommandBuffer                         cmd_                       = VK_NULL_HANDLE;
-    VkFence                                 fence_                     = VK_NULL_HANDLE;
+    VkCommandPool                           cmd_pools_[2]{};
+    VkCommandBuffer                         cmds_[2]{};
+    VkFence                                 fences_[2]{};
+    bool                                    slot_submitted_[2]{};
+    std::uint32_t                           cur_slot_                  = 0u;
     bool                                    recording_                 = false;
-    bool                                    submitted_                 = false;
     char                                    last_err_[128]             = {};
     VulkanDeviceInfo                        info_{};
 };
