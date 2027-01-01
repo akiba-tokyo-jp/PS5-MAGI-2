@@ -126,6 +126,30 @@ struct VulkanDeviceInfo {
     std::uint32_t subgroup_size      = 0;
     bool          shader_fp16        = false;
     bool          shader_int8        = false;
+    bool          gpu_timestamps     = false;
+    float         timestamp_period_ns= 0.0f;
+};
+
+enum GpuProfCat : std::uint32_t {
+    kGpuCatAttn         = 0u,
+    kGpuCatMoeGemm      = 1u,
+    kGpuCatTrunkGemm    = 2u,
+    kGpuCatMoeUnpack    = 3u,
+    kGpuCatTrunkUnpack  = 4u,
+    kGpuCatMhcNormRot   = 5u,
+    kGpuCatRouterMisc   = 6u,
+    kGpuCatWireComm     = 7u,
+    kGpuCatCount        = 8u,
+};
+
+struct GpuStepTimestampProfile {
+    std::uint64_t cb_active_us        = 0u;
+    std::uint64_t kernel_sum_us       = 0u;
+    std::uint64_t barrier_ovh_us      = 0u;
+    std::uint64_t inter_cb_gap_us     = 0u;
+    std::uint64_t cat_us[kGpuCatCount]{};
+    std::uint32_t cb_submits          = 0u;
+    std::uint32_t dispatches          = 0u;
 };
 
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
@@ -156,7 +180,9 @@ inline BufferSpan make_span(const UmaBuffer & b, std::size_t off = 0, std::size_
 
 class Magi2VulkanContext {
 public:
-    static constexpr std::uint32_t kMaxSetsPerPipe = 256u;
+    static constexpr std::uint32_t kMaxSetsPerPipe    = 256u;
+    static constexpr std::uint32_t kMaxDispsTimedSlot = 510u;
+    static constexpr std::uint32_t kMaxQueriesPerSlot = 2u + 2u * kMaxDispsTimedSlot; // 1022 queries/slot
     static constexpr std::uint32_t kPipeBindings[kPipeCount] = {7u, 13u, 6u, 6u, 6u, 6u, 13u, 6u, 6u};
 
     Magi2VulkanContext() noexcept = default;
@@ -177,7 +203,8 @@ public:
             sizeof(kSpvPs5Magi2V3UnpackRot) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2V3Gemm) >= MAGI2_MAX_SPIRV_BYTES ||
             sizeof(kSpvPs5Magi2V3FlashAttn) >= MAGI2_MAX_SPIRV_BYTES ||
-            sizeof(kSpvPs5Magi2V3TpComm) >= MAGI2_MAX_SPIRV_BYTES) {
+            sizeof(kSpvPs5Magi2V3TpComm) >= MAGI2_MAX_SPIRV_BYTES ||
+            sizeof(kSpvPs5Magi2V3GemmFast) >= MAGI2_MAX_SPIRV_BYTES) {
             return false;
         }
 
@@ -226,7 +253,8 @@ public:
         props2.pNext = &sg_props;
         pfn_get_props2_(phys_, &props2);
         std::strncpy(info_.device_name, props2.properties.deviceName, sizeof(info_.device_name) - 1);
-        info_.subgroup_size = sg_props.subgroupSize;
+        info_.subgroup_size       = sg_props.subgroupSize;
+        info_.timestamp_period_ns = props2.properties.limits.timestampPeriod;
         pfn_get_mem_props_(phys_, &mem_props_);
 
         std::uint32_t qf_count = 0;
@@ -256,6 +284,10 @@ public:
             return false;
         }
         info_.queue_family_index = chosen_qf;
+        const std::uint32_t ts_valid_bits = qfs[chosen_qf].timestampValidBits;
+        ts_valid_mask_ = (ts_valid_bits >= 64u)
+                             ? ~static_cast<std::uint64_t>(0u)
+                             : ((ts_valid_bits > 0u) ? ((static_cast<std::uint64_t>(1u) << ts_valid_bits) - 1u) : 0u);
 
         VkPhysicalDeviceVulkan12Features feat12_avail{};
         feat12_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -385,7 +417,31 @@ public:
                 return false;
             }
             slot_submitted_[s] = false;
+            slot_disp_count_[s] = 0u;
+            slot_q_valid_[s]    = false;
         }
+        ts_enabled_ = false;
+        if (ts_valid_mask_ != 0u && info_.timestamp_period_ns > 0.0f &&
+            pfn_create_query_pool_ && pfn_destroy_query_pool_ &&
+            pfn_cmd_reset_query_pool_ && pfn_cmd_write_ts_ && pfn_get_query_results_) {
+            VkQueryPoolCreateInfo qpci{};
+            qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = kMaxQueriesPerSlot;
+            if (pfn_create_query_pool_(device_, &qpci, nullptr, &query_pools_[0]) == VK_SUCCESS &&
+                pfn_create_query_pool_(device_, &qpci, nullptr, &query_pools_[1]) == VK_SUCCESS) {
+                ts_enabled_          = true;
+                info_.gpu_timestamps = true;
+            } else {
+                for (std::uint32_t s = 0u; s < 2u; ++s) {
+                    if (query_pools_[s] != VK_NULL_HANDLE) {
+                        pfn_destroy_query_pool_(device_, query_pools_[s], nullptr);
+                        query_pools_[s] = VK_NULL_HANDLE;
+                    }
+                }
+            }
+        }
+        reset_step_gpu_profile();
         cur_slot_  = 0u;
         recording_ = false;
 
@@ -397,6 +453,10 @@ public:
         if (device_ != VK_NULL_HANDLE) {
             if (pfn_device_wait_idle_) pfn_device_wait_idle_(device_);
             for (std::uint32_t s = 0; s < 2u; ++s) {
+                if (query_pools_[s] != VK_NULL_HANDLE && pfn_destroy_query_pool_) {
+                    pfn_destroy_query_pool_(device_, query_pools_[s], nullptr);
+                    query_pools_[s] = VK_NULL_HANDLE;
+                }
                 if (fences_[s] != VK_NULL_HANDLE && pfn_destroy_fence_) {
                     pfn_destroy_fence_(device_, fences_[s], nullptr);
                     fences_[s] = VK_NULL_HANDLE;
@@ -441,6 +501,7 @@ public:
         cur_slot_  = 0u;
         slot_submitted_[0] = false;
         slot_submitted_[1] = false;
+        ts_enabled_ = false;
         info_ = VulkanDeviceInfo{};
     }
 
@@ -562,9 +623,54 @@ public:
         slot_submitted_[s] = false;
         if (r != VK_SUCCESS) {
             std::snprintf(last_err_, sizeof(last_err_), "vkWaitForFences=%d", static_cast<int>(r));
+            slot_q_valid_[s] = false;
             return false;
         }
+        if (ts_enabled_ && slot_q_valid_[s]) {
+            harvest_slot_timestamps(s);
+            slot_q_valid_[s] = false;
+        }
         return true;
+    }
+
+    void set_detail_kernels(bool enable) noexcept {
+        (void)wait_submitted();
+        ts_detail_kernels_ = enable;
+    }
+
+    void reset_step_gpu_profile(bool detail_kernels = false) noexcept {
+        (void)wait_submitted();
+        ts_detail_kernels_       = detail_kernels;
+        prof_cb_active_ticks_    = 0u;
+        prof_inter_cb_gap_ticks_ = 0u;
+        prof_prev_cb_end_tick_   = 0u;
+        prof_has_prev_cb_end_    = false;
+        for (std::uint32_t c = 0u; c < kGpuCatCount; ++c) prof_cat_ticks_[c] = 0u;
+        prof_cb_submits_         = 0u;
+        prof_dispatches_         = 0u;
+    }
+
+    GpuStepTimestampProfile snapshot_step_gpu_profile() const noexcept {
+        GpuStepTimestampProfile out{};
+        const double ns_per_tick = static_cast<double>(info_.timestamp_period_ns);
+        auto ticks_to_us = [&](std::uint64_t t) noexcept -> std::uint64_t {
+            if (!ts_enabled_ || ns_per_tick <= 0.0) return 0u;
+            return static_cast<std::uint64_t>((static_cast<double>(t) * ns_per_tick + 500.0) / 1000.0);
+        };
+        out.cb_active_us    = ticks_to_us(prof_cb_active_ticks_);
+        out.inter_cb_gap_us = ticks_to_us(prof_inter_cb_gap_ticks_);
+        std::uint64_t ksum_ticks = 0u;
+        for (std::uint32_t c = 0u; c < kGpuCatCount; ++c) {
+            ksum_ticks    += prof_cat_ticks_[c];
+            out.cat_us[c]  = ticks_to_us(prof_cat_ticks_[c]);
+        }
+        out.kernel_sum_us  = ticks_to_us(ksum_ticks);
+        out.barrier_ovh_us = (ts_detail_kernels_ && prof_cb_active_ticks_ > ksum_ticks)
+                                 ? ticks_to_us(prof_cb_active_ticks_ - ksum_ticks)
+                                 : 0u;
+        out.cb_submits     = prof_cb_submits_;
+        out.dispatches     = prof_dispatches_;
+        return out;
     }
 
     bool begin_batch() noexcept {
@@ -578,7 +684,16 @@ public:
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (pfn_begin_cmd_(cmds_[s], &cbbi) != VK_SUCCESS) return false;
         for (std::uint32_t p = 0; p < kPipeCount; ++p) set_cursor_[p] = 0;
+        slot_disp_count_[s] = 0u;
+        slot_raw_disps_[s]  = 0u;
+        slot_q_valid_[s]    = false;
         recording_ = true;
+        if (ts_enabled_) {
+            const std::uint32_t q_rst = ts_detail_kernels_ ? kMaxQueriesPerSlot : 2u;
+            slot_reset_queries_[s] = q_rst;
+            pfn_cmd_reset_query_pool_(cmds_[s], query_pools_[s], 0u, q_rst);
+            pfn_cmd_write_ts_(cmds_[s], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pools_[s], 0u);
+        }
         // Synchronize memory visibility across back-to-back async command buffers on the same VkQueue
         if (slot_submitted_[s ^ 1u]) {
             cmd_compute_barrier();
@@ -647,6 +762,41 @@ public:
         pfn_cmd_dispatch_(cb, gx, gy, gz);
     }
 
+    static GpuProfCat classify_dispatch(Magi2PipeId pid, const void * push_data, std::uint32_t push_bytes) noexcept {
+        switch (pid) {
+            case kPipeV3Attn:
+            case kPipeAttn:
+                return kGpuCatAttn;
+            case kPipeV3Gemm:
+            case kPipeV3GemmFast: {
+                if (push_data && push_bytes >= sizeof(PushV3Gemm)) {
+                    const auto * gp = static_cast<const PushV3Gemm *>(push_data);
+                    return (gp->op_mode >= 2u) ? kGpuCatMoeGemm : kGpuCatTrunkGemm;
+                }
+                return kGpuCatTrunkGemm;
+            }
+            case kPipeMoe:
+                return kGpuCatMoeGemm;
+            case kPipeLinear:
+                return kGpuCatTrunkGemm;
+            case kPipeV3UnpackRot: {
+                if (push_data && push_bytes >= sizeof(std::uint32_t)) {
+                    std::uint32_t op = 0u;
+                    std::memcpy(&op, push_data, sizeof(std::uint32_t));
+                    if (op == 1u) return kGpuCatMoeUnpack;
+                    if (op == 0u) return kGpuCatTrunkUnpack;
+                    if (op == 2u) return kGpuCatMhcNormRot;
+                }
+                return kGpuCatRouterMisc;
+            }
+            case kPipeMhc:
+                return kGpuCatMhcNormRot;
+            case kPipeV3Comm:
+            default:
+                return kGpuCatWireComm;
+        }
+    }
+
     bool record_dispatch(
         Magi2PipeId        pid,
         const BufferSpan * spans,
@@ -661,7 +811,22 @@ public:
         if (!recording_ && !begin_batch()) return false;
         if (barrier_before) cmd_compute_barrier();
         if (!bind_pipeline_and_descriptors(pid, spans, num_spans)) return false;
+        const std::uint32_t s = cur_slot_;
+        if (gx > 0u && gy > 0u && gz > 0u) ++slot_raw_disps_[s];
+        const bool time_this = ts_enabled_ && ts_detail_kernels_ && (gx > 0u && gy > 0u && gz > 0u) &&
+                               (2u + 2u * slot_disp_count_[s] + 2u <= slot_reset_queries_[s]) &&
+                               (slot_disp_count_[s] < kMaxDispsTimedSlot);
+        std::uint32_t q0 = 0u;
+        if (time_this) {
+            const std::uint32_t di = slot_disp_count_[s]++;
+            slot_disp_cats_[s][di] = static_cast<std::uint8_t>(classify_dispatch(pid, push_data, push_bytes));
+            q0 = 2u + 2u * di;
+            pfn_cmd_write_ts_(cmds_[s], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pools_[s], q0);
+        }
         cmd_push_and_dispatch(pid, push_data, push_bytes, gx, gy, gz);
+        if (time_this) {
+            pfn_cmd_write_ts_(cmds_[s], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pools_[s], q0 + 1u);
+        }
         return true;
     }
 
@@ -669,6 +834,10 @@ public:
         if (!recording_) return true;
         const std::uint32_t s = cur_slot_;
         if (slot_submitted_[s] && !wait_slot(s)) return false;
+        if (ts_enabled_) {
+            pfn_cmd_write_ts_(cmds_[s], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pools_[s], 1u);
+            slot_q_valid_[s] = true;
+        }
         recording_ = false;
         VkResult r = pfn_end_cmd_(cmds_[s]);
         if (r != VK_SUCCESS) {
@@ -802,6 +971,11 @@ private:
         pfn_reset_fences_       = lookup_dev_proc<PFN_vkResetFences>("vkResetFences");
         pfn_wait_fences_        = lookup_dev_proc<PFN_vkWaitForFences>("vkWaitForFences");
         pfn_queue_submit_       = lookup_dev_proc<PFN_vkQueueSubmit>("vkQueueSubmit");
+        pfn_create_query_pool_  = lookup_dev_proc<PFN_vkCreateQueryPool>("vkCreateQueryPool");
+        pfn_destroy_query_pool_ = lookup_dev_proc<PFN_vkDestroyQueryPool>("vkDestroyQueryPool");
+        pfn_cmd_reset_query_pool_ = lookup_dev_proc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool");
+        pfn_cmd_write_ts_       = lookup_dev_proc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp");
+        pfn_get_query_results_  = lookup_dev_proc<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
 
         return pfn_destroy_device_ && pfn_get_device_queue_ && pfn_device_wait_idle_ &&
                pfn_create_shader_ && pfn_destroy_shader_ && pfn_create_buffer_ && pfn_destroy_buffer_ &&
@@ -867,6 +1041,44 @@ private:
         return pfn_create_pipelines_(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipelines_[pid]) == VK_SUCCESS;
     }
 
+    void harvest_slot_timestamps(std::uint32_t s) noexcept {
+        const std::uint32_t nd = slot_disp_count_[s];
+        const std::uint32_t nq = std::min<std::uint32_t>(2u + 2u * nd, slot_reset_queries_[s]);
+        if (nq < 2u) return;
+        const VkResult qr = pfn_get_query_results_(
+            device_,
+            query_pools_[s],
+            0u,
+            nq,
+            static_cast<std::size_t>(nq) * sizeof(std::uint64_t),
+            ts_harvest_buf_,
+            sizeof(std::uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (qr != VK_SUCCESS) return;
+        const std::uint64_t cb0 = ts_harvest_buf_[0] & ts_valid_mask_;
+        const std::uint64_t cb1 = ts_harvest_buf_[1] & ts_valid_mask_;
+        if (cb1 >= cb0) {
+            prof_cb_active_ticks_ += (cb1 - cb0);
+        }
+        if (prof_has_prev_cb_end_ && cb0 > prof_prev_cb_end_tick_) {
+            prof_inter_cb_gap_ticks_ += (cb0 - prof_prev_cb_end_tick_);
+        }
+        if (!prof_has_prev_cb_end_ || cb1 > prof_prev_cb_end_tick_) {
+            prof_prev_cb_end_tick_ = cb1;
+            prof_has_prev_cb_end_  = true;
+        }
+        for (std::uint32_t d = 0u; d < nd && (2u + 2u * d + 1u) < nq; ++d) {
+            const std::uint64_t t0 = ts_harvest_buf_[2u + 2u * d] & ts_valid_mask_;
+            const std::uint64_t t1 = ts_harvest_buf_[2u + 2u * d + 1u] & ts_valid_mask_;
+            if (t1 >= t0) {
+                const std::uint32_t cat = slot_disp_cats_[s][d];
+                if (cat < kGpuCatCount) prof_cat_ticks_[cat] += (t1 - t0);
+            }
+        }
+        prof_cb_submits_ += 1u;
+        prof_dispatches_ += slot_raw_disps_[s];
+    }
+
     PFN_vkCreateInstance                         pfn_create_instance_    = nullptr;
     PFN_vkDestroyInstance                        pfn_destroy_instance_   = nullptr;
     PFN_vkEnumeratePhysicalDevices               pfn_enum_phys_          = nullptr;
@@ -913,8 +1125,13 @@ private:
     PFN_vkCreateFence                            pfn_create_fence_       = nullptr;
     PFN_vkDestroyFence                           pfn_destroy_fence_      = nullptr;
     PFN_vkResetFences                            pfn_reset_fences_       = nullptr;
-    PFN_vkWaitForFences                          pfn_wait_fences_        = nullptr;
-    PFN_vkQueueSubmit                            pfn_queue_submit_       = nullptr;
+    PFN_vkWaitForFences                          pfn_wait_fences_          = nullptr;
+    PFN_vkQueueSubmit                            pfn_queue_submit_         = nullptr;
+    PFN_vkCreateQueryPool                        pfn_create_query_pool_    = nullptr;
+    PFN_vkDestroyQueryPool                       pfn_destroy_query_pool_   = nullptr;
+    PFN_vkCmdResetQueryPool                      pfn_cmd_reset_query_pool_ = nullptr;
+    PFN_vkCmdWriteTimestamp                      pfn_cmd_write_ts_         = nullptr;
+    PFN_vkGetQueryPoolResults                    pfn_get_query_results_    = nullptr;
 
     VkInstance                              instance_                  = VK_NULL_HANDLE;
     VkPhysicalDevice                        phys_                      = VK_NULL_HANDLE;
@@ -931,7 +1148,24 @@ private:
     VkCommandPool                           cmd_pools_[2]{};
     VkCommandBuffer                         cmds_[2]{};
     VkFence                                 fences_[2]{};
+    VkQueryPool                             query_pools_[2]{};
     bool                                    slot_submitted_[2]{};
+    bool                                    slot_q_valid_[2]{};
+    std::uint32_t                           slot_disp_count_[2]{};
+    std::uint32_t                           slot_raw_disps_[2]{};
+    std::uint32_t                           slot_reset_queries_[2]{};
+    std::uint8_t                            slot_disp_cats_[2][kMaxDispsTimedSlot]{};
+    std::uint64_t                           ts_harvest_buf_[kMaxQueriesPerSlot]{};
+    bool                                    ts_enabled_                = false;
+    bool                                    ts_detail_kernels_         = false;
+    std::uint64_t                           ts_valid_mask_             = 0u;
+    std::uint64_t                           prof_cb_active_ticks_      = 0u;
+    std::uint64_t                           prof_inter_cb_gap_ticks_   = 0u;
+    std::uint64_t                           prof_prev_cb_end_tick_     = 0u;
+    bool                                    prof_has_prev_cb_end_      = false;
+    std::uint64_t                           prof_cat_ticks_[kGpuCatCount]{};
+    std::uint32_t                           prof_cb_submits_           = 0u;
+    std::uint32_t                           prof_dispatches_           = 0u;
     std::uint32_t                           cur_slot_                  = 0u;
     bool                                    recording_                 = false;
     char                                    last_err_[128]             = {};

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 Wave64 High-Occupancy v13 Fast GEMM Shader (local_size_x = 256 = 4 Wave64 waves):
 //   Tile: BM = 64 x BN = 64 (or 32 Gate + 32 Up in Fused SwiGLU7), BK = 32 (8.25 KiB LDS, ~48 VGPRs = 20 Wave64/WGP!)
-//   v13 Parameterized Tradeoff Mode (--fast-gemm):
+//   v13/v15 Parameterized High-Occupancy BM=64 GEMM:
 //     1. Pure BM=64 register footprint (~2.5x higher wave occupancy on PS5 gfx1013 & 2x tighter fit on MoE buckets!)
-//     2. Persistent 256-element (8 x BK=32) v_pk_fma_f16 register accumulation before FP32 flush (eliminates 87.5% of
-//        inner-loop FP16->FP32 conversion & FP32 add instructions while keeping ConvRot-256 block-level FP32 precision!)
-//     3. Single-uvec4 coalesced X prefetch + SGPR 16-row adaptive sub-tile skip.
+//     2. Two runtime-selectable accumulation modes via pc.flags bit 6 (64u):
+//        - bit 6 = 0 (--fast-gemm): Persistent 256-element (8 x BK=32) v_pk_fma_f16 register accumulation before FP32 flush
+//        - bit 6 = 1 (--no-fast-gemm / exact): 32-element (1 x BK=32) FP32 flush in identical K-reduction order to BM=128 (bit-identical!)
+//     3. Single-uvec4 coalesced X prefetch + SGPR 16-row adaptive sub-tile skip + optional fused 3-way BF16 residual combine (bit 5).
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -26,7 +27,7 @@ layout(push_constant) uniform Push {
     uint num_modality;
     uint weight_dtype;
     uint op_mode;             // 0 = Trunk Linear, 1 = Trunk SwiGLU7, 2 = MoE GateUp+SwiGLU7, 3 = MoE Down
-    uint flags;               // bit0: x_bf16, bit1: y_bf16, bit2: has_bias, bit3: bf16_round_f32_out, bit4: dir_gath
+    uint flags;               // bit0: x_bf16, bit1: y_bf16, bit2: has_bias, bit3: bf16_round_f32_out, bit4: dir_gath, bit5: fuse_3way, bit6: flush_fp32_32
     uint moe_rows_per_expert; // 2*f_exp (mode 2) or d_head (mode 3)
 } pc;
 
@@ -136,6 +137,7 @@ void run_tile_64x64(
     const bool y_bf16    = (pc.flags & 2u) != 0u;
     const bool has_bias  = (pc.flags & 4u) != 0u;
     const bool round_f32 = (pc.flags & 8u) != 0u;
+    const bool flush32   = (pc.flags & 64u) != 0u;
 
     const uint seg_rows = sr1 - sr0;
     const uint r_cap    = min(64u, (seg_rows + 15u) & ~15u);
@@ -174,7 +176,7 @@ void run_tile_64x64(
         const uvec2 nwu = w_valid ? w_u2[(w_eb0 + nk) >> 3u] : uvec2(0u);
 
         accum_lds_bk32_64(lane_m, n_grp, seg_rows, tl0, th0, tl1, th1);
-        if ((k0 & 224u) == 224u) {
+        if (flush32 || (k0 & 224u) == 224u) {
             flush_fp16_to_fp32_64(seg_rows, tl0, th0, tl1, th1, acc);
         }
         barrier();

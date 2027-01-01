@@ -262,8 +262,9 @@ def encode_loop_runtime_flags(
     fast_edge_steps: int = 0,
     q8_landing_layers: int | None = None,
     fast_gemm: bool = False,
+    profile_kernels: bool = False,
 ) -> int:
-    """Pack v13 runtime-toggleable tradeoff flags into MG2L `has_first_frame` uint32 (0 = exact v12/v13 parity)."""
+    """Pack v13/v15 runtime-toggleable flags into MG2L `has_first_frame` uint32 (0 = exact v12/v13 parity)."""
     flags = (1 if has_first_frame else 0) | (2 if enable_spark else 0)
     if spark_early_steps > 0:
         flags |= (min(15, int(spark_early_steps)) & 0xF) << 2
@@ -277,6 +278,8 @@ def encode_loop_runtime_flags(
         flags |= ((q_clamped + 1) & 0x1F) << 18
     if fast_gemm:
         flags |= 1 << 23
+    if profile_kernels:
+        flags |= 1 << 24
     return flags
 
 
@@ -298,6 +301,7 @@ def run_dual_ps5_denoise_loop(
     fast_edge_steps: int = 0,
     q8_landing_layers: int | None = None,
     fast_gemm: bool = False,
+    profile_kernels: bool = False,
     session_id: int = 1,
     timeout: float = 86400.0,
 ) -> tuple[Any, Any]:
@@ -314,6 +318,7 @@ def run_dual_ps5_denoise_loop(
         fast_edge_steps=fast_edge_steps,
         q8_landing_layers=q8_landing_layers,
         fast_gemm=fast_gemm,
+        profile_kernels=profile_kernels,
     )
     ff_bytes = (
         first_frame.flatten(1).transpose(0, 1).contiguous().float().numpy().tobytes()
@@ -839,7 +844,8 @@ def main() -> None:
     parser.add_argument("--fast-edge-steps", type=int, default=None, help="Number of early steps using q4_hybrid Video wire on edge layers 0,1,38,39 (0 = OFF)")
     parser.add_argument("--q8-landing-layers", type=int, default=None, help="Number of tail layers upgraded to Q8_0 Video wire on final step (default: 10)")
     parser.add_argument("--fast-gemm", dest="fast_gemm", action="store_true", default=None, help="Enable high-occupancy BM=64 + 256-elem FP16-accum GEMM pipeline")
-    parser.add_argument("--no-fast-gemm", dest="fast_gemm", action="store_false", help="Force exact BM=128 32-elem FP32-flush GEMM pipeline")
+    parser.add_argument("--no-fast-gemm", dest="fast_gemm", action="store_false", help="Use bit-exact BM=64 + 32-elem FP32-flush GEMM pipeline (matches BM=128 exact bit-for-bit)")
+    parser.add_argument("--profile-kernels", action="store_true", help="Enable per-dispatch Vulkan GPU timestamp breakdown in /health")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
@@ -891,7 +897,7 @@ def main() -> None:
         # AND sample deterministic stream noise concurrently while host encodes the prompt!
         def _bg_ps5_warmup_and_noise() -> None:
             try:
-                est_T = max(64, ((v_t * h_lat * w_lat + a_t + 512 + 63) & ~63))
+                est_T = max(64, ((v_t * h_lat * w_lat + a_t + 176 + 63) & ~63))
                 wreq = urllib.request.Request(
                     f"{args.head_url.rstrip('/')}/v1/magi2/warmup",
                     data=struct.pack("<I", est_T),
@@ -1018,6 +1024,7 @@ def main() -> None:
             fast_edge_steps=eff_edge_steps,
             q8_landing_layers=eff_q8_tail,
             fast_gemm=eff_fast_gemm,
+            profile_kernels=args.profile_kernels,
         )
         ps5_elapsed = time.monotonic() - t_ps5
         preload_thr.join(timeout=30.0)

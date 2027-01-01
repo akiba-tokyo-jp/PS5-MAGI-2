@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <new>
@@ -447,11 +448,12 @@ void handle_http_client(
                 g_infer_mtx.unlock();
             }
         }
-        char json[3072];
-        const auto & hdr  = engine.header();
-        const auto & bud  = engine.budget();
-        const auto & vk   = engine.vulkan_info();
-        const auto   prof = engine.last_v5_profile();
+        char json[4096];
+        const auto & hdr   = engine.header();
+        const auto & bud   = engine.budget();
+        const auto & vk    = engine.vulkan_info();
+        const auto   prof  = engine.last_v5_profile();
+        const auto   gprof = engine.last_gpu_profile();
         int len = std::snprintf(
             json, sizeof(json),
             "{\n"
@@ -473,9 +475,11 @@ void handle_http_client(
             "  \"gpu_workspace_bytes\": %llu,\n"
             "  \"device_local_heap_bytes\": %llu,\n"
             "  \"moe_unpack_banks\": %u,\n"
+            "  \"moe_rings\": %u,\n"
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
+            "  \"gpu_timestamps\": %s,\n"
             "  \"moe_o_direct_layers\": %u,\n"
             "  \"moe_first_direct_errno\": %d,\n"
             "  \"moe_stripes_ready\": %s,\n"
@@ -496,7 +500,24 @@ void handle_http_client(
             "    \"tr2_rs_wait_us\": %llu,\n"
             "    \"tr2_ag_gpu_us\": %llu,\n"
             "    \"tr2_ag_wait_us\": %llu,\n"
-            "    \"nvme_wait_us\": %llu\n"
+            "    \"nvme_wait_us\": %llu,\n"
+            "    \"nvme_both_idle_us\": %llu\n"
+            "  },\n"
+            "  \"gpu_kernel_profile\": {\n"
+            "    \"cb_submits\": %u,\n"
+            "    \"dispatches\": %u,\n"
+            "    \"cb_active_us\": %llu,\n"
+            "    \"kernel_sum_us\": %llu,\n"
+            "    \"barrier_ovh_us\": %llu,\n"
+            "    \"inter_cb_gap_us\": %llu,\n"
+            "    \"attn_us\": %llu,\n"
+            "    \"moe_gemm_us\": %llu,\n"
+            "    \"trunk_gemm_us\": %llu,\n"
+            "    \"moe_unpack_us\": %llu,\n"
+            "    \"trunk_unpack_us\": %llu,\n"
+            "    \"mhc_norm_rot_us\": %llu,\n"
+            "    \"router_misc_us\": %llu,\n"
+            "    \"wire_comm_us\": %llu\n"
             "  },\n"
             "  \"last_error\": \"%s\"\n"
             "}\n",
@@ -516,9 +537,11 @@ void handle_http_client(
             static_cast<unsigned long long>(bud.activation_bytes),
             static_cast<unsigned long long>(engine.device_local_heap_bytes()),
             engine.moe_unpack_banks(),
+            engine.moe_rings(),
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
+            vk.gpu_timestamps ? "true" : "false",
             engine.moe_o_direct_layer_count(),
             engine.moe_first_direct_errno(),
             engine.has_moe_stripes() ? "true" : "false",
@@ -539,6 +562,21 @@ void handle_http_client(
             static_cast<unsigned long long>(prof.tr2_ag_gpu_us),
             static_cast<unsigned long long>(prof.tr2_ag_wait_us),
             static_cast<unsigned long long>(prof.nvme_wait_us),
+            static_cast<unsigned long long>(prof.nvme_both_idle_us),
+            gprof.cb_submits,
+            gprof.dispatches,
+            static_cast<unsigned long long>(gprof.cb_active_us),
+            static_cast<unsigned long long>(gprof.kernel_sum_us),
+            static_cast<unsigned long long>(gprof.barrier_ovh_us),
+            static_cast<unsigned long long>(gprof.inter_cb_gap_us),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatAttn]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatMoeGemm]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatTrunkGemm]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatMoeUnpack]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatTrunkUnpack]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatMhcNormRot]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatRouterMisc]),
+            static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatWireComm]),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
@@ -748,7 +786,11 @@ void handle_http_client(
         bool ok = true;
         g_tail_steps_completed.store(0u);
         if (engine.is_tp2()) {
-            if (!tail_rpc.is_connected()) {
+            std::vector<float> cpu_fb;
+            if (!engine.acquire_streams_ptr(lh.total, cpu_fb)) {
+                ok = false;
+            }
+            if (ok && !tail_rpc.is_connected()) {
                 if (cfg.peer_host.empty() || !tail_rpc.connect_peer(cfg.peer_host, cfg.peer_port)) {
                     ok = false;
                 } else {
@@ -762,7 +804,6 @@ void handle_http_client(
             if (ok) {
                 engine.set_tp_comm(tail_rpc.make_tp_comm(static_cast<int>(lh.wire_dtype)));
                 magi2::ForwardContext ctx;
-                std::vector<float> cpu_fb;
                 for (std::uint32_t step = 0; step < lh.steps; ++step) {
                     g_active_step.store(step + 1u, std::memory_order_relaxed);
                     const auto st0 = std::chrono::steady_clock::now();
@@ -805,6 +846,7 @@ void handle_http_client(
                     ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
                     ctx.q8_landing_tail     = rtf.q8_landing_tail;
                     ctx.use_fast_gemm       = rtf.use_fast_gemm;
+                    ctx.profile_kernels     = rtf.profile_kernels;
                     if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
                         rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
                         ctx.use_moe_prune_step = true;
@@ -902,13 +944,26 @@ void handle_http_client(
             std::string err = std::string("loop failed: ") + engine.last_error();
             send_http_response(client_fd, 500, "Internal Server Error", "text/plain", err.c_str(), err.size());
         } else {
-            std::vector<float> combined;
-            combined.reserve(video.size() + audio.size());
-            combined.insert(combined.end(), video.begin(), video.end());
-            combined.insert(combined.end(), audio.begin(), audio.end());
-            send_http_response(
-                client_fd, 200, "OK", "application/octet-stream",
-                combined.data(), combined.size() * sizeof(float));
+            std::vector<float>().swap(vel);
+            std::vector<float>().swap(time_feat);
+            std::vector<float>().swap(raw_t);
+            std::vector<float>().swap(x_step);
+            std::vector<std::uint8_t>().swap(body);
+            const std::size_t vid_bytes   = video.size() * sizeof(float);
+            const std::size_t aud_bytes   = audio.size() * sizeof(float);
+            const std::size_t total_bytes = vid_bytes + aud_bytes;
+            char hdr_buf[512];
+            const int hlen = std::snprintf(
+                hdr_buf, sizeof(hdr_buf),
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Content-Length: %zu\r\n"
+                "Connection: close\r\n\r\n",
+                total_bytes);
+            if (hlen > 0 && magi2::socket_write_all(client_fd, hdr_buf, static_cast<std::size_t>(hlen))) {
+                if (vid_bytes > 0u) (void)magi2::socket_write_all(client_fd, video.data(), vid_bytes);
+                if (aud_bytes > 0u) (void)magi2::socket_write_all(client_fd, audio.data(), aud_bytes);
+            }
         }
         ::close(client_fd);
         return;
@@ -946,7 +1001,14 @@ int main(int argc, char ** argv) {
         }
     }
 
-    magi2::Magi2Engine engine;
+    // Heap-allocate Magi2Engine (~46 KiB including descriptor/timestamp tables) and DualTailRpcClient
+    // so PS5 Orbis OS main()'s 64 KiB default thread stack stays nearly empty (< 1 KiB used).
+    std::unique_ptr<magi2::Magi2Engine> engine_ptr(new (std::nothrow) magi2::Magi2Engine());
+    if (!engine_ptr) {
+        std::fprintf(stderr, "[PS5-MAGI-2] Failed to allocate Magi2Engine\n");
+        return 1;
+    }
+    magi2::Magi2Engine & engine = *engine_ptr;
     if (!engine.load_runtime(cfg.runtime_dir, cfg.try_vulkan)) {
         std::fprintf(stderr, "[PS5-MAGI-2] Failed to load runtime from %s\n", cfg.runtime_dir.c_str());
         return 1;
@@ -1018,19 +1080,42 @@ int main(int argc, char ** argv) {
         return 3;
     }
 
-    magi2::DualTailRpcClient tail_rpc;
-    while (!g_shutdown_requested.load()) {
-        sockaddr_in caddr{};
-        socklen_t clen = sizeof(caddr);
-        int cfd = ::accept(http_fd, reinterpret_cast<sockaddr *>(&caddr), &clen);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (!spawn_pthread_8m(nullptr, true, [cfd, http_fd, &engine, &tail_rpc, &cfg]() noexcept {
-                handle_http_client(cfd, http_fd, engine, tail_rpc, cfg);
-            })) {
+    std::unique_ptr<magi2::DualTailRpcClient> tail_rpc_ptr(new (std::nothrow) magi2::DualTailRpcClient());
+    if (!tail_rpc_ptr) {
+        ::close(http_fd);
+        return 3;
+    }
+    magi2::DualTailRpcClient & tail_rpc = *tail_rpc_ptr;
+    // Persistent 2-worker 8 MiB-stack HTTP pool: serves concurrent /health polls alongside /denoise_loop
+    // with ZERO per-request pthread_create calls or Orbis OS libthr Flexible-RAM stack-cache churn.
+    std::mutex http_accept_mtx;
+    auto http_worker_loop = [&]() noexcept {
+        while (!g_shutdown_requested.load()) {
+            int cfd = -1;
+            {
+                std::lock_guard<std::mutex> lk(http_accept_mtx);
+                if (g_shutdown_requested.load()) break;
+                sockaddr_in caddr{};
+                socklen_t clen = sizeof(caddr);
+                cfd = ::accept(http_fd, reinterpret_cast<sockaddr *>(&caddr), &clen);
+            }
+            if (cfd < 0) {
+                if (errno == EINTR && !g_shutdown_requested.load()) continue;
+                break;
+            }
             handle_http_client(cfd, http_fd, engine, tail_rpc, cfg);
+        }
+    };
+    pthread_t http_tids[2]{};
+    bool http_started[2]{false, false};
+    for (int wi = 0; wi < 2; ++wi) {
+        http_started[wi] = spawn_pthread_8m(&http_tids[wi], false, http_worker_loop);
+    }
+    if (!http_started[0] && !http_started[1]) {
+        http_worker_loop();
+    } else {
+        for (int wi = 0; wi < 2; ++wi) {
+            if (http_started[wi]) (void)::pthread_join(http_tids[wi], nullptr);
         }
     }
     {

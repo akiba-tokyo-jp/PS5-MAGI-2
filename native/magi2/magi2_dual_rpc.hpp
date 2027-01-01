@@ -1183,6 +1183,7 @@ inline bool serve_tail_rpc_connection(
                         cached_ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
                         cached_ctx.q8_landing_tail     = rtf.q8_landing_tail;
                         cached_ctx.use_fast_gemm       = rtf.use_fast_gemm;
+                        cached_ctx.profile_kernels     = rtf.profile_kernels;
                         if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
                             rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
                             cached_ctx.use_moe_prune_step = true;

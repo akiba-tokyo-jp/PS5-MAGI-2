@@ -221,6 +221,7 @@ struct LoopRuntimeTradeoffFlags {
     bool     has_first_frame   = false;
     bool     legacy_spark      = false;
     bool     use_fast_gemm     = false;
+    bool     profile_kernels   = false;
     uint32_t spark_early_steps = 0u;
     uint32_t video_early_steps = 0u;
     uint32_t video_early_topk  = 0u;
@@ -238,6 +239,7 @@ struct LoopRuntimeTradeoffFlags {
         const uint32_t q8_cfg = (raw >> 18u) & 0x1Fu;
         f.q8_landing_tail   = (q8_cfg > 0u) ? ((q8_cfg - 1u <= 16u) ? (q8_cfg - 1u) : 16u) : 10u;
         f.use_fast_gemm     = ((raw >> 23u) & 1u) != 0u;
+        f.profile_kernels   = ((raw >> 24u) & 1u) != 0u;
         return f;
     }
 };
