@@ -2159,6 +2159,110 @@ class TestPS5Magi2Suite(unittest.TestCase):
                     self.assertEqual(pst["layers"], 6)
                     for k in ("tr1_rs_gpu_us", "tr1_rs_wait_us", "tr1_ag_gpu_us", "tr1_ag_wait_us", "tr2_rs_gpu_us", "tr2_rs_wait_us", "tr2_ag_gpu_us", "tr2_ag_wait_us", "nvme_wait_us"):
                         self.assertIn(k, pst)
+
+                # Verify v19 Zero-Reallocation Multi-Bank Chunked Long-Video GPU Engine (MAGI2_TEST_LONG_CAP_TOKENS=256, Tc=128):
+                #   1. T=588 (>256) spans 3 stream banks (ws_streams_buf_ [0..256), ws_moe_unpack_buf_[2] [256..512), gpu_moe_ring_[3] [512..588))
+                #      and matches unchunked outs588[961] BIT-FOR-BIT (max_abs == 0.0) on BF16 wire + high-cosine on v18 Q4_HYBRID!
+                #   2. T=740 (>704) spans ALL 4 stream banks (borrowing gpu_moe_ring_[2] too, active_moe_rings=2) cleanly!
+                #   3. Zero-restart back-to-back Long(T=588) -> Short(T=192 <= 256, v18 fast path) -> Long(T=588) reproduces exact bits!
+                th_lv, tr_lv, hh_lv = _free_tcp_port(), _free_tcp_port(), _free_tcp_port()
+                lv_env = dict(os.environ, MAGI2_TEST_LONG_CAP_TOKENS="256")
+                tp_lv = subprocess.Popen(
+                    [str(server_bin), "--role", "tp1", "--runtime-dir", str(tail_dir), "--http-port", str(th_lv), "--rpc-port", str(tr_lv)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=lv_env,
+                )
+                hp_lv = subprocess.Popen(
+                    [str(server_bin), "--role", "tp0", "--runtime-dir", str(head_dir), "--http-port", str(hh_lv), "--peer-host", "127.0.0.1", "--peer-port", str(tr_lv), "--wire-quant", "bf16"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=lv_env,
+                )
+                try:
+                    hlth_lv = None
+                    for _ in range(200):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{hh_lv}/health", timeout=0.5) as r:
+                                hlth_lv = json.loads(r.read().decode("utf-8"))
+                            if hlth_lv.get("status") == "ok" and hlth_lv.get("peer_connected"):
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+                    self.assertIsNotNone(hlth_lv)
+                    self.assertEqual(hlth_lv["fast_workspace_tokens"], 256)
+                    self.assertGreaterEqual(hlth_lv["max_sequence_tokens"], 740)
+
+                    # 1) Long-video T=588 exact BF16 wire vs unchunked outs588[961] -> must be IEEE bit-identical (max_abs == 0.0)!
+                    lhdr_lv_bf16 = struct.pack("<4s10I2fI", b"MG2L", tot588, val588, vid588, 4, aud588, txt588_n, 10, 2, 0, converter.MAGI2_DTYPE_BF16, 7.0, 3.0, 961)
+                    lbody_lv_bf16 = b"".join([
+                        lhdr_lv_bf16,
+                        struct.pack(f"<{tot588 * 64}f", *([0.0] * (tot588 * 64))),
+                        struct.pack(f"<{vid588 * 16}f", *vid588_i),
+                        struct.pack(f"<{aud588 * 16}f", *aud588_i),
+                        struct.pack(f"<{txt588_n * 256}f", *txt588),
+                        struct.pack(f"<{tot588 * 10}f", *coords588),
+                        struct.pack(f"<{tot588}i", *mod588),
+                    ])
+                    def _post_lv(req_obj: urllib.request.Request) -> bytes:
+                        try:
+                            with urllib.request.urlopen(req_obj, timeout=90) as resp_obj:
+                                return resp_obj.read()
+                        except urllib.error.HTTPError as herr:
+                            body_txt = herr.read().decode("utf-8", "replace")
+                            tail_txt = ""
+                            try:
+                                with urllib.request.urlopen(f"http://127.0.0.1:{th_lv}/health", timeout=1.0) as tr_r:
+                                    tail_txt = tr_r.read().decode("utf-8", "replace")
+                            except Exception:
+                                pass
+                            self.fail(f"Long-video HTTP {herr.code}: {body_txt} | tail={tail_txt}")
+
+                    lreq_lv1 = urllib.request.Request(f"http://127.0.0.1:{hh_lv}/v1/magi2/denoise_loop", data=lbody_lv_bf16, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    lv_bf16_out1 = list(struct.unpack(f"<{(vid588 + aud588) * 16}f", _post_lv(lreq_lv1)))
+                    lv_max_diff = max(abs(a - b) for a, b in zip(outs588[961], lv_bf16_out1))
+                    self.assertEqual(lv_max_diff, 0.0, f"Multi-bank chunked long-video BF16 must match unchunked bit-for-bit: max_diff={lv_max_diff}")
+
+                    # 2) Long-video T=588 overlapped SP+TP Q4_HYBRID (v18 balanced flags)
+                    lhdr_lv_bal = struct.pack("<4s10I2fI", b"MG2L", tot588, val588, vid588, 4, aud588, txt588_n, 10, 2, v18_bal_flags, converter.MAGI2_DTYPE_Q4_HYBRID, 7.0, 3.0, 962)
+                    lbody_lv_bal = lhdr_lv_bal + lbody_lv_bf16[len(lhdr_lv_bf16) :]
+                    lreq_lv_bal = urllib.request.Request(f"http://127.0.0.1:{hh_lv}/v1/magi2/denoise_loop", data=lbody_lv_bal, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq_lv_bal, timeout=90) as lresp_lv_bal:
+                        lv_bal_out = list(struct.unpack(f"<{(vid588 + aud588) * 16}f", lresp_lv_bal.read()))
+                    self.assertTrue(all(math.isfinite(x) for x in lv_bal_out))
+                    self.assertGreater(_cosine_similarity(outs588[961][: vid588 * 16], lv_bal_out[: vid588 * 16]), 0.9500)
+                    self.assertGreater(_cosine_similarity(outs588[961][vid588 * 16 :], lv_bal_out[vid588 * 16 :]), 0.9850)
+
+                    # 3) Back-to-back Short (T=192 <= 256, v18 3-bank 4-ring fast path) -> 4-Bank Long (T=740) -> Long (T=588) with ZERO restart!
+                    for tot_s, val_s, vid_s, aud_s, sid_s, wdt_s in (
+                        (192, 190, 128, 32, 971, converter.MAGI2_DTYPE_Q4_HYBRID),
+                        (740, 736, 640, 68, 972, converter.MAGI2_DTYPE_Q4_HYBRID),
+                    ):
+                        nt_s = tot_s - vid_s - aud_s
+                        lh_s = struct.pack("<4s10I2fI", b"MG2L", tot_s, val_s, vid_s, 4, aud_s, nt_s, 10, 1, v18_bal_flags, wdt_s, 7.0, 3.0, sid_s)
+                        lb_s = b"".join([
+                            lh_s,
+                            struct.pack(f"<{tot_s * 64}f", *([0.0] * (tot_s * 64))),
+                            struct.pack(f"<{vid_s * 16}f", *ut((vid_s * 16,), 0.5).tolist()),
+                            struct.pack(f"<{aud_s * 16}f", *ut((aud_s * 16,), 0.5).tolist()),
+                            struct.pack(f"<{nt_s * 256}f", *ut((nt_s, 256), 0.5).reshape(-1).tolist()),
+                            struct.pack(f"<{tot_s * 10}f", *[v for i in range(tot_s) for v in (float(i % 4), float(i % 8), 0.0, 0.0, 4.0, 1.0, 1.0, 8.0, 1.0, 1.0)]),
+                            struct.pack(f"<{tot_s}i", *([0] * vid_s + [1] * aud_s + [2] * nt_s)),
+                        ])
+                        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{hh_lv}/v1/magi2/denoise_loop", data=lb_s, method="POST", headers={"Content-Type": "application/octet-stream"}), timeout=90) as rs_s:
+                            out_s = list(struct.unpack(f"<{(vid_s + aud_s) * 16}f", rs_s.read()))
+                        self.assertTrue(all(math.isfinite(x) for x in out_s))
+
+                    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{hh_lv}/v1/magi2/denoise_loop", data=lbody_lv_bf16, method="POST", headers={"Content-Type": "application/octet-stream"}), timeout=90) as lresp_lv2:
+                        lv_bf16_out2 = list(struct.unpack(f"<{(vid588 + aud588) * 16}f", lresp_lv2.read()))
+                    self.assertEqual(max(abs(a - b) for a, b in zip(outs588[961], lv_bf16_out2)), 0.0)
+                finally:
+                    for p in (hh_lv, th_lv):
+                        try:
+                            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{p}/v1/magi2/shutdown", data=b"", method="POST"), timeout=1.0)
+                        except Exception:
+                            pass
+                    hp_lv.terminate()
+                    tp_lv.terminate()
+                    hp_lv.communicate(timeout=5)
+                    tp_lv.communicate(timeout=5)
             finally:
                 for p in (hh, th):
                     try:

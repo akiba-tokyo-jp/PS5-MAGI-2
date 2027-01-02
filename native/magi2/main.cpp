@@ -379,7 +379,11 @@ bool execute_single_step(
             engine.run_unsort_and_post_adapter_ptr(ctx, streams_ptr, mod_seq, out_velocity);
         engine.set_tp_comm(magi2::TpCommChannel{});
         std::uint32_t peer_us = 0u;
-        const bool ok_peer = tail_rpc.finish_tp_call(&peer_us);
+        const bool ok_peer = ok_local && tail_rpc.finish_tp_call(&peer_us);
+        if (!ok_local || !ok_peer) {
+            tail_rpc.disconnect();
+            g_peer_connected.store(false);
+        }
         if (ok_local && ok_peer) {
             g_tail_last_compute_us.store(peer_us);
             g_tail_steps_completed.store(step_idx + 1u);
@@ -476,6 +480,8 @@ void handle_http_client(
             "  \"device_local_heap_bytes\": %llu,\n"
             "  \"moe_unpack_banks\": %u,\n"
             "  \"moe_rings\": %u,\n"
+            "  \"fast_workspace_tokens\": %u,\n"
+            "  \"max_sequence_tokens\": %u,\n"
             "  \"within_ps5_memory_floors\": %s,\n"
             "  \"vulkan_initialized\": %s,\n"
             "  \"vulkan_device\": \"%s\",\n"
@@ -553,6 +559,8 @@ void handle_http_client(
             static_cast<unsigned long long>(engine.device_local_heap_bytes()),
             engine.moe_unpack_banks(),
             engine.moe_rings(),
+            engine.fast_workspace_tokens(),
+            engine.max_sequence_tokens(),
             bud.within_ps5_limits ? "true" : "false",
             vk.initialized ? "true" : "false",
             vk.device_name,
@@ -915,7 +923,7 @@ void handle_http_client(
                 }
                 engine.set_tp_comm(magi2::TpCommChannel{});
                 std::uint32_t peer_us = 0u;
-                if (!tail_rpc.finish_tp_call(&peer_us)) ok = false;
+                if (ok && !tail_rpc.finish_tp_call(&peer_us)) ok = false;
                 if (!ok) {
                     tail_rpc.disconnect();
                     g_peer_connected.store(false);

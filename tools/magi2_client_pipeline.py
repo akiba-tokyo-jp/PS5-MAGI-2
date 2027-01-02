@@ -966,16 +966,30 @@ def main() -> None:
             else:
                 raise
         print(f"[1.5/4] Prompt features ready ({tuple(text_feat.shape)}) in {time.monotonic() - t_enc0:.2f}s", flush=True)
-        # Guard PS5's upfront 15,360-token RADV UMA workspace allocation against oversized prompts
-        # so consecutive runs never trigger runtime VkDeviceMemory reallocation on 16 GB consoles.
+        # Guard PS5's upfront 15,360-token fast-path workspace against oversized prompts on short clips,
+        # and enforce the zero-reallocation multi-bank chunked long-video ceiling (46,272 tokens on Dual-PS5).
         is_ps5_hw = "PlayStation 5" in str(health.get("vulkan_device", ""))
-        ps5_ws_token_cap = 15360
+        ps5_ws_token_cap = int(health.get("fast_workspace_tokens") or 15360)
+        max_seq_token_cap = int(health.get("max_sequence_tokens") or (46272 if is_ps5_hw else 262144))
         base_va_tokens = v_t * h_lat * w_lat + a_t
+        if max_seq_token_cap > 0 and base_va_tokens >= max_seq_token_cap:
+            raise ValueError(
+                f"Requested {args.width}x{args.height} @ {args.seconds}s ({args.fps} fps) requires {base_va_tokens} "
+                f"video+audio tokens, exceeding server max_sequence_tokens={max_seq_token_cap}"
+            )
         if is_ps5_hw and base_va_tokens < ps5_ws_token_cap and base_va_tokens + int(text_feat.shape[0]) > ps5_ws_token_cap:
             max_txt = max(1, ps5_ws_token_cap - base_va_tokens)
             print(
                 f"[INFO] Clamping prompt features {int(text_feat.shape[0])} -> {max_txt} tokens "
-                f"to fit PS5 {ps5_ws_token_cap}-token pre-allocated workspace",
+                f"to keep clip inside PS5 {ps5_ws_token_cap}-token fast-path workspace",
+                flush=True,
+            )
+            text_feat = text_feat[:max_txt].contiguous()
+        elif max_seq_token_cap > 0 and base_va_tokens < max_seq_token_cap and base_va_tokens + int(text_feat.shape[0]) > max_seq_token_cap:
+            max_txt = max(1, max_seq_token_cap - base_va_tokens)
+            print(
+                f"[INFO] Clamping prompt features {int(text_feat.shape[0])} -> {max_txt} tokens "
+                f"to fit {max_seq_token_cap}-token multi-bank long-video ceiling",
                 flush=True,
             )
             text_feat = text_feat[:max_txt].contiguous()
@@ -1032,8 +1046,10 @@ def main() -> None:
             "f32": cm.MAGI2_DTYPE_F32,
         }
         t_ps5 = time.monotonic()
+        is_long_mode = int(seq_in["total"]) > int(health.get("fast_workspace_tokens") or 15360)
         print(
-            f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens, "
+            f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens"
+            f"{' [LONG-VIDEO RAM-CHUNKED]' if is_long_mode else ''}, "
             f"preset={args.preset}, fast_gemm={eff_fast_gemm}, compact_q4={eff_compact_q4}, nf3_steps={eff_nf3_steps}, spark_steps={eff_spark_steps}, "
             f"vid_topk={eff_v_topk}@{eff_v_steps}, fast_edge={eff_edge_steps}, q8_tail={eff_q8_tail}) to Dual-PS5...",
             flush=True,

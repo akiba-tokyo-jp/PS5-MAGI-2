@@ -27,7 +27,8 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 | **Attention / MoE 構成** | 全6step **100% Full-Attn & フル `Top-8`** | 全6step **100% Full-Attn & フル `Top-8`** |
 | **GEMM 累積精度** | `BM=64×BN=128`・256要素 `v_pk_fma_f16` → FP32 | `BM=64×BN=128`・32要素ごと FP32 フラッシュ |
 
-* ホスト前後処理：新規プロンプトの初回 `Qwen3.5-27B`（W4A8）抽出は **`18.8〜25.2秒`**（2回目以降はキャッシュで `< 0.01秒`）、PS5 推論裏での VAE 事前ロードによりデコード＋MP4 書き出しは **`約 6.9秒`** です（構図確認用の 4ステップ高速プリセット `--preset turbo` も指定可能）。
+* ホスト前後処理：新規プロンプトの初回 `Qwen3.5-27B`（W4A8）抽出は **`17.3〜25.2秒`**（2回目以降はキャッシュで `< 0.01秒`）、PS5 推論裏での VAE 事前ロードによりデコード＋MP4 書き出しは **`約 6.9秒`** です（構図確認用の 4ステップ高速プリセット `--preset turbo` も指定可能）。
+* **単一パス長尺連続生成モード（`15,361〜46,272 トークン`・SSD スワップなし）**：`15,360 トークン`（`640×352`・`5.0秒`）以下のクリップは上記の高速経路（`6分58.0秒`）でそのまま処理し、これを超える長尺指定時は起動済みの GPU メモリ（`4,242 MiB`）を再確保ゼロでマルチバンク分割（`Tc = 7,680` 行チャンク）して **1本の連続した映像・ステレオ音声（カットつなぎ目なし）** として生成します。`640×352 @ 12.5 fps` では **`10.0秒`（有効 `28,782 トークン`・6 step `balanced`）を PS5 × 2台で `21分13.4秒`（`1,273.42秒`、1step平均 `212.24秒`、露出 SSD 待ち `0.31〜0.32 ms / 40層`）** で完走し、最大 **`約 16.0秒`（`640×352`）** ／ **`約 24.6秒`（`512×288`）** まで PS5 再起動なしで連続切り替え可能です。
 
 ---
 
@@ -44,7 +45,7 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 
 ### 3. 16KiB 境界ゼロコピー `O_DIRECT` SSD ストリーミング
 * 1台あたり約 96 GiB ある MoE 重み（`W3A8`）を、PS5（FreeBSD）のハードウェアページ境界である **`16,384 B（16 KiB）` アラインメント・全8コア並列（`QD=8`）のゼロコピー `O_DIRECT` DMA** で GPU 可視メモリへ直接読み込み、実機コールドリード **`約 2,365 MiB/s`（`約 2.31 GiB/s`）** を引き出します。
-* ワークスペース圧縮（合計 **`4,242 MiB` = `4,448,124,928 B`**）により確保した **4面 MoE ストリーミングリング（`moe_rings: 4`、`4+4` 均等先行プリフェッチ）** と **3面 MoE `INT8` 展開バンク（`864 MiB × 3`）** を組み合わせ、定常ステップの露出 SSD 待ちを最小化しています。
+* ワークスペース圧縮（合計 **`4,242 MiB` = `4,448,124,928 B`**）により確保した **4面 MoE ストリーミングリング（`moe_rings: 4`、`4+4` 均等先行プリフェッチ）** と **3面 MoE `INT8` 展開バンク（`864 MiB × 3`）** を組み合わせ、定常ステップの露出 SSD 待ちを最小化しています。さらに `> 15,360` トークンの長尺生成時は、追加の `VkDeviceMemory` 確保を一切行わずに既存の複数 UMA バッファ（最大 `46,272` トークン）へ 4ストリーム残差をストライピング配置し、MoE ヘッド外ループ（1ヘッドにつき SSD 読込1回・展開1回で全チャンクを処理）により SSD スワップなしで `0.3 ms` 台の露出 I/O 待ちを維持します。
 
 ### 4. RDNA 2 Wave64 専用シェーダ（全9本 `< 32 KiB`）
 すべてのコンピュートシェーダを RDNA 2（`gfx1013`）の **`32 KiB` 命令キャッシュ上限未満** に収めた Wave64 専用コードとして実装しています。
@@ -103,6 +104,7 @@ python3 tools/stage_magi2_runtime.py \
   --tail-ip <TAIL_PS5_IP>
 
 # 6. PS5 × 2台による音声・映像同時生成（既定: --preset balanced / 厳密: --preset exact / 4step確認: --preset turbo）
+#    --seconds 10.0 等の長尺指定（最大 46,272 トークン: 640x352 で約16秒 / 512x288 で約24秒）も単一パスで連続生成可能
 python3 tools/magi2_client_pipeline.py \
   --head-url http://<HEAD_PS5_IP>:8090 \
   --models-dir /path/to/magi2-models \
@@ -135,4 +137,5 @@ python3 tools/magi2_client_pipeline.py \
 * **Performance (`640×352` · `5.0s` · `12.5 fps` · `15,273 tokens` · 44.1 kHz Stereo Audio)**:
   * **Default `--preset balanced` (6 steps, 100% Exact Full-Attention & Full `Top-8` MoE)**: **`6m 58.0s`** (`418.05s` Dual-PS5 denoising, **`1.742s / layer`** average, **`1.728–1.745s / layer`** on Steps 1–5 & **`1.758–1.760s / layer`** landing; **`~7m 05.0s`** cached end-to-end with `~6.9s` pre-warmed host VAE decode & MP4 mux).
   * **Strict `--preset exact` (6 steps, 32-elem FP32-flush `BM=64×BN=128` GEMM, verified bit-identical `max_abs = 0.0` on 1-step 40L including live zero-restart revert after `balanced`)**: **`2.002–2.074s / layer`** on `Q8_0` landing steps (`< 1.96s / layer` on `q4_hybrid` steps).
+  * **Single-Pass Continuous Long-Video Mode (`15,361..46,272 tokens`, zero SSD swap, zero runtime `VkDeviceMemory` reallocation)**: Clips `<= 15,360` tokens stay on the untouched `6m 58.0s` fast path; longer requests automatically stripe 4-stream BF16 residuals across already-allocated boot UMA banks in `Tc = 7,680`-row chunks with Head-Outer single-read/single-unpack MoE streaming (**`10.0s` continuous `640×352 @ 12.5 fps` = `28,782` tokens in `21m 13.4s` / `1,273.42s`, `0.31–0.32 ms` exposed NVMe wait across 40 layers**; supports up to **`~16.0s` at `640×352`** and **`~24.6s` at `512×288`** with zero-restart switching between short and long clips).
 * **Key Design**: Full-40L 50/50 `SP + TP` sharding (`20.56 TFLOPS FP32` / `41.12 TFLOPS FP16` combined), persistent full-duplex RPC threads for zero-restart continuous clip generation, Onion WB `HOST_CACHED` separated RX/AG wire buffers over unidirectional 2-socket TCP with 6-chunk zero-starvation `Tr1 RS`, 2-chunk async `RS_Sum`, 4-stage `25%→50%→75%→100%` `Tr2 AG` (`75% Split-KV`), 8-core `CpuParallelTeam` bucketing, modality-aware Quad-Block `UFP8-E5M3` `FWHT-32 NF3 (13.0 B/blk) -> NF4 (17.0 B/blk)` video wire sync with 100% `Q8_0 (36.0 B/blk)` audio/text preservation, `4+4` balanced 4-ring NVMe streaming + 3-bank MoE unpack arena (`4,242 MiB` workspace), `BM=64 × BN=128` (`4×8` register-blocked, `2.67 FMA/LDS`) `GROUP_Y=4` GL2 band-swizzled GEMM (`53.5–53.7%` peak Trunk utilization), conflict-free 4-WG/WGP unrolled `Q@K^T` & `P@V` `v_pk_fma_f16` FlashAttention (`31,524 B`, `8.01 TFLOPS/PS5`), execution-isolated per-sub-category Vulkan GPU timestamp profiling, and bounded `128 MiB` HTTP/RPC `413` protection.

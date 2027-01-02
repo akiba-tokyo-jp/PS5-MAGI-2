@@ -1074,6 +1074,7 @@ inline bool serve_tail_rpc_connection(
                          T, V, cached_ctx, streams_ptr) &&
                      tail_engine.run_owned_layers_ptr(cached_ctx, streams_ptr);
                 tail_engine.set_tp_comm(TpCommChannel{});
+                if (!ok) srv_ex.abort_staged();
                 (void)srv_ex.wait_async();
             }
             const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1232,6 +1233,7 @@ inline bool serve_tail_rpc_connection(
                         if (out_steps_done) out_steps_done->store(step + 1u);
                     }
                     tail_engine.set_tp_comm(TpCommChannel{});
+                    if (!ok) srv_ex.abort_staged();
                     (void)srv_ex.wait_async();
                 }
             }
