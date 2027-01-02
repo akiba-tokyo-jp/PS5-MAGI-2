@@ -873,10 +873,13 @@ void handle_http_client(
                         ? (step < rtf.spark_early_steps)
                         : (rtf.legacy_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u));
                     ctx.force_q8_wire_step  = (lh.steps >= 2u && (step + 1u == lh.steps));
-                    ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
+                    ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps && !ctx.force_q8_wire_step);
                     ctx.q8_landing_tail     = rtf.q8_landing_tail;
                     ctx.use_fast_gemm       = rtf.use_fast_gemm;
                     ctx.profile_kernels     = rtf.profile_kernels;
+                    ctx.compact_q4_scale    = rtf.compact_q4_scale;
+                    ctx.use_nf3_wire_step   = (rtf.nf3_early_steps > 0u && step < rtf.nf3_early_steps && !ctx.force_q8_wire_step);
+                    ctx.nf3_partial_landing = (ctx.force_q8_wire_step && rtf.nf3_early_steps >= lh.steps);
                     if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
                         rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
                         ctx.use_moe_prune_step = true;

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 High-Occupancy v17 GQA-8 FP16 FlashAttention Shader (local_size_x = 256 = 4 Wave64 waves, 4 WGs/WGP = 16 Wave64/WGP):
+// PS5 gfx1013 Wave64 High-Occupancy v18 GQA-8 FP16 FlashAttention Shader (local_size_x = 256 = 4 Wave64 waves, 4 WGs/WGP = 16 Wave64/WGP):
 //   Pass 0: Wave64 zero-barrier / zero-LDS Modality QK-RMSNorm + Exact Upstream FourierRoPE -> 128-bit uvec4 FP16 q_seq/k_seq/v_seq
-//   Pass 1: BM_Q=64 x BN_KV=32 Zero-Bank-Conflict GQA Shared-KV FP16 FlashAttention (31.75 KiB LDS <= 32 KiB & 108 VGPRs <= 128 -> 4 WGs/WGP on 128 KiB WGP LDS!)
+//   Pass 1: BM_Q=64 x BN_KV=32 Zero-Bank-Conflict GQA Shared-KV FP16 FlashAttention (31,544 B LDS <= 32 KiB & 108 VGPRs <= 128 -> 4 WGs/WGP on 128 KiB WGP LDS!)
 //           + Conflict-Free s_kv (0 bank conflicts in BOTH Q@K^T & P@V) + Conflict-Free Transposed f16vec4 s_p4 (-50% P@V weight LDS reads)
-//           + 100% Constant-Unrolled cnt==32 Q@K^T (496 v_pk_fmac_f16) & P@V (528 v_pk_fma_f16) Fast Paths.
+//           + 0-Cycle OpBitcast unpackFloat2x16 + 100% Constant-Unrolled Q@K^T & P@V Fast Paths.
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -307,11 +307,12 @@ void main() {
                         const uint k1b = j1 * 33u + (j1 >> 2u) + u4_p;
                         const f16vec4 v0a = s_kv[k0b], v0b = s_kv[k0b + 1u];
                         const f16vec4 v1a = s_kv[k1b], v1b = s_kv[k1b + 1u];
-                        for (uint r = 0u; r < 4u; ++r) {
-                            const f16vec4 w4 = s_p4[jp * 32u + q_grp * 2u + (r >> 1u)];
-                            const f16vec2 wr = ((r & 1u) == 0u) ? w4.xy : w4.zw;
-                            pv[r * 2u + 0u] = fma(f16vec4(wr.x), v0a, fma(f16vec4(wr.y), v1a, pv[r * 2u + 0u]));
-                            pv[r * 2u + 1u] = fma(f16vec4(wr.x), v0b, fma(f16vec4(wr.y), v1b, pv[r * 2u + 1u]));
+                        for (uint r2 = 0u; r2 < 2u; ++r2) {
+                            const f16vec4 w4 = s_p4[jp * 32u + q_grp * 2u + r2];
+                            pv[r2 * 4u + 0u] = fma(f16vec4(w4.x), v0a, fma(f16vec4(w4.y), v1a, pv[r2 * 4u + 0u]));
+                            pv[r2 * 4u + 1u] = fma(f16vec4(w4.x), v0b, fma(f16vec4(w4.y), v1b, pv[r2 * 4u + 1u]));
+                            pv[r2 * 4u + 2u] = fma(f16vec4(w4.z), v0a, fma(f16vec4(w4.w), v1a, pv[r2 * 4u + 2u]));
+                            pv[r2 * 4u + 3u] = fma(f16vec4(w4.z), v0b, fma(f16vec4(w4.w), v1b, pv[r2 * 4u + 3u]));
                         }
                     }
                     for (uint i = 0u; i < 8u; ++i) acc[i] += vec4(pv[i]) * ws[i >> 1u];

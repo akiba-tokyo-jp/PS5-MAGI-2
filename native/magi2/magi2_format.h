@@ -217,16 +217,21 @@ namespace magi2 {
 //   bits 14..17 : fast_edge_steps   (0 = off; N = allow edge layers 0,1,38,39 to use q4_hybrid Video wire on steps [0 .. N-1])
 //   bits 18..22 : q8_landing_cfg    (0 = default 10 tail layers; 1 + M = upgrade M tail layers [0..16] on final step)
 //   bit 23      : use_fast_gemm     (1 = dispatch high-occupancy BM=64 + 256-elem v_pk_fma_f16 kPipeV3GemmFast)
+//   bit 24      : profile_kernels   (1 = enable per-dispatch Vulkan GPU timestamp breakdown in /health)
+//   bit 25      : compact_q4_scale  (1 = group 4x32 Video FWHT-NF4 blocks with UFP8-E5M3x4 scale = 17.0 B/blk, -15% 1GbE LAN wire traffic)
+//   bits 26..29 : nf3_early_steps   (0 = off; N = use 13.0 B/blk Quad-UFP8 FWHT-32 NF3 Video wire on early steps [0 .. N-1])
 struct LoopRuntimeTradeoffFlags {
     bool     has_first_frame   = false;
     bool     legacy_spark      = false;
     bool     use_fast_gemm     = false;
     bool     profile_kernels   = false;
+    bool     compact_q4_scale  = false;
     uint32_t spark_early_steps = 0u;
     uint32_t video_early_steps = 0u;
     uint32_t video_early_topk  = 0u;
     uint32_t fast_edge_steps   = 0u;
     uint32_t q8_landing_tail   = 10u;
+    uint32_t nf3_early_steps   = 0u;
 
     static LoopRuntimeTradeoffFlags decode(uint32_t raw) noexcept {
         LoopRuntimeTradeoffFlags f{};
@@ -240,6 +245,8 @@ struct LoopRuntimeTradeoffFlags {
         f.q8_landing_tail   = (q8_cfg > 0u) ? ((q8_cfg - 1u <= 16u) ? (q8_cfg - 1u) : 16u) : 10u;
         f.use_fast_gemm     = ((raw >> 23u) & 1u) != 0u;
         f.profile_kernels   = ((raw >> 24u) & 1u) != 0u;
+        f.compact_q4_scale  = ((raw >> 25u) & 1u) != 0u;
+        f.nf3_early_steps   = (raw >> 26u) & 0xFu;
         return f;
     }
 };

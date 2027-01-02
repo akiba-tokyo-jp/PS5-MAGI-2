@@ -46,6 +46,9 @@ struct ForwardContext {
     bool                       fast_edge_wire_step = false;
     bool                       use_fast_gemm = false;
     bool                       profile_kernels = false;
+    bool                       compact_q4_scale = false;
+    bool                       use_nf3_wire_step = false;
+    bool                       nf3_partial_landing = false;
     std::uint32_t              moe_video_topk = 0u;
     std::uint32_t              q8_landing_tail = 10u;
     std::uint64_t              cache_sig = 0ull;
@@ -280,7 +283,7 @@ public:
             const std::size_t head_ring_bytes = std::max(
                 aligned_stripe_hb,
                 moe_stripe_store_.is_open() ? moe_stripe_store_.required_head_buffer_bytes() : aligned_stripe_hb);
-            gpu_moe_ring_lead_[0] = gpu_moe_ring_lead_[1] = gpu_moe_ring_lead_[2] = gpu_moe_ring_lead_[3] = 0u;
+        gpu_moe_ring_lead_[0] = gpu_moe_ring_lead_[1] = gpu_moe_ring_lead_[2] = gpu_moe_ring_lead_[3] = gpu_moe_ring_lead_[4] = 0u;
             if (!vk_ctx_.alloc_uma_buffer(head_ring_bytes, gpu_moe_ring_[0]) ||
                 !vk_ctx_.alloc_uma_buffer(head_ring_bytes, gpu_moe_ring_[1]) ||
                 !vk_ctx_.alloc_uma_buffer(head_ring_bytes, gpu_moe_ring_[2])) {
@@ -290,7 +293,8 @@ public:
             if (hdr_.moe_num_heads >= 4u && vk_ctx_.alloc_uma_buffer(head_ring_bytes, gpu_moe_ring_[3])) {
                 n_moe_rings_ = 4u;
             }
-            ring_budget = gpu_moe_ring_[0].size + gpu_moe_ring_[1].size + gpu_moe_ring_[2].size + gpu_moe_ring_[3].size;
+            ring_budget = gpu_moe_ring_[0].size + gpu_moe_ring_[1].size + gpu_moe_ring_[2].size +
+                          gpu_moe_ring_[3].size + gpu_moe_ring_[4].size;
 
             const std::uint32_t owned_count = (hdr_.layer_end_inclusive >= hdr_.layer_start)
                                                   ? (hdr_.layer_end_inclusive - hdr_.layer_start + 1u)
@@ -320,20 +324,19 @@ public:
             // Pre-allocate full 15,360-token (640x352 5s @ 12.5fps) GPU workspace upfront on 482B runtime load
             // so runtime /warmup and /denoise_loop requests NEVER reallocate or fragment PS5 RADV VkDeviceMemory!
             if (hdr_.num_layers_total >= 20u && can_use_gpu_layers()) {
-                if (!ensure_gpu_workspace(15360u)) {
-                    if (n_moe_rings_ == 4u) {
-                        vk_ctx_.free_uma_buffer(gpu_moe_ring_[3]);
-                        n_moe_rings_ = 3u;
-                        ring_budget  = gpu_moe_ring_[0].size + gpu_moe_ring_[1].size + gpu_moe_ring_[2].size;
-                    }
-                    if (!ensure_gpu_workspace(15360u)) {
-                        return false;
-                    }
+                while (!ensure_gpu_workspace(15360u) && n_moe_rings_ > 3u) {
+                    --n_moe_rings_;
+                    vk_ctx_.free_uma_buffer(gpu_moe_ring_[n_moe_rings_]);
+                    ring_budget = gpu_moe_ring_[0].size + gpu_moe_ring_[1].size + gpu_moe_ring_[2].size +
+                                  gpu_moe_ring_[3].size + gpu_moe_ring_[4].size;
+                }
+                if (ws_cap_tokens_ < 15360u && !ensure_gpu_workspace(15360u)) {
+                    return false;
                 }
             }
             const std::uint64_t pre_ws_bytes =
                 ws_streams_buf_.size + ws_branch_buf_.size + ws_scratch_a_buf_.size +
-                ws_scratch_bcd_buf_.size + ws_moe_buf_.size + ws_v3_buf_.size +
+                ws_scratch_c_buf_.size + ws_scratch_bcd_buf_.size + ws_moe_buf_.size + ws_v3_buf_.size +
                 ws_moe_unpack_buf_[0].size + ws_moe_unpack_buf_[1].size +
                 ws_moe_unpack_buf_[2].size + ws_moe_unpack_buf_[3].size +
                 ws_tp_wire_buf_.size + gpu_moe_luts_.size;
@@ -389,7 +392,7 @@ public:
 #if defined(MAGI2_ENABLE_VULKAN) && MAGI2_ENABLE_VULKAN
         const std::uint64_t gpu_ws_total =
             ws_streams_buf_.size + ws_branch_buf_.size + ws_scratch_a_buf_.size +
-            ws_scratch_bcd_buf_.size + ws_moe_buf_.size + ws_v3_buf_.size +
+            ws_scratch_c_buf_.size + ws_scratch_bcd_buf_.size + ws_moe_buf_.size + ws_v3_buf_.size +
             ws_moe_unpack_buf_[0].size + ws_moe_unpack_buf_[1].size +
             ws_moe_unpack_buf_[2].size + ws_moe_unpack_buf_[3].size +
             ws_tp_wire_buf_.size + ws_host_rb_buf_.size + gpu_moe_luts_.size;
@@ -1045,6 +1048,7 @@ private:
             vk_ctx_.free_uma_buffer(ws_streams_buf_);
             vk_ctx_.free_uma_buffer(ws_branch_buf_);
             vk_ctx_.free_uma_buffer(ws_scratch_a_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_c_buf_);
             vk_ctx_.free_uma_buffer(ws_scratch_bcd_buf_);
             vk_ctx_.free_uma_buffer(ws_moe_buf_);
             vk_ctx_.free_uma_buffer(ws_v3_buf_);
@@ -1059,6 +1063,7 @@ private:
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[1]);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[2]);
             vk_ctx_.free_uma_buffer(gpu_moe_ring_[3]);
+            vk_ctx_.free_uma_buffer(gpu_moe_ring_[4]);
             for (auto & cb : gpu_moe_cache_banks_) {
                 vk_ctx_.free_uma_buffer(cb);
             }
@@ -1267,7 +1272,7 @@ private:
                                           tp_comm_.wire_dtype == MAGI2_DTYPE_F32;
         if (T_req <= ws_cap_tokens_ && (!ws_half_moe_interm_ || !need_full_moe_interm) &&
             ws_streams_buf_.mapped && ws_branch_buf_.mapped &&
-            ws_scratch_a_buf_.mapped && ws_scratch_bcd_buf_.mapped && ws_moe_buf_.mapped &&
+            ws_scratch_a_buf_.mapped && ws_scratch_c_buf_.mapped && ws_scratch_bcd_buf_.mapped && ws_moe_buf_.mapped &&
             (!v3 || (ws_v3_buf_.mapped && ws_host_rb_buf_.mapped &&
                      ws_moe_unpack_buf_[0].mapped && ws_moe_unpack_buf_[1].mapped &&
                      (n_moe_banks_ < 3u || ws_moe_unpack_buf_[2].mapped) &&
@@ -1296,21 +1301,16 @@ private:
         const std::size_t sz_streams = align256(T * W * str_eb);
         const std::size_t sz_br_slice = align256(T * C * eb);
 
-        const std::size_t cap_b = align256(T * std::max(Qsz, mid) * eb);
-        const std::size_t cap_c = align256(T * C * eb);
-        const std::size_t cap_d = std::max(
-            2u * align256(T * KVsz * eb) + align256(T * static_cast<std::size_t>(hdr_.num_heads_q) * 4u),
-            align256(T * C * eb));
+        const std::size_t cap_b    = align256(T * std::max(Qsz, mid) * eb);
+        const std::size_t cap_c    = align256(T * C * eb);
+        const std::size_t cap_kv_g = 2u * align256(T * KVsz * eb) +
+                                     align256(T * static_cast<std::size_t>(hdr_.num_heads_q) * 4u);
+        const std::size_t cap_d    = std::max(cap_kv_g, align256(T * C * eb));
 
         const std::size_t max_tiles = (T * K) / 32u + E + 16u;
         const std::size_t cap_idx   = align256(E * 4u) + align256((max_tiles * 4u + T * K) * 4u);
         const std::size_t cap_slots = align256(T * K * 4u);
         const std::size_t cap_probs = align256(T * K * 4u);
-
-        std::size_t off_bcd = 0;
-        const std::size_t o_sb = off_bcd; off_bcd += cap_b;
-        const std::size_t o_sc = off_bcd; off_bcd += cap_c;
-        const std::size_t o_sd = off_bcd; off_bcd += cap_d;
 
         const std::size_t max_rot_cols = std::max({C, F, Qsz, mid, f_shr, f_mod, static_cast<std::size_t>(hdr_.text_in_channels)});
         const std::size_t cap_rotx = align256(T * max_rot_cols * 2u);
@@ -1324,13 +1324,14 @@ private:
         const std::size_t o_mgu_sc = off_moe_upk; off_moe_upk += cap_mgu_sc;
         const std::size_t o_mdn_sc = off_moe_upk; off_moe_upk += cap_mdn_sc;
 
-        if (sz_streams > MAGI2_MAX_BANK_BYTES || off_bcd > MAGI2_MAX_BANK_BYTES) {
+        if (sz_streams > MAGI2_MAX_BANK_BYTES || cap_c > MAGI2_MAX_BANK_BYTES || (cap_b + cap_d) > MAGI2_MAX_BANK_BYTES) {
             return false;
         }
         auto free_ws_only = [&]() noexcept {
             vk_ctx_.free_uma_buffer(ws_streams_buf_);
             vk_ctx_.free_uma_buffer(ws_branch_buf_);
             vk_ctx_.free_uma_buffer(ws_scratch_a_buf_);
+            vk_ctx_.free_uma_buffer(ws_scratch_c_buf_);
             vk_ctx_.free_uma_buffer(ws_scratch_bcd_buf_);
             vk_ctx_.free_uma_buffer(ws_moe_buf_);
             vk_ctx_.free_uma_buffer(ws_v3_buf_);
@@ -1373,9 +1374,13 @@ private:
             const std::size_t slot_cols[kTrkSlotCnt] = {
                 0u, C, C, C, f_shr, f_mod, mid, C, Qsz, std::max<std::size_t>(C, d_head),
             };
+            const std::size_t aux_elems_exact = std::max<std::size_t>(
+                static_cast<std::size_t>(MAGI2_NUM_MODALITIES) * hdr_.num_heads_q * C,
+                tot_exp * d_head);
             for (std::uint32_t s = 1u; s < kTrkSlotCnt; ++s) {
+                const std::size_t s_elems = (s == kTrkAux) ? aux_elems_exact : (slot_rows[s] * slot_cols[s]);
                 slot_i8_off[s] = trk_i8_sum;
-                slot_i8_len[s] = align256(std::max<std::size_t>(256u, slot_rows[s] * slot_cols[s]));
+                slot_i8_len[s] = align256(std::max<std::size_t>(256u, s_elems));
                 trk_i8_sum += slot_i8_len[s];
                 slot_sc_off[s] = trk_sc_sum;
                 slot_sc_len[s] = align256(std::max<std::size_t>(256u, slot_rows[s] * 4u));
@@ -1384,17 +1389,32 @@ private:
         }
 
         std::size_t o_interm = 0u, cap_interm = 0u;
+        std::size_t o_sb = 0u, o_sd = 0u;
         std::size_t o_idx[5]{}, o_slots[5]{}, o_probs[5]{};
+        bool        aliased_attn_b2  = false;
+        bool        aliased_dense_b0 = false;
+        bool        aliased_kv_moe   = false;
 
         auto try_alloc_layout = [&](std::uint32_t req_nb) -> bool {
             free_ws_only();
+            aliased_attn_b2  = false;
+            aliased_dense_b0 = false;
+            aliased_kv_moe   = false;
             const bool alias_mb = (req_nb >= 3u);
             const bool alias_4b = (req_nb >= 4u);
             const bool half_interm = alias_mb && !need_full_moe_interm && (H >= 8u) && (T >= 2048u);
             const std::size_t moe_interm_rows = half_interm ? ((T / 2u) + 128u) : T;
+            const std::size_t cap_dense_gu = align256(T * F * eb);
+            const std::size_t cap_attn_out = align256(T * Qsz * eb) +
+                                             align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(hdr_.num_heads_q) * 130u * 4u);
+            const std::size_t off_b2_base = cap_rotx +
+                                            slot_i8_len[kTrkAttnQkv] + slot_sc_len[kTrkAttnQkv] +
+                                            slot_i8_len[kTrkAttnPrj] + slot_sc_len[kTrkAttnPrj];
+            const bool can_alias_dense_b0 = v3 && alias_mb && (cap_dense_gu <= off_moe_upk);
+            const bool can_alias_attn_b2  = v3 && alias_mb && ((off_b2_base + cap_attn_out) <= off_moe_upk);
             const std::size_t cur_cap_a = std::max({
                 align256(T * QKVsz * eb),
-                align256(T * F * eb),
+                can_alias_dense_b0 ? static_cast<std::size_t>(256u) : cap_dense_gu,
                 align256(T * mid * eb) + (v3 ? align256(moe_interm_rows * K * d_head * 2u) : align256(T * K * d_head * 4u)),
                 align256(T * mid * eb) + align256(T * f_shr * eb) + align256(T * f_mod * eb),
                 align256(T * f_shr * eb),
@@ -1405,9 +1425,23 @@ private:
             cap_interm = align256(std::max({
                 moe_interm_rows * K * f_exp * eb,
                 T * std::max<std::size_t>(tot_exp, 64u) * 4u,
-                align256(T * Qsz * eb) + align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(hdr_.num_heads_q) * 130u * 4u),
+                can_alias_attn_b2 ? align256(T * Qsz * eb) : cap_attn_out,
                 std::min<std::size_t>(T, 512u) * W * 4u,
             }));
+            const std::size_t gqa_r_pre    = (hdr_.num_heads_kv > 0u) ? (hdr_.num_heads_q / hdr_.num_heads_kv) : 1u;
+            const std::size_t bm_q_pre     = std::max<std::size_t>(1u, 64u / std::max<std::size_t>(1u, gqa_r_pre));
+            const std::size_t max_vblk_pre = (T + 63u) / 64u + 2u;
+            const std::size_t max_qwgs_pre = (std::min<std::size_t>(T, 16384u) + bm_q_pre - 1u) / bm_q_pre + 4u;
+            const std::size_t cap_kcnt_pre = align256(max_vblk_pre * std::max<std::size_t>(1u, hdr_.num_heads_kv) * 64u * 4u);
+            const std::size_t cap_spkt_pre = align256(max_qwgs_pre * std::max<std::size_t>(1u, hdr_.num_heads_kv) * 512u * 4u);
+            const bool can_alias_kv_moe = v3 && alias_mb && can_alias_attn_b2 &&
+                                          ((cap_kv_g + cap_kcnt_pre + cap_spkt_pre) <= cap_interm) &&
+                                          (align256(T * C * eb) <= cur_cap_a);
+            std::size_t off_bcd = 0u;
+            o_sb = off_bcd; off_bcd += cap_b;
+            o_sd = off_bcd;
+            if (!can_alias_kv_moe) off_bcd += cap_d;
+
             std::size_t off_moe = 0;
             o_interm = off_moe; off_moe += cap_interm;
             for (std::uint32_t ms = 0u; ms < 5u; ++ms) {
@@ -1435,10 +1469,25 @@ private:
             const std::size_t o_dummy   = off_br; off_br += align256(4096u);
             if (off_br > MAGI2_MAX_BANK_BYTES) return false;
 
-            if (!vk_ctx_.alloc_uma_buffer(sz_streams, ws_streams_buf_) ||
-                !vk_ctx_.alloc_uma_buffer(off_br, ws_branch_buf_) ||
-                !vk_ctx_.alloc_uma_buffer(cur_cap_a, ws_scratch_a_buf_) ||
-                !vk_ctx_.alloc_uma_buffer(off_bcd, ws_scratch_bcd_buf_) ||
+            // Optimal DEVICE_LOCAL Garlic GDDR6 bin-packing:
+            // - With 5 MoE rings (~571 MiB left in DEVICE_LOCAL): pack branch (189 MiB) + scratch_a (181 MiB) + scratch_c (180 MiB) = 550 MiB (96.3%)!
+            // - With <= 4 MoE rings (~912 MiB left in DEVICE_LOCAL): pack streams (720 MiB) + branch (189 MiB) = 909 MiB (99.6%)!
+            if (n_moe_rings_ >= 5u) {
+                if (!vk_ctx_.alloc_uma_buffer(off_br, ws_branch_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(cur_cap_a, ws_scratch_a_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(cap_c, ws_scratch_c_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(sz_streams, ws_streams_buf_)) {
+                    return false;
+                }
+            } else {
+                if (!vk_ctx_.alloc_uma_buffer(sz_streams, ws_streams_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(off_br, ws_branch_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(cur_cap_a, ws_scratch_a_buf_) ||
+                    !vk_ctx_.alloc_uma_buffer(cap_c, ws_scratch_c_buf_)) {
+                    return false;
+                }
+            }
+            if (!vk_ctx_.alloc_uma_buffer(off_bcd, ws_scratch_bcd_buf_) ||
                 !vk_ctx_.alloc_uma_buffer(off_moe, ws_moe_buf_)) {
                 return false;
             }
@@ -1473,6 +1522,8 @@ private:
                 const std::size_t o_b2_qkv_sc = off_b2; off_b2 += slot_sc_len[kTrkAttnQkv];
                 const std::size_t o_b2_prj_i8 = off_b2; off_b2 += slot_i8_len[kTrkAttnPrj];
                 const std::size_t o_b2_prj_sc = off_b2; off_b2 += slot_sc_len[kTrkAttnPrj];
+                const std::size_t o_b2_attn   = off_b2;
+                if (can_alias_attn_b2) off_b2 += cap_attn_out;
 
                 std::size_t off_b3 = 0u;
                 std::size_t o_b3_i8[6]{}, o_b3_sc[6]{};
@@ -1502,8 +1553,10 @@ private:
                     o_wsc  = off_v3; off_v3 += cap_wsc;
                     o_rotx = off_v3; off_v3 += cap_rotx;
                 }
-                const std::size_t o_kcnt = off_v3; off_v3 += cap_kcnt;
-                const std::size_t o_spkt = off_v3; off_v3 += cap_spkt;
+                const std::size_t o_kcnt = off_v3;
+                if (!can_alias_kv_moe) off_v3 += cap_kcnt;
+                const std::size_t o_spkt = off_v3;
+                if (!can_alias_kv_moe) off_v3 += cap_spkt;
 
                 // v12 A-1: Place CPU-read router indices/probs + PostAdapter readback in Onion WB HOST_CACHED memory
                 const std::size_t cap_pa_rb = align256(2048u * static_cast<std::size_t>(hdr_.video_in_channels + hdr_.audio_in_channels) * 4u);
@@ -1529,15 +1582,17 @@ private:
                     }
                 }
                 if (cap_wire > 0u) {
-                    if ((2u * cap_wire) > MAGI2_MAX_BANK_BYTES ||
-                        !vk_ctx_.alloc_uma_buffer(2u * cap_wire, ws_tp_wire_buf_, /*prefer_host_cached=*/true)) {
+                    if ((3u * cap_wire) > MAGI2_MAX_BANK_BYTES ||
+                        !vk_ctx_.alloc_uma_buffer(3u * cap_wire, ws_tp_wire_buf_, /*prefer_host_cached=*/true)) {
                         return false;
                     }
-                    ws_wire_tx_ = make_span(ws_tp_wire_buf_, 0u,       cap_wire);
-                    ws_wire_rx_ = make_span(ws_tp_wire_buf_, cap_wire, cap_wire);
+                    ws_wire_tx_    = make_span(ws_tp_wire_buf_, 0u,            cap_wire);
+                    ws_wire_rx_    = make_span(ws_tp_wire_buf_, cap_wire,      cap_wire);
+                    ws_wire_rx_ag_ = make_span(ws_tp_wire_buf_, 2u * cap_wire, cap_wire);
                 } else {
-                    ws_wire_tx_ = make_span(ws_scratch_a_buf_, 0u, 256u);
-                    ws_wire_rx_ = make_span(ws_scratch_a_buf_, 0u, 256u);
+                    ws_wire_tx_    = make_span(ws_scratch_a_buf_, 0u, 256u);
+                    ws_wire_rx_    = make_span(ws_scratch_a_buf_, 0u, 256u);
+                    ws_wire_rx_ag_ = make_span(ws_scratch_a_buf_, 0u, 256u);
                 }
 
                 if (alias_mb) {
@@ -1563,6 +1618,17 @@ private:
                     ws_trk_i8_[kTrkAux]      = make_span(ws_v3_buf_,            o_v3_i8[kTrkAux], slot_i8_len[kTrkAux]);
                     ws_trk_sc_[kTrkAux]      = make_span(ws_v3_buf_,            o_v3_sc[kTrkAux], slot_sc_len[kTrkAux]);
                     ws_rot_x_                = make_span(ws_moe_unpack_buf_[2], 0u,          cap_rotx);
+                    if (can_alias_attn_b2) {
+                        ws_attn_out_    = make_span(ws_moe_unpack_buf_[2], o_b2_attn, cap_attn_out);
+                        aliased_attn_b2 = true;
+                    }
+                    if (can_alias_dense_b0) {
+                        ws_dense_gu_     = make_span(ws_moe_unpack_buf_[0], 0u, cap_dense_gu);
+                        aliased_dense_b0 = true;
+                    }
+                    if (can_alias_kv_moe) {
+                        aliased_kv_moe = true;
+                    }
                 } else {
                     const std::size_t cap_wi8 = std::max(cap_slot0_i8, trk_i8_sum);
                     const std::size_t cap_wsc = std::max(cap_slot0_sc, trk_sc_sum);
@@ -1579,8 +1645,13 @@ private:
                 ws_router_eids_  = make_span(ws_host_rb_buf_, o_reid,  cap_reid);
                 ws_router_probs_ = make_span(ws_host_rb_buf_, o_rprb,  cap_rprb);
                 ws_pa_rb_        = make_span(ws_host_rb_buf_, o_pa_rb, cap_pa_rb);
-                ws_k_cent_       = make_span(ws_v3_buf_,      o_kcnt,  cap_kcnt);
-                ws_spark_tbl_    = make_span(ws_v3_buf_,      o_spkt,  cap_spkt);
+                if (can_alias_kv_moe) {
+                    ws_k_cent_    = make_span(ws_moe_buf_, o_interm + cap_kv_g,            cap_kcnt);
+                    ws_spark_tbl_ = make_span(ws_moe_buf_, o_interm + cap_kv_g + cap_kcnt, cap_spkt);
+                } else {
+                    ws_k_cent_    = make_span(ws_v3_buf_,  o_kcnt, cap_kcnt);
+                    ws_spark_tbl_ = make_span(ws_v3_buf_,  o_spkt, cap_spkt);
+                }
                 n_moe_banks_     = nb;
                 for (std::uint32_t ub = 0u; ub < 4u; ++ub) {
                     const UmaBuffer & bbuf = ws_moe_unpack_buf_[ub < nb ? ub : (ub & 1u)];
@@ -1596,7 +1667,7 @@ private:
             ws_branch_out_ = make_span(ws_branch_buf_,  o_br_out, T * C * eb);
             ws_branch_in_  = alias_mb ? ws_branch_out_
                                       : make_span(ws_branch_buf_, o_br_in, T * C * eb);
-            ws_x_norm_     = alias_mb ? make_span(ws_scratch_bcd_buf_, o_sc, T * C * eb)
+            ws_x_norm_     = alias_mb ? make_span(ws_scratch_c_buf_, 0u, T * C * eb)
                                       : make_span(ws_branch_buf_, o_xnorm, T * C * eb);
             ws_h_post_     = make_span(ws_branch_buf_,  o_hpost,   T * 16u);
             ws_h_res_      = make_span(ws_branch_buf_,  o_hres,    T * 64u);
@@ -1612,12 +1683,12 @@ private:
         // while overlapping 3 heads in Tr1 AG and ALL 4 heads in Tr2 RS!), with 2-Bank fallback
         const bool can_alias_mb = v3 && is_tp2() && (H >= 4u) && (off_moe_upk <= MAGI2_MAX_BANK_BYTES);
         bool layout_ok = can_alias_mb && try_alloc_layout(3u);
-        if (!layout_ok && can_alias_mb && n_moe_rings_ == 4u) {
+        while (!layout_ok && can_alias_mb && n_moe_rings_ > 3u) {
             moe_prefetcher_.stop();
             prefetched_moe_entry_layer_ = UINT32_MAX;
             for (auto & s : prefetched_moe_entry_seq_) s = 0u;
-            vk_ctx_.free_uma_buffer(gpu_moe_ring_[3]);
-            n_moe_rings_ = 3u;
+            --n_moe_rings_;
+            vk_ctx_.free_uma_buffer(gpu_moe_ring_[n_moe_rings_]);
             layout_ok = try_alloc_layout(3u);
         }
         if (!layout_ok && !try_alloc_layout(2u)) {
@@ -1627,9 +1698,13 @@ private:
 
         ws_scratch_a_  = make_span(ws_scratch_a_buf_,   0u,       ws_scratch_a_buf_.size);
         ws_scratch_b_  = make_span(ws_scratch_bcd_buf_, o_sb,     cap_b);
-        ws_scratch_c_  = make_span(ws_scratch_bcd_buf_, o_sc,     cap_c);
-        ws_scratch_d_  = make_span(ws_scratch_bcd_buf_, o_sd,     cap_d);
+        ws_scratch_c_  = make_span(ws_scratch_c_buf_,   0u,       cap_c);
         ws_moe_interm_ = make_span(ws_moe_buf_,         o_interm, cap_interm);
+        ws_scratch_d_  = aliased_kv_moe ? make_span(ws_moe_buf_, o_interm, cap_kv_g)
+                                        : make_span(ws_scratch_bcd_buf_, o_sd, cap_d);
+        ws_mod_out_    = aliased_kv_moe ? ws_branch_out_ : ws_scratch_d_;
+        if (!aliased_attn_b2)  ws_attn_out_ = ws_moe_interm_;
+        if (!aliased_dense_b0) ws_dense_gu_ = ws_scratch_a_;
         for (std::uint32_t ms = 0u; ms < 5u; ++ms) {
             ws_moe_idx_2_[ms]   = make_span(ws_moe_buf_, o_idx[ms],   cap_idx);
             ws_moe_slots_2_[ms] = make_span(ws_moe_buf_, o_slots[ms], cap_slots);
@@ -2218,7 +2293,8 @@ private:
         pc.rms_eps      = 1.0e-6f;
         pc.sinkhorn_eps = 1.0e-12f;
         pc.has_weight   = (weight != nullptr) ? 1u : 0u;
-        pc.bf16_round   = bf16_flags | (((mode == 0u || mode == 1u) && streams_v3_bf16()) ? 8u : 0u);
+        pc.bf16_round   = bf16_flags | (((mode == 0u || mode == 1u) && streams_v3_bf16()) ? 8u : 0u) |
+                          ((active_fast_gemm_ && ((dim & 7u) == 0u)) ? 32u : 0u);
         return vk_ctx_.record_dispatch(kPipeMhc, spans, 7u, &pc, sizeof(pc), r_cnt, 1u, 1u, barrier_before);
     }
 
@@ -2429,11 +2505,18 @@ private:
         if (tp_comm_.wire_dtype == MAGI2_DTYPE_Q4_0) return true;
         if (tp_comm_.wire_dtype != MAGI2_DTYPE_Q4_HYBRID) return false;
         if (ctx.force_q8_wire_step && !ctx.fast_edge_wire_step) {
-            // B-4 / v13: Final landing step upgrades first 2 + final `q8_landing_tail` layers Video wire to Q8_0
-            // (Audio & Text blocks are ALREADY 100% Exact Q8_0 across ALL 40 layers of ALL steps via Modality-Aware Hybrid Wire!)
-            if (hdr_.num_layers_total < 16u || !is_moe) return false;
-            const std::uint32_t tail_q8 = std::max<std::uint32_t>(2u, ctx.q8_landing_tail);
-            if (layer_idx < 2u || (layer_idx + tail_q8 >= hdr_.num_layers_total)) return false;
+            // B-4 / v13 / v18: Final landing step upgrades edge layers Video wire to Q8_0:
+            //   - q8_landing_tail >= 2 (exact=10): first 2 + final `q8_landing_tail` layers use Q8_0
+            //   - q8_landing_tail == 1 (balanced=1): Layer 0 + Layer 39 use Q8_0 (Audio & Text are ALWAYS 100% Q8_0!)
+            if (hdr_.num_layers_total < 16u) return false;
+            if (ctx.q8_landing_tail < 2u) {
+                if (layer_idx < ctx.q8_landing_tail || (layer_idx + ctx.q8_landing_tail >= hdr_.num_layers_total)) {
+                    return false;
+                }
+                return true;
+            }
+            if (!is_moe) return false;
+            if (layer_idx < 2u || (layer_idx + ctx.q8_landing_tail >= hdr_.num_layers_total)) return false;
             return true;
         }
         if (ctx.fast_edge_wire_step) {
@@ -2983,8 +3066,22 @@ private:
         }
     }
 
+    std::uint32_t wire_q_flag(bool is_q4, std::uint32_t C) const noexcept {
+        if (!is_q4) return 0u;
+        if (active_nf3_wire_ && ((C & 127u) == 0u)) return 3u;
+        return (active_compact_q4_ && ((C & 127u) == 0u)) ? 2u : 1u;
+    }
+
+    static constexpr std::uint32_t wire_u32_count(std::uint32_t blk_total, std::uint32_t q4_blks, std::uint32_t q_flag) noexcept {
+        const std::uint32_t q4_u32 =
+            (q_flag == 3u) ? ((q4_blks >> 2u) * 13u) :
+            (q_flag == 2u) ? ((q4_blks >> 2u) * 17u) : (q4_blks * 5u);
+        return q4_u32 + (blk_total - q4_blks) * 9u;
+    }
+
     struct V10PeerWireSplit {
         bool          enabled     = false;
+        std::uint32_t q_flag      = 0u;
         std::uint32_t T_p0        = 0u;
         std::uint32_t T_p1        = 0u;
         std::uint32_t blk_p0      = 0u;
@@ -3011,7 +3108,7 @@ private:
         std::uint32_t peer0_rows         = 0u;
         std::uint32_t io_prefetched_layer = UINT32_MAX;
         std::uint32_t entry_io_mask       = 0u;
-        std::uint64_t entry_io_seq[4]{};
+        std::uint64_t entry_io_seq[5]{};
     };
 
     V10PeerWireSplit compute_v10_peer_wire_split(
@@ -3029,14 +3126,15 @@ private:
         const std::uint32_t T_peer = rank0 ? T_1 : T_0;
 
         V10PeerWireSplit sp{};
+        sp.q_flag  = wire_q_flag(is_q4, C);
         sp.blk_own = (T_own * C) >> 5u;
         const std::uint32_t blk_peer = (T_peer * C) >> 5u;
         const std::uint32_t vid_own  = (r_own  < vid_rows) ? std::min(T_own,  vid_rows - r_own)  : 0u;
         const std::uint32_t vid_peer = (r_peer < vid_rows) ? std::min(T_peer, vid_rows - r_peer) : 0u;
         sp.q4_blks_own = is_q4 ? ((vid_own  * C) >> 5u) : 0u;
         const std::uint32_t q4_blks_peer = is_q4 ? ((vid_peer * C) >> 5u) : 0u;
-        sp.pkt_own  = static_cast<std::size_t>(sp.q4_blks_own) * 20u + static_cast<std::size_t>(sp.blk_own - sp.q4_blks_own) * 36u;
-        sp.pkt_peer = static_cast<std::size_t>(q4_blks_peer)   * 20u + static_cast<std::size_t>(blk_peer   - q4_blks_peer)   * 36u;
+        sp.pkt_own  = static_cast<std::size_t>(wire_u32_count(sp.blk_own, sp.q4_blks_own, sp.q_flag)) * 4u;
+        sp.pkt_peer = static_cast<std::size_t>(wire_u32_count(blk_peer,   q4_blks_peer,   sp.q_flag)) * 4u;
 
         // Symmetric 50/50 peer wire chunk split on both TP0 and TP1 (v11 runs full 50% Split-KV immediately on TP1 too!)
         const std::uint32_t T_p0_cand = ((T_peer / 2u) + 63u) & ~63u;
@@ -3049,7 +3147,7 @@ private:
             sp.blk_p1     = blk_peer - sp.blk_p0;
             sp.q4_blks_p0 = std::min(q4_blks_peer, sp.blk_p0);
             sp.q4_blks_p1 = q4_blks_peer - sp.q4_blks_p0;
-            sp.wire_u32_0 = sp.q4_blks_p0 * 5u + (sp.blk_p0 - sp.q4_blks_p0) * 9u;
+            sp.wire_u32_0 = wire_u32_count(sp.blk_p0, sp.q4_blks_p0, sp.q_flag);
             sp.wire_b0    = static_cast<std::size_t>(sp.wire_u32_0) * 4u;
         } else {
             sp.enabled    = false;
@@ -3065,18 +3163,18 @@ private:
         return sp;
     }
 
-    // v12 A-2 / v16 Proposal 4: Multi-Chunk Streaming Pre-Send RS Descriptor (4-chunk or 5-chunk 16.7%x3 + 25%x2 zero-NIC-stall!)
+    // v12 A-2 / v18: Multi-Chunk Streaming Pre-Send RS Descriptor (4-chunk, 5-chunk, or 6-chunk 12.5%+18.75%x2+16.7%x3 zero-NIC-starvation!)
     struct V12PeerWireSplit4 {
         bool          enabled   = false;
         std::uint32_t n_chunks  = 4u;
         std::uint32_t p0_chunks = 2u;
-        std::uint32_t T_c[5]{};
-        std::uint32_t r_off[5]{};
-        std::uint32_t blk_c[5]{};
-        std::uint32_t br_u32_off[5]{};
-        std::uint32_t wire_u32_off[5]{};
-        std::uint32_t q4_c[5]{};
-        std::size_t   cum_bytes[5]{};
+        std::uint32_t T_c[6]{};
+        std::uint32_t r_off[6]{};
+        std::uint32_t blk_c[6]{};
+        std::uint32_t br_u32_off[6]{};
+        std::uint32_t wire_u32_off[6]{};
+        std::uint32_t q4_c[6]{};
+        std::size_t   cum_bytes[6]{};
     };
 
     V12PeerWireSplit4 compute_v12_peer_wire_split4(
@@ -3090,14 +3188,28 @@ private:
         if (!sp.enabled) return s4;
         s4.enabled = true;
         if (split_p0_3way && sp.T_p0 >= 384u) {
-            s4.n_chunks  = 5u;
             s4.p0_chunks = 3u;
-            s4.T_c[0]    = ((sp.T_p0 / 3u) + 63u) & ~63u;
-            const std::uint32_t rem0 = sp.T_p0 - s4.T_c[0];
-            s4.T_c[1]    = ((rem0 / 2u) + 63u) & ~63u;
-            s4.T_c[2]    = rem0 - s4.T_c[1];
-            s4.T_c[3]    = (sp.T_p1 >= 128u) ? (((sp.T_p1 / 2u) + 63u) & ~63u) : sp.T_p1;
-            s4.T_c[4]    = sp.T_p1 - s4.T_c[3];
+            if (slim_first_chunk && sp.T_p1 >= 384u) {
+                // v18: 6-Chunk (12.5% + 18.75% x 2 + 25.0% [75% Split-KV Phase B!] + 12.5% x 2) Zero-Starvation Tr1 RS!
+                // T_c[3] matches sp4_ag.T_c[2] (25%) so p0_merge_chunks == 4u runs Phase B across all 75% of Peer!
+                s4.n_chunks  = 6u;
+                s4.T_c[0]    = ((sp.T_p0 / 4u) + 63u) & ~63u;
+                const std::uint32_t rem0 = sp.T_p0 - s4.T_c[0];
+                s4.T_c[1]    = ((rem0 / 2u) + 63u) & ~63u;
+                s4.T_c[2]    = rem0 - s4.T_c[1];
+                s4.T_c[3]    = ((sp.T_p1 / 2u) + 63u) & ~63u;
+                const std::uint32_t rem1 = sp.T_p1 - s4.T_c[3];
+                s4.T_c[4]    = (rem1 >= 128u) ? (((rem1 / 2u) + 63u) & ~63u) : rem1;
+                s4.T_c[5]    = rem1 - s4.T_c[4];
+            } else {
+                s4.n_chunks  = 5u;
+                s4.T_c[0]    = ((sp.T_p0 / 3u) + 63u) & ~63u;
+                const std::uint32_t rem0 = sp.T_p0 - s4.T_c[0];
+                s4.T_c[1]    = ((rem0 / 2u) + 63u) & ~63u;
+                s4.T_c[2]    = rem0 - s4.T_c[1];
+                s4.T_c[3]    = (sp.T_p1 >= 128u) ? (((sp.T_p1 / 2u) + 63u) & ~63u) : sp.T_p1;
+                s4.T_c[4]    = sp.T_p1 - s4.T_c[3];
+            }
         } else {
             s4.n_chunks  = 4u;
             s4.p0_chunks = 2u;
@@ -3122,7 +3234,7 @@ private:
             s4.q4_c[i]         = std::min(q4_rem, s4.blk_c[i]);
             q4_rem            -= s4.q4_c[i];
             s4.wire_u32_off[i] = wire_u32_acc;
-            wire_u32_acc      += s4.q4_c[i] * 5u + (s4.blk_c[i] - s4.q4_c[i]) * 9u;
+            wire_u32_acc      += wire_u32_count(s4.blk_c[i], s4.q4_c[i], sp.q_flag);
             s4.cum_bytes[i]    = static_cast<std::size_t>(wire_u32_acc) * 4u;
             row_acc           += s4.T_c[i];
             blk_acc           += s4.blk_c[i];
@@ -3165,7 +3277,7 @@ private:
         if (blk_cnt == 0u) return true;
         std::uint32_t gx = 0u, gy = 0u;
         split_wg_2d((blk_cnt + 31u) >> 5u, gx, gy);
-        BufferSpan ag_spans[6] = {ws_wire_rx_, ws_dummy_, br_peer, ws_dummy_, ws_inv_perm_, ws_mod_};
+        BufferSpan ag_spans[6] = {ws_wire_rx_ag_, ws_dummy_, br_peer, ws_dummy_, ws_inv_perm_, ws_mod_};
         PushV3Util apc{};
         apc.op_mode        = 1u;
         apc.rows_or_tokens = blk_cnt;
@@ -3200,12 +3312,12 @@ private:
         FnDuringRsOwn &&      during_rs_own,
         FnOnRsDone &&         on_rs_done,
         FnDuringAgOwn &&      during_ag_own,
-        FnAgPeerSlice &&      on_ag_peer_slice
+        FnAgPeerSlice &&      on_ag_peer_slice,
+        bool                  async_post_ag = false
     ) noexcept {
         const std::uint32_t T_1 = T - T_0;
         const std::uint32_t W   = hdr_.num_streams * C;
         const std::size_t   str_rb = static_cast<std::size_t>(W) * streams_elem_bytes();
-        const std::uint32_t q_flag = is_q4 ? 1u : 0u;
 
         const bool rank0 = (hdr_.tp_rank == 0u);
         const std::uint32_t r_own  = rank0 ? 0u  : T_0;
@@ -3213,6 +3325,7 @@ private:
         const std::uint32_t r_peer = rank0 ? T_0 : 0u;
         const std::uint32_t T_peer = rank0 ? T_1 : T_0;
         const V10PeerWireSplit sp = compute_v10_peer_wire_split(T, T_0, C, vid_rows, is_q4);
+        const std::uint32_t q_flag = sp.q_flag;
 
         const BufferSpan br_own   = sub_span_rows(branch_full, r_own,  T_own,  static_cast<std::size_t>(C) * 2u);
         const BufferSpan br_peer  = sub_span_rows(branch_full, r_peer, T_peer, static_cast<std::size_t>(C) * 2u);
@@ -3241,16 +3354,18 @@ private:
         bool gpu_ok = rss_ok && vk_ctx_.begin_batch() && during_rs_own() && vk_ctx_.submit_and_wait();
         if (!gpu_ok && rss_ok) (void)vk_ctx_.submit_and_wait();
         const auto t_rs1 = std::chrono::steady_clock::now();
+        // v18 ③: Kick off next-layer entry-head NVMe O_DIRECT DMA IMMEDIATELY after during_rs_own()'s GPU fence completes
+        // (all MoE rings of Layer l are 100% finished at t_rs1!) BEFORE sleeping in tp_comm_.wait_async()!
+        const bool cb_ok = gpu_ok ? on_rs_done() : false;
+        const auto t_rs_cb = std::chrono::steady_clock::now();
         errno = 0;
         const bool rs_ok = tp_comm_.wait_async(tp_comm_.user);
         const auto t_rs2 = std::chrono::steady_clock::now();
-        const bool cb_ok = (gpu_ok && rs_ok) ? on_rs_done() : false;
-        const auto t_rs3 = std::chrono::steady_clock::now();
         const auto rs_gpu_us  = rs_pre_gpu_us +
                                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs1 - t_rs0).count());
-        const auto rs_wait_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs2 - t_rs1).count());
+        const auto rs_wait_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs2 - t_rs_cb).count());
         const auto rs_io_us   = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs0 - t_rss0).count()) +
-                                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs3 - t_rs2).count());
+                                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_rs_cb - t_rs1).count());
         if (is_tr2) {
             prof.tr2_rs_gpu_us  += rs_gpu_us;
             prof.tr2_rs_wait_us += rs_wait_us;
@@ -3266,8 +3381,73 @@ private:
             return false;
         }
 
-        // 3. GPU RS_Sum + Re-Encode(Own-Half -> ws_wire_tx_) + Bit-Exact Local BF16 Sync (~0.3 ms)
-        {
+        const V12PeerWireSplit4 sp4_ag = compute_v12_peer_wire_split4(sp, r_peer, C);
+        const bool use_mile25 = (is_tr2 && sp.enabled && sp4_ag.enabled && sp4_ag.T_c[0] > 0u && sp4_ag.T_c[1] > 0u &&
+                                 tp_comm_.wait_rx_bytes != nullptr);
+        const bool use_mile75 = (sp.enabled && sp4_ag.enabled && sp4_ag.T_c[2] > 0u && sp4_ag.T_c[3] > 0u &&
+                                 tp_comm_.wait_rx_bytes != nullptr);
+        const std::size_t first_rx_mile = use_mile25 ? sp4_ag.cum_bytes[0] : sp.wire_b0;
+
+        // 3. v18 ②: 2-Chunk Async Ping-Pong GPU RS_Sum + Re-Encode(Own-Half -> ws_wire_tx_) + Bit-Exact Local BF16 Sync:
+        //    Starts 1GbE AG NIC TX immediately after Chunk A (25%, ~0.55 ms) while Chunk B (75%, ~1.65 ms) finishes on Slot 1!
+        bool ag_started = false;
+        const std::uint32_t T_own_a = ((T_own / 4u) + 63u) & ~63u;
+        if (sp.enabled && T_own >= 256u && T_own_a > 0u && T_own_a < T_own) {
+            const std::uint32_t blk_own_a = (T_own_a * C) >> 5u;
+            const std::uint32_t blk_own_b = sp.blk_own - blk_own_a;
+            const std::uint32_t q4_own_a  = std::min(sp.q4_blks_own, blk_own_a);
+            const std::uint32_t q4_own_b  = sp.q4_blks_own - q4_own_a;
+            const std::uint32_t u32_own_a = wire_u32_count(blk_own_a, q4_own_a, q_flag);
+            const std::size_t   b_own_a   = static_cast<std::size_t>(u32_own_a) * 4u;
+
+            std::uint32_t gx_a = 0u, gy_a = 0u, gx_b = 0u, gy_b = 0u;
+            split_wg_2d((blk_own_a + 31u) >> 5u, gx_a, gy_a);
+            split_wg_2d((blk_own_b + 31u) >> 5u, gx_b, gy_b);
+            BufferSpan rs_spans[6] = {ws_wire_rx_, br_own, br_own, ws_wire_tx_, ws_inv_perm_, ws_mod_};
+
+            PushV3Util rpc_a{};
+            rpc_a.op_mode        = 1u;
+            rpc_a.rows_or_tokens = blk_own_a;
+            rpc_a.cols_or_dim    = 0u;
+            rpc_a.param_a        = 0u;
+            rpc_a.param_b        = 1u;
+            rpc_a.param_c        = 1u;
+            rpc_a.param_d        = q4_own_a;
+            rpc_a.param_e        = q_flag;
+
+            PushV3Util rpc_b{};
+            rpc_b.op_mode        = 1u;
+            rpc_b.rows_or_tokens = blk_own_b;
+            rpc_b.cols_or_dim    = u32_own_a;
+            rpc_b.param_a        = blk_own_a * 16u;
+            rpc_b.param_b        = 1u;
+            rpc_b.param_c        = 1u;
+            rpc_b.param_d        = q4_own_b;
+            rpc_b.param_e        = q_flag;
+
+            if (!vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc_a, sizeof(rpc_a), gx_a, gy_a, 1u, false) ||
+                !vk_ctx_.submit_async() ||
+                !vk_ctx_.begin_batch() ||
+                !vk_ctx_.record_dispatch(kPipeV3Comm, rs_spans, 6u, &rpc_b, sizeof(rpc_b), gx_b, gy_b, 1u, false) ||
+                !vk_ctx_.submit_async() ||
+                !vk_ctx_.wait_current_slot()) {
+                (void)vk_ctx_.wait_submitted();
+                return false;
+            }
+            errno = 0;
+            ag_started = tp_comm_.begin_async_staged(tp_comm_.user, ws_wire_tx_.ptr, b_own_a, sp.pkt_own,
+                                                     ws_wire_rx_ag_.ptr, sp.pkt_peer, first_rx_mile);
+            if (!vk_ctx_.wait_submitted()) {
+                if (ag_started) tp_comm_.abort_staged(tp_comm_.user);
+                return false;
+            }
+            if (!ag_started) {
+                std::snprintf(last_err_, sizeof(last_err_), "v5_ag_begin_failed(errno=%d)", errno);
+                return false;
+            }
+            tp_comm_.commit_tx(tp_comm_.user, sp.pkt_own);
+        } else {
             BufferSpan rs_spans[6] = {ws_wire_rx_, br_own, br_own, ws_wire_tx_, ws_inv_perm_, ws_mod_};
             PushV3Util rpc{};
             rpc.op_mode        = 1u;
@@ -3282,17 +3462,15 @@ private:
                 !vk_ctx_.submit_and_wait()) {
                 return false;
             }
-        }
-
-        // 4. Packet 2 — Async Full-Duplex AG (with 50% sub-packet milestone wakeup!)
-        errno = 0;
-        const bool ag_started = sp.enabled
-            ? tp_comm_.begin_async_staged(tp_comm_.user, ws_wire_tx_.ptr, sp.pkt_own, sp.pkt_own,
-                                          ws_wire_rx_.ptr, sp.pkt_peer, sp.wire_b0)
-            : tp_comm_.begin_async_asym(tp_comm_.user, ws_wire_tx_.ptr, sp.pkt_own, ws_wire_rx_.ptr, sp.pkt_peer);
-        if (!ag_started) {
-            std::snprintf(last_err_, sizeof(last_err_), "v5_ag_begin_failed(errno=%d)", errno);
-            return false;
+            errno = 0;
+            ag_started = sp.enabled
+                ? tp_comm_.begin_async_staged(tp_comm_.user, ws_wire_tx_.ptr, sp.pkt_own, sp.pkt_own,
+                                              ws_wire_rx_ag_.ptr, sp.pkt_peer, first_rx_mile)
+                : tp_comm_.begin_async_asym(tp_comm_.user, ws_wire_tx_.ptr, sp.pkt_own, ws_wire_rx_ag_.ptr, sp.pkt_peer);
+            if (!ag_started) {
+                std::snprintf(last_err_, sizeof(last_err_), "v5_ag_begin_failed(errno=%d)", errno);
+                return false;
+            }
         }
         const auto t_ag0 = std::chrono::steady_clock::now();
         gpu_ok = vk_ctx_.begin_batch() &&
@@ -3306,16 +3484,47 @@ private:
         std::uint64_t ag_wait_us = 0u;
         bool ag_ok = false;
 
-        const V12PeerWireSplit4 sp4_ag = compute_v12_peer_wire_split4(sp, r_peer, C);
-        const bool use_mile75 = (sp.enabled && sp4_ag.enabled && sp4_ag.T_c[2] > 0u && sp4_ag.T_c[3] > 0u &&
-                                 tp_comm_.wait_rx_bytes != nullptr);
-
         if (gpu_ok && sp.enabled) {
             errno = 0;
             const bool mile_ok = tp_comm_.wait_rx_milestone(tp_comm_.user);
             const auto t_ag_m0 = std::chrono::steady_clock::now();
             ag_wait_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_m0 - t_ag1).count());
-            if (mile_ok) {
+            bool mile50_ok = true;
+            if (mile_ok && use_mile25) {
+                // v18 ②: 4-Stage Tr2 AG (25% -> 50% -> 75% -> 100%) wakes GPU ~56 ms earlier on Peer[0..25%)!
+                const BufferSpan br_c0  = sub_span_rows(branch_full, sp4_ag.r_off[0], sp4_ag.T_c[0], static_cast<std::size_t>(C) * 2u);
+                const BufferSpan str_c0 = sub_span_rows(ws_streams_, sp4_ag.r_off[0], sp4_ag.T_c[0], str_rb);
+                gpu_ok = vk_ctx_.begin_batch() &&
+                         record_v10_wire_decode_slice(br_peer, sp4_ag.blk_c[0], sp4_ag.br_u32_off[0],
+                                                      sp4_ag.wire_u32_off[0], sp4_ag.q4_c[0], q_flag, false) &&
+                         record_v3_mhc_slice(1u, sp4_ag.r_off[0], sp4_ag.T_c[0], C, num_modality_cur, str_c0, nullptr, nullptr, br_c0, 1u | 2u, true) &&
+                         on_ag_peer_slice(sp4_ag.r_off[0], sp4_ag.T_c[0], /*ag_stage=*/0u) &&
+                         vk_ctx_.submit_and_wait();
+                if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+                const auto t_ag_25_1 = std::chrono::steady_clock::now();
+                ag_gpu_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_25_1 - t_ag_m0).count());
+                if (gpu_ok) {
+                    errno = 0;
+                    mile50_ok = tp_comm_.wait_rx_bytes(tp_comm_.user, sp4_ag.cum_bytes[1]);
+                    const auto t_ag_50_0 = std::chrono::steady_clock::now();
+                    ag_wait_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_50_0 - t_ag_25_1).count());
+                    if (mile50_ok) {
+                        const BufferSpan br_c1  = sub_span_rows(branch_full, sp4_ag.r_off[1], sp4_ag.T_c[1], static_cast<std::size_t>(C) * 2u);
+                        const BufferSpan str_c1 = sub_span_rows(ws_streams_, sp4_ag.r_off[1], sp4_ag.T_c[1], str_rb);
+                        gpu_ok = vk_ctx_.begin_batch() &&
+                                 record_v10_wire_decode_slice(br_peer, sp4_ag.blk_c[1], sp4_ag.br_u32_off[1],
+                                                              sp4_ag.wire_u32_off[1], sp4_ag.q4_c[1], q_flag, false) &&
+                                 record_v3_mhc_slice(1u, sp4_ag.r_off[1], sp4_ag.T_c[1], C, num_modality_cur, str_c1, nullptr, nullptr, br_c1, 1u | 2u, true) &&
+                                 on_ag_peer_slice(sp4_ag.r_off[1], sp4_ag.T_c[1], /*ag_stage=*/0u) &&
+                                 vk_ctx_.submit_and_wait();
+                        if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+                    } else {
+                        gpu_ok = false;
+                    }
+                    const auto t_ag_50_1 = std::chrono::steady_clock::now();
+                    ag_gpu_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_50_1 - t_ag_50_0).count());
+                }
+            } else if (mile_ok) {
                 const BufferSpan br_p0  = sub_span_rows(branch_full, r_peer, sp.T_p0, static_cast<std::size_t>(C) * 2u);
                 const BufferSpan str_p0 = sub_span_rows(ws_streams_, r_peer, sp.T_p0, str_rb);
                 gpu_ok = vk_ctx_.begin_batch() &&
@@ -3324,13 +3533,14 @@ private:
                          on_ag_peer_slice(r_peer, sp.T_p0, /*ag_stage=*/0u) &&
                          vk_ctx_.submit_and_wait();
                 if (!gpu_ok) (void)vk_ctx_.submit_and_wait();
+                const auto t_ag_50_1 = std::chrono::steady_clock::now();
+                ag_gpu_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_50_1 - t_ag_m0).count());
             } else {
                 gpu_ok = false;
             }
             auto t_ag_prev = std::chrono::steady_clock::now();
-            ag_gpu_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag_prev - t_ag_m0).count());
 
-            // v13 ①-C: 75% Second Sub-Packet RX Milestone (runs Peer[50%..75%) Decode + mHC.post + MoE_Pre/Next_QKV/Split-KV
+            // v13 ①-C / v18 ①: 75% Sub-Packet RX Milestone (runs Peer[50%..75%) Decode + mHC.post + MoE_Pre/Next_QKV + Split-KV Phase A
             // IN PARALLEL with the final 25% of the AG packet crossing 1GbE LAN!)
             bool mile75_ok = true;
             if (gpu_ok && use_mile75) {
@@ -3357,7 +3567,7 @@ private:
             }
 
             errno = 0;
-            ag_ok = tp_comm_.wait_async(tp_comm_.user) && mile_ok && mile75_ok;
+            ag_ok = tp_comm_.wait_async(tp_comm_.user) && mile_ok && mile50_ok && mile75_ok;
             const auto t_ag2 = std::chrono::steady_clock::now();
             ag_wait_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_ag2 - t_ag_prev).count());
         } else {
@@ -3394,7 +3604,7 @@ private:
                record_v10_wire_decode_slice(br_peer, blk_rem, br_u32_r, wr_u32_r, q4_rem, q_flag, false) &&
                record_v3_mhc_slice(1u, r_rem, T_rem, C, num_modality_cur, str_rem, nullptr, nullptr, br_rem, 1u | 2u, true) &&
                on_ag_peer_slice(r_rem, T_rem, /*ag_stage=*/2u) &&
-               vk_ctx_.submit_and_wait();
+               (async_post_ag ? vk_ctx_.submit_async() : vk_ctx_.submit_and_wait());
     }
 
     bool record_v4_attn_qkv_slice(
@@ -3493,7 +3703,7 @@ private:
             ws_scratch_b_,
             sub_span_bytes(ws_scratch_d_, 0u, kv_bytes),
             sub_span_bytes(ws_scratch_d_, kv_bytes, kv_bytes),
-            ws_moe_interm_,
+            ws_attn_out_,
         };
         PushAttn pca{};
         pca.seq_total     = T;
@@ -3539,7 +3749,7 @@ private:
         const BufferSpan str_sl  = sub_span_rows(ws_streams_,   r_off, r_cnt, static_cast<std::size_t>(W) * streams_elem_bytes());
         const BufferSpan brin_sl = sub_span_rows(ws_branch_in_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
         const BufferSpan xn_sl   = sub_span_rows(ws_x_norm_,    r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
-        const BufferSpan gu_sl   = sub_span_rows(ws_scratch_a_, r_off, r_cnt, static_cast<std::size_t>(F) * 2u);
+        const BufferSpan gu_sl   = sub_span_rows(ws_dense_gu_,  r_off, r_cnt, static_cast<std::size_t>(F) * 2u);
 
         const bool gu_rot = (gu_w->meta.dtype == MAGI2_DTYPE_W3A8 || gu_w->meta.dtype == MAGI2_DTYPE_W4_INT8);
         const bool fuse_rn_rot = gu_rot && ((C & 255u) == 0u);
@@ -3662,7 +3872,7 @@ private:
                                     sub_span_rows(ws_scratch_c_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u),
                                     0u, true, true, true, (sdn_rot || mdn_rot) ? true : bar, sdn_rot, 0u, moe_trk_preunpacked, kTrkMoeSDn) ||
             !record_v3_linear_slice(*m_dn, nullptr, C, f_mod, r_off, r_cnt, MAGI2_NUM_MODALITIES, mt_sl,
-                                    sub_span_rows(ws_scratch_d_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u),
+                                    sub_span_rows(ws_mod_out_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u),
                                     0u, true, true, true, !moe_trk_preunpacked, mdn_rot, 0u, moe_trk_preunpacked, kTrkMoeMDn) ||
             !record_v3_linear_slice(*rtr_w, nullptr, H * E, d, r_off, r_cnt, 1u,
                                     sp_sl, rlog_sl, 0u, true, false, false, false, false, H, false, kTrkAux)) {
@@ -3692,7 +3902,7 @@ private:
         if (r_cnt == 0u) return true;
         const BufferSpan br_sl = sub_span_rows(ws_branch_out_, r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
         const BufferSpan sc_sl = sub_span_rows(ws_scratch_c_,  r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
-        const BufferSpan sd_sl = sub_span_rows(ws_scratch_d_,  r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
+        const BufferSpan sd_sl = sub_span_rows(ws_mod_out_,    r_off, r_cnt, static_cast<std::size_t>(C) * 2u);
         BufferSpan cspans[6] = {br_sl, sc_sl, br_sl, ws_dummy_, sd_sl, ws_mod_};
         PushV3Util cpc{};
         cpc.op_mode        = 5u;
@@ -3749,9 +3959,9 @@ private:
                                            : ((H > n_tr1_ov) ? std::min<std::uint32_t>(H - n_tr1_ov, use_q4_wire ? 2u : 3u) : 0u);
         const std::uint32_t mid_end  = H - n_tr2_ov;
 
-        const std::uint32_t entry_cap = (use_4bank_moe && n_moe_rings_ >= 4u) ? 4u : 3u;
+        const std::uint32_t entry_cap = use_4bank_moe ? std::min<std::uint32_t>(5u, n_moe_rings_) : 3u;
 
-        auto prefetch_layer_entry_heads = [&](std::uint32_t target_l, std::uint32_t req_mask = 0xFu) -> bool {
+        auto prefetch_layer_entry_heads = [&](std::uint32_t target_l, std::uint32_t req_mask = 0x1Fu) -> bool {
             if (target_l > hdr_.layer_end_inclusive || target_l >= moe_readers_.size() || !moe_readers_[target_l].is_open()) {
                 return true;
             }
@@ -3776,15 +3986,15 @@ private:
             return true;
         };
 
-        std::uint64_t cur_entry_seq[4]{};
+        std::uint64_t cur_entry_seq[5]{};
         if (is_moe) {
             if (layer_idx >= moe_readers_.size() || !moe_readers_[layer_idx].is_open()) return false;
             if (moe_readers_[layer_idx].header().dtype != MAGI2_DTYPE_W3A8) return false;
             const std::uint32_t full_entry_mask = (H > 0u) ? ((1u << std::min<std::uint32_t>(H, entry_cap)) - 1u) : 0u;
             if (carry.io_prefetched_layer != layer_idx || carry.entry_io_mask != full_entry_mask) {
-                if (!prefetch_layer_entry_heads(layer_idx, 0xFu)) return false;
+                if (!prefetch_layer_entry_heads(layer_idx, 0x1Fu)) return false;
             }
-            for (std::uint32_t h = 0u; h < 4u; ++h) {
+            for (std::uint32_t h = 0u; h < 5u; ++h) {
                 cur_entry_seq[h]      = carry.entry_io_seq[h];
                 carry.entry_io_seq[h] = 0u;
             }
@@ -3893,7 +4103,7 @@ private:
             BufferSpan a_spans[13] = {
                 target_spark ? ws_spark_tbl_ : ws_scratch_a_,
                 t_qn->gpu_span, t_kn->gpu_span, ws_rope_, t_snk->gpu_span, g_span,
-                ws_perm_, ws_inv_perm_, ws_mod_, ws_scratch_b_, k_span, v_span, ws_moe_interm_,
+                ws_perm_, ws_inv_perm_, ws_mod_, ws_scratch_b_, k_span, v_span, ws_attn_out_,
             };
             PushAttn p{};
             p.seq_total     = T;
@@ -3939,7 +4149,7 @@ private:
         const std::size_t qsz_rb = static_cast<std::size_t>(Qsz) * 2u;
         auto record_prj_slice_inplace = [&](std::uint32_t r_sl, std::uint32_t T_sl, bool w_ready, bool bar_in) -> bool {
             if (T_sl == 0u) return true;
-            const BufferSpan mi_sl = sub_span_rows(ws_moe_interm_, r_sl, T_sl, qsz_rb);
+            const BufferSpan mi_sl = sub_span_rows(ws_attn_out_,   r_sl, T_sl, qsz_rb);
             const BufferSpan bo_sl = sub_span_rows(ws_branch_out_, r_sl, T_sl, static_cast<std::size_t>(C) * 2u);
             if (prj_rot) {
                 return record_v3_convrot256(mi_sl, mi_sl, T_sl * Qsz, false, bar_in) &&
@@ -3951,21 +4161,21 @@ private:
         };
 
         const V10PeerWireSplit  sp_tr1  = compute_v10_peer_wire_split(T, T_0, C, vid_toks, use_q4_wire);
-        const V12PeerWireSplit4 sp4_tr1 = compute_v12_peer_wire_split4(sp_tr1, r_peer, C);
+        const V12PeerWireSplit4 sp4_tr1 = compute_v12_peer_wire_split4(sp_tr1, r_peer, C, /*slim_first_chunk=*/true, /*split_p0_3way=*/true);
         const BufferSpan br_peer_full = sub_span_rows(ws_branch_out_, r_peer, T_peer, static_cast<std::size_t>(C) * 2u);
-        const std::uint32_t q_flag_tr1 = use_q4_wire ? 1u : 0u;
+        const std::uint32_t q_flag_tr1 = sp_tr1.q_flag;
         bool tr1_rs_staged = false;
         std::uint64_t tr1_rs_pre_gpu_us = 0u;
 
         if (can_split_attn && sp4_tr1.enabled) {
-            // v12 A-2 / v16 Proposal 4: 2-Slot Async Ping-Pong 5-Chunk (16.7% x 3 + 25% x 2) Streaming Pre-Send Tr1 RS!
-            // Starts 1GbE NIC TX ~9 ms earlier than 25%x4 while keeping Chunk 1 & 2 (18 ms GPU < 42 ms TX) 100% free of NIC starvation!
+            // v18: 2-Slot Async Ping-Pong 6-Chunk (12.5% + 18.75% x 2 + 16.7% x 3) Zero-Starvation Streaming Pre-Send Tr1 RS!
+            // Starts 1GbE NIC TX after just 12.5% (~19 ms) and keeps every subsequent chunk <= preceding TX window (0 ms NIC starvation)!
             const std::uint32_t p0_mc = sp4_tr1.p0_chunks;
             const std::uint32_t p0_merge_chunks =
                 (!cur_peer0_partial) ? 0u :
                 (cur_p0_r == sp_tr1.T_p0 + sp4_tr1.T_c[p0_mc]) ? (p0_mc + 1u) :
                 (cur_p0_r == sp_tr1.T_p0) ? p0_mc : 0u;
-            std::uint32_t c_list[5]{};
+            std::uint32_t c_list[6]{};
             std::uint32_t n_c = 0u;
             for (std::uint32_t ci = 0u; ci < sp4_tr1.n_chunks; ++ci) {
                 if (sp4_tr1.T_c[ci] > 0u) c_list[n_c++] = ci;
@@ -4093,9 +4303,13 @@ private:
         std::uint64_t head_io_seq[16]{};
         if (h3_early_enqueued) {
             head_io_seq[3] = h3_early_seq;
-        } else if (entry_cap > 3u && cur_entry_seq[3] != 0u) {
-            head_io_seq[3]   = cur_entry_seq[3];
-            cur_entry_seq[3] = 0u;
+        } else {
+            for (std::uint32_t eh = 3u; eh < entry_cap && eh < 5u; ++eh) {
+                if (cur_entry_seq[eh] != 0u) {
+                    head_io_seq[eh]   = cur_entry_seq[eh];
+                    cur_entry_seq[eh] = 0u;
+                }
+            }
         }
 
         auto wait_entry_head_timed = [&](std::uint32_t eh) -> bool {
@@ -4132,14 +4346,7 @@ private:
                         return false;
                     }
                 }
-                if (!vk_ctx_.submit_and_wait()) return false;
-                const std::uint32_t eh0 = h3_early_enqueued ? 4u : entry_cap;
-                for (std::uint32_t eh = eh0; eh < h01_enq_end; ++eh) {
-                    if (!moe_prefetcher_.enqueue(make_v5_moe_prefetch_req(layer_idx, eh, nullptr, true), &head_io_seq[eh])) {
-                        return false;
-                    }
-                }
-                if (!vk_ctx_.begin_batch()) return false;
+                if (!vk_ctx_.submit_async() || !vk_ctx_.begin_batch()) return false;
             }
             bool bar = false;
             if (can_split_attn) {
@@ -4183,6 +4390,19 @@ private:
                 }
                 if (use_4bank_moe) {
                     if (!vk_ctx_.submit_async()) return false;
+                    if (early_h01_upk) {
+                        if (!vk_ctx_.wait_current_slot()) {
+                            (void)vk_ctx_.wait_submitted();
+                            return false;
+                        }
+                        const std::uint32_t eh0 = h3_early_enqueued ? 4u : entry_cap;
+                        for (std::uint32_t eh = eh0; eh < h01_enq_end; ++eh) {
+                            if (!moe_prefetcher_.enqueue(make_v5_moe_prefetch_req(layer_idx, eh, nullptr, true), &head_io_seq[eh])) {
+                                (void)vk_ctx_.wait_submitted();
+                                return false;
+                            }
+                        }
+                    }
                     const std::uint32_t h_rem_start = early_h01_upk ? 2u : 0u;
                     for (std::uint32_t h = h_rem_start; h < n_tr1_ov; ++h) {
                         if (!wait_entry_head_timed(h)) {
@@ -4200,7 +4420,7 @@ private:
                         for (std::uint32_t h = h_rem_start; h < n_tr1_ov; ++h) {
                             if (!record_v5_moe_head_slice(layer_idx, h, 0u, 0u, empty_hp, h,
                                                           split_span, slot_out_span, cb_span, mhdr_pre,
-                                                          /*barrier_before=*/false, /*unpack_all_identity=*/true,
+                                                          /*barrier_before=*/(h == 2u), /*unpack_all_identity=*/true,
                                                           /*reuse_unpacked=*/false, /*upk_bank=*/h)) {
                                 (void)vk_ctx_.wait_submitted();
                                 return false;
@@ -4246,10 +4466,12 @@ private:
                         !vk_ctx_.submit_and_wait()) {
                         return false;
                     }
-                    for (std::uint32_t h = 0u; h < n_tr1_ov; ++h) {
-                        bucket_v5_head_slice(h, r_own, T_own, true, h, moe_plans_own_[h], /*identity_slots=*/true);
-                        copy_v5_moe_meta(moe_plans_own_[h], h);
-                    }
+                    global_cpu_parallel_team().parallel_for(n_tr1_ov, [&](std::uint32_t wid, std::uint32_t h0, std::uint32_t h1) noexcept {
+                        for (std::uint32_t h = h0; h < h1; ++h) {
+                            bucket_v5_head_slice(h, r_own, T_own, true, wid, moe_plans_own_[h], /*identity_slots=*/true);
+                            copy_v5_moe_meta(moe_plans_own_[h], h);
+                        }
+                    });
                     if (use_4bank_moe) {
                         if (!vk_ctx_.begin_batch()) return false;
                         for (std::uint32_t h = 0u; h < n_tr1_ov; ++h) {
@@ -4309,13 +4531,15 @@ private:
                         return false;
                     }
                     // v11-B: Fill Tr1 AG's 50% RX milestone wait_async bubble by immediately running Heads 0..2 (Peer Chunk 0)
-                    // reusing bank[0..2] while the remaining 50% crosses 1GbE LAN (skipping 75% avoids overrunning 100% RX)!
+                    // reusing bank[0..2] while the remaining 50% crosses 1GbE LAN (skipping 75% avoids extra tail-tile overhead)!
                     if (ag_stage == 0u && use_4bank_moe && T_sl > 0u && T_sl < T_peer) {
                         if (!vk_ctx_.submit_and_wait()) return false;
-                        for (std::uint32_t h = 0u; h < n_tr1_ov; ++h) {
-                            bucket_v5_head_slice(h, r_sl, T_sl, true, h, moe_plans_peer_[h], /*identity_slots=*/true);
-                            copy_v5_moe_meta(moe_plans_peer_[h], h);
-                        }
+                        global_cpu_parallel_team().parallel_for(n_tr1_ov, [&](std::uint32_t wid, std::uint32_t h0, std::uint32_t h1) noexcept {
+                            for (std::uint32_t h = h0; h < h1; ++h) {
+                                bucket_v5_head_slice(h, r_sl, T_sl, true, wid, moe_plans_peer_[h], /*identity_slots=*/true);
+                                copy_v5_moe_meta(moe_plans_peer_[h], h);
+                            }
+                        });
                         if (!vk_ctx_.begin_batch()) return false;
                         for (std::uint32_t h = 0u; h < n_tr1_ov; ++h) {
                             if (!record_v5_moe_head_slice(layer_idx, h, r_sl, T_sl, moe_plans_peer_[h], h,
@@ -4441,9 +4665,9 @@ private:
                 !record_v4_attn_pass0_slice(layer_idx + 1u, next_num_modality, ctx, r_sl, T_sl, true)) {
                 return false;
             }
-            if ((ag_stage == 0u) && do_v10_split_kv && split_blk > 0u) {
-                // Both TP0 and TP1 precompute 50% Own-Half Split-KV Phase A on Peer[0..50%) inside the 50%->75% RX window,
-                // while stage 1 (75%->100% RX) overlaps lightweight Next_QKV + RoPE on Peer[50..75%) with zero LAN overrun!
+            if ((ag_stage == 0u || (ag_stage == 1u && active_fast_gemm_)) && do_v10_split_kv && split_blk > 0u) {
+                // v18 ①+②: Both TP0 and TP1 precompute 50% Own-Half Split-KV Phase A across 25% -> 50% -> 75% RX milestones
+                // (Peer[0..75%) in balanced, saving 25%x50% KV scan on Layer l+1 Tr1 RS; Peer[0..50%) in exact for bit-identity)!
                 if (!record_pass1_ex(layer_idx + 1u, next_num_modality, false, r_sl, T_sl,
                                      2u, 0u, 0u, /*scan_hi=*/!rank0, split_blk, true)) {
                     return false;
@@ -4451,7 +4675,7 @@ private:
                 next_peer0_kv_partial = true;
                 next_phase_b_scan_hi  = rank0;
                 next_kv_sb            = split_blk;
-                next_p0_rows          = T_sl;
+                next_p0_rows         += T_sl;
             }
             return true;
         };
@@ -4488,7 +4712,7 @@ private:
                 }
                 auto submit_dense_tr2_chunk = [&](std::uint32_t idx) -> bool {
                     const std::uint32_t ci = c_list[idx];
-                    const BufferSpan gu_ci = sub_span_rows(ws_scratch_a_,  sp4_tr2.r_off[ci], sp4_tr2.T_c[ci], f_rb);
+                    const BufferSpan gu_ci = sub_span_rows(ws_dense_gu_,   sp4_tr2.r_off[ci], sp4_tr2.T_c[ci], f_rb);
                     const BufferSpan bo_ci = sub_span_rows(ws_branch_out_, sp4_tr2.r_off[ci], sp4_tr2.T_c[ci], static_cast<std::size_t>(C) * 2u);
                     const bool reuse_dn = (idx > 0u) && dn_rot;
                     return (idx == 0u || vk_ctx_.begin_batch()) &&
@@ -4538,7 +4762,7 @@ private:
                     tr2_rs_pre_gpu_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_d1_1 - t_d1_0).count());
                 }
             } else {
-                const BufferSpan gu_peer = sub_span_rows(ws_scratch_a_, r_peer, T_peer, f_rb);
+                const BufferSpan gu_peer = sub_span_rows(ws_dense_gu_, r_peer, T_peer, f_rb);
                 if ((dn_rot && !record_v3_convrot256(gu_peer, gu_peer, T_peer * F, false, false)) ||
                     !record_v3_linear_slice(*dn_w, nullptr, C, F, r_peer, T_peer, num_modality,
                                             gu_peer,
@@ -4552,7 +4776,7 @@ private:
                 tr2_rs_staged, tr2_rs_pre_gpu_us, prof,
                 []() -> bool { return true; },
                 [&]() -> bool {
-                    const BufferSpan gu_own = sub_span_rows(ws_scratch_a_, r_own, T_own, f_rb);
+                    const BufferSpan gu_own = sub_span_rows(ws_dense_gu_, r_own, T_own, f_rb);
                     if ((dn_rot && !record_v3_convrot256(gu_own, gu_own, T_own * F, false, false)) ||
                         !record_v3_linear_slice(*dn_w, nullptr, C, F, r_own, T_own, num_modality,
                                                 gu_own,
@@ -4564,7 +4788,8 @@ private:
                 },
                 [&]() -> bool { return has_next ? prefetch_layer_entry_heads(layer_idx + 1u) : true; },
                 during_tr2_ag_own,
-                on_tr2_ag_peer_slice);
+                on_tr2_ag_peer_slice,
+                /*async_post_ag=*/has_next);
             if (!tr2_ok) {
                 abort_prefetch();
                 if (last_err_[0] == '\0') {
@@ -4655,22 +4880,26 @@ private:
             }
         });
         if (use_4bank_moe) {
-            for (std::uint32_t m = 0u; m < n_mid; ++m) {
-                build_v10_union_moe_plans(moe_plans_mid_own_[m], moe_plans_mid_peer_[m]);
-            }
-            for (std::uint32_t k = 0u; k < n_tr2_ov; ++k) {
-                if (n_moe_banks_ >= 4u || (k != 2u && !(defer_h3_own_to_tr2 && k == 1u))) {
-                    if (split_tr2_moe && (k + 1u == n_tr2_ov)) {
-                        build_v14_union4_moe_plans(
-                            moe_plans_tr2_peer_[k],
-                            moe_plans_tr2_peer1_[k],
-                            split3_tr2_moe ? &moe_plans_tr2_peer2_[k] : nullptr,
-                            moe_plans_tr2_own_[k]);
+            global_cpu_parallel_team().parallel_for(n_mid + n_tr2_ov, [&](std::uint32_t /*wid*/, std::uint32_t u0, std::uint32_t u1) noexcept {
+                for (std::uint32_t u = u0; u < u1; ++u) {
+                    if (u < n_mid) {
+                        build_v10_union_moe_plans(moe_plans_mid_own_[u], moe_plans_mid_peer_[u]);
                     } else {
-                        build_v10_union_moe_plans(moe_plans_tr2_peer_[k], moe_plans_tr2_own_[k]);
+                        const std::uint32_t k = u - n_mid;
+                        if (n_moe_banks_ >= 4u || (k != 2u && !(defer_h3_own_to_tr2 && k == 1u))) {
+                            if (split_tr2_moe && (k + 1u == n_tr2_ov)) {
+                                build_v14_union4_moe_plans(
+                                    moe_plans_tr2_peer_[k],
+                                    moe_plans_tr2_peer1_[k],
+                                    split3_tr2_moe ? &moe_plans_tr2_peer2_[k] : nullptr,
+                                    moe_plans_tr2_own_[k]);
+                            } else {
+                                build_v10_union_moe_plans(moe_plans_tr2_peer_[k], moe_plans_tr2_own_[k]);
+                            }
+                        }
                     }
                 }
-            }
+            });
         } else if (all_tr2_union_reused) {
             for (std::uint32_t k = 0u; k < n_tr2_ov; ++k) {
                 build_v10_union_moe_plans(moe_plans_tr2_peer_[k], moe_plans_tr2_own_[k]);
@@ -4726,20 +4955,46 @@ private:
             const BufferSpan sb_sl = sub_span_rows(ws_scratch_b_,  r_sl, T_sl, mid_rb);
             const BufferSpan bo_sl = sub_span_rows(ws_branch_out_, r_sl, T_sl, static_cast<std::size_t>(C) * 2u);
             const BufferSpan sc_sl = sub_span_rows(ws_scratch_c_,  r_sl, T_sl, static_cast<std::size_t>(C) * 2u);
-            const BufferSpan sd_sl = sub_span_rows(ws_scratch_d_,  r_sl, T_sl, static_cast<std::size_t>(C) * 2u);
+            const BufferSpan sd_sl = sub_span_rows(ws_mod_out_,    r_sl, T_sl, static_cast<std::size_t>(C) * 2u);
+            const bool alias_mod_bo = (ws_mod_out_.buffer == ws_branch_out_.buffer);
             if (merge_rot) {
                 const bool fuse_3way = ((mid & 31u) == 0u) && (mid >= 32u);
+                const BufferSpan m_dst = (!fuse_3way && alias_mod_bo)
+                                             ? sub_span_rows(ws_scratch_a_, 0u, T_sl, static_cast<std::size_t>(C) * 2u)
+                                             : bo_sl;
                 if (!record_v3_convrot256(sb_sl, sb_sl, T_sl * mid, false, bar_in) ||
                     !record_v3_linear_slice(*merge_w, nullptr, C, mid, r_sl, T_sl, 1u,
-                                            sb_sl, bo_sl, 0u, true, true, true, true, true, 0u, true, kTrkMoeMerge,
+                                            sb_sl, m_dst, 0u, true, true, true, true, true, 0u, true, kTrkMoeMerge,
                                             fuse_3way ? &sc_sl : nullptr, fuse_3way ? &sd_sl : nullptr)) {
                     return false;
                 }
-                return fuse_3way ? true : record_v4_3way_combine_slice(r_sl, T_sl, C, true);
+                if (fuse_3way) return true;
+                if (alias_mod_bo) {
+                    BufferSpan cspans[6] = {m_dst, sc_sl, bo_sl, ws_dummy_, sd_sl, ws_mod_};
+                    PushV3Util cpc{};
+                    cpc.op_mode        = 5u;
+                    cpc.rows_or_tokens = (T_sl * C) >> 1u;
+                    std::uint32_t cgx = 0u, cgy = 0u;
+                    split_wg_2d((cpc.rows_or_tokens + 255u) >> 8u, cgx, cgy);
+                    return vk_ctx_.record_dispatch(kPipeV3UnpackRot, cspans, 6u, &cpc, sizeof(cpc), cgx, cgy, 1u, true);
+                }
+                return record_v4_3way_combine_slice(r_sl, T_sl, C, true);
             }
+            const BufferSpan m_dst = alias_mod_bo
+                                         ? sub_span_rows(ws_scratch_a_, 0u, T_sl, static_cast<std::size_t>(C) * 2u)
+                                         : bo_sl;
             if (!record_v3_linear_slice(*merge_w, nullptr, C, mid, r_sl, T_sl, 1u,
-                                        sb_sl, bo_sl, 0u, true, true, true, bar_in, false, 0u, false, kTrkMoeMerge)) {
+                                        sb_sl, m_dst, 0u, true, true, true, bar_in, false, 0u, false, kTrkMoeMerge)) {
                 return false;
+            }
+            if (alias_mod_bo) {
+                BufferSpan cspans[6] = {m_dst, sc_sl, bo_sl, ws_dummy_, sd_sl, ws_mod_};
+                PushV3Util cpc{};
+                cpc.op_mode        = 5u;
+                cpc.rows_or_tokens = (T_sl * C) >> 1u;
+                std::uint32_t cgx = 0u, cgy = 0u;
+                split_wg_2d((cpc.rows_or_tokens + 255u) >> 8u, cgx, cgy);
+                return vk_ctx_.record_dispatch(kPipeV3UnpackRot, cspans, 6u, &cpc, sizeof(cpc), cgx, cgy, 1u, true);
             }
             return record_v4_3way_combine_slice(r_sl, T_sl, C, true);
         };
@@ -4945,6 +5200,11 @@ private:
                 const std::uint32_t hk      = mid_end + k;
                 const bool          u_act   = !((reupk_k2 && k == 2u) || (defer_h3_own_to_tr2 && k == 1u));
                 const std::uint32_t pk_bank = (defer_h3_own_to_tr2 && k == 1u) ? 2u : k;
+                if (vk_ctx_.is_current_slot_busy() && !vk_ctx_.wait_current_slot()) {
+                    (void)vk_ctx_.wait_submitted();
+                    abort_prefetch();
+                    return false;
+                }
                 const bool          bar_k   = vk_ctx_.has_in_flight();
                 copy_v5_moe_meta(moe_plans_tr2_peer_[k], k);
                 if (k == 0u && h4_preunpacked_in_b0) {
@@ -5105,8 +5365,10 @@ private:
                 if (!vk_ctx_.begin_batch() ||
                     !record_v5_moe_head_slice(layer_idx, h_last, r_peer, T_peer, moe_plans_tr2_peer_[k_last], k_last,
                                               split_span, slot_out_span, cb_span, mhdr,
-                                              false, false, false, /*upk_bank=*/last_bank, /*force_unpack_active=*/true) ||
+                                              vk_ctx_.has_in_flight(), false, false, /*upk_bank=*/last_bank,
+                                              /*force_unpack_active=*/true) ||
                     !record_merge_and_combine_inplace(r_peer, T_peer, true)) {
+                    (void)vk_ctx_.wait_submitted();
                     abort_prefetch();
                     return false;
                 }
@@ -5175,7 +5437,8 @@ private:
                 },
                 [&]() -> bool { return has_next ? prefetch_layer_entry_heads(layer_idx + 1u) : true; },
                 during_tr2_ag_own,
-                on_tr2_ag_peer_slice);
+                on_tr2_ag_peer_slice,
+                /*async_post_ag=*/has_next);
             if (!tr2_ok) {
                 abort_prefetch();
                 if (last_err_[0] == '\0') {
@@ -5478,7 +5741,7 @@ private:
             ws_scratch_b_,  // q_seq (FP16)
             k_span,         // k_seq (FP16)
             v_span,         // v_seq (FP16)
-            ws_moe_interm_, // out_sorted (BF16)
+            ws_attn_out_,   // out_sorted (BF16)
         };
         PushAttn pca{};
         pca.seq_total     = T;
@@ -5564,7 +5827,7 @@ private:
         }
 
         const bool use_q4_fb = layer_uses_q4_wire(layer_idx, find_tensor(lpfx + "mlp.split_linear.weight") != nullptr, ctx);
-        if (!record_v3_linear(*prj_w, nullptr, C, Qsz, T, num_modality, ws_moe_interm_, ws_branch_out_, 0u, true, true, true, true)) return false;
+        if (!record_v3_linear(*prj_w, nullptr, C, Qsz, T, num_modality, ws_attn_out_, ws_branch_out_, 0u, true, true, true, true)) return false;
         if (!record_v3_tp2_allreduce_and_mhc_post(ws_branch_out_, T, C, num_modality, use_q4_fb)) return false;
         return true;
     }
@@ -5615,11 +5878,12 @@ private:
                    record_v3_mhc(1u, T, C, num_modality, ws_streams_, nullptr, nullptr, branch_bf16, 1u | 2u, false);
         }
 
-        // Fast GPU 8-Lane Cooperative Aligned-Q8 (36 B/blk) or FWHT-32 Hadamard-NF4 (20 B/blk) Full-Duplex Ring All-Reduce
+        // Fast GPU 8-Lane Cooperative Aligned-Q8 (36 B/blk), FWHT-32 NF4 (20 / 17 B/blk), or FWHT-32 NF3 (13 B/blk) Full-Duplex Ring All-Reduce
         const bool is_q4 = force_q4 || (tp_comm_.wire_dtype == MAGI2_DTYPE_Q4_0);
-        const std::uint32_t q_flag    = is_q4 ? 1u : 0u;
-        const std::size_t   blk_bytes = is_q4 ? 20u : 36u;
-        const std::size_t   pkt_bytes = static_cast<std::size_t>(half_blocks) * blk_bytes;
+        const std::uint32_t q_flag = (is_q4 && ((half_blocks & 3u) == 0u))
+            ? (active_nf3_wire_ ? 3u : (active_compact_q4_ ? 2u : 1u))
+            : (is_q4 ? 1u : 0u);
+        const std::size_t   pkt_bytes = static_cast<std::size_t>(wire_u32_count(half_blocks, is_q4 ? half_blocks : 0u, q_flag)) * 4u;
         std::uint32_t bgx = 0u, bgy = 0u;
         split_wg_2d((half_blocks + 31u) >> 5u, bgx, bgy);
 
@@ -5703,8 +5967,8 @@ private:
 
         if (!record_v3_mhc(0u, T, C, num_modality, ws_streams_, mhc_m_w, mhc_m_b, ws_branch_in_, 1u | 2u, true)) return false;
         if (!record_v3_mhc(2u, T, C, num_modality, ws_branch_in_, pre_n, nullptr, ws_x_norm_, 1u | 2u | 4u, true)) return false;
-        if (!record_v3_linear(*gu_w, nullptr, 2u * F, C, T, num_modality, ws_x_norm_, ws_scratch_a_, 1u, true, true, true, true)) return false;
-        if (!record_v3_linear(*dn_w, nullptr, C, F, T, num_modality, ws_scratch_a_, ws_branch_out_, 0u, true, true, true, true)) return false;
+        if (!record_v3_linear(*gu_w, nullptr, 2u * F, C, T, num_modality, ws_x_norm_, ws_dense_gu_, 1u, true, true, true, true)) return false;
+        if (!record_v3_linear(*dn_w, nullptr, C, F, T, num_modality, ws_dense_gu_, ws_branch_out_, 0u, true, true, true, true)) return false;
         if (!record_v3_tp2_allreduce_and_mhc_post(ws_branch_out_, T, C, num_modality, layer_uses_q4_wire(layer_idx, false, ctx))) return false;
         return true;
     }
@@ -5797,7 +6061,7 @@ private:
             !record_v3_linear(*s_gu, nullptr, 2u * f_shr, C, T, 1u, x_for_s, s_tmp_span, 1u, true, true, true, true, xnorm_rot) ||
             !record_v3_linear(*m_gu, nullptr, 2u * f_mod, C, T, MAGI2_NUM_MODALITIES, x_for_s, m_tmp_span, 1u, true, true, true, true, xnorm_rot) ||
             !record_v3_linear(*s_dn, nullptr, C, f_shr, T, 1u, s_tmp_span, ws_scratch_c_, 0u, true, true, true, true) ||
-            !record_v3_linear(*m_dn, nullptr, C, f_mod, T, MAGI2_NUM_MODALITIES, m_tmp_span, ws_scratch_d_, 0u, true, true, true, true) ||
+            !record_v3_linear(*m_dn, nullptr, C, f_mod, T, MAGI2_NUM_MODALITIES, m_tmp_span, ws_mod_out_, 0u, true, true, true, true) ||
             !record_v3_linear(*rtr_w, nullptr, H * E, d, T, 1u, split_span, ws_moe_interm_, 0u, true, false, false, true, false, H)) {
             (void)moe_prefetcher_.wait();
             return false;
@@ -5857,11 +6121,15 @@ private:
             }
 
             if (h + 1u == H) {
-                if (!record_v3_linear(*merge_w, nullptr, C, mid, T, 1u, ws_scratch_b_, ws_branch_out_, 0u, true, true, true, true)) {
+                const bool alias_mod_bo = (ws_mod_out_.buffer == ws_branch_out_.buffer);
+                const BufferSpan m_dst = alias_mod_bo
+                                             ? sub_span_bytes(ws_scratch_a_, 0u, static_cast<std::size_t>(T) * C * 2u)
+                                             : ws_branch_out_;
+                if (!record_v3_linear(*merge_w, nullptr, C, mid, T, 1u, ws_scratch_b_, m_dst, 0u, true, true, true, true)) {
                     (void)moe_prefetcher_.wait();
                     return false;
                 }
-                BufferSpan cspans[6] = {ws_branch_out_, ws_scratch_c_, ws_branch_out_, ws_dummy_, ws_scratch_d_, ws_mod_};
+                BufferSpan cspans[6] = {m_dst, ws_scratch_c_, ws_branch_out_, ws_dummy_, ws_mod_out_, ws_mod_};
                 PushV3Util cpc{};
                 cpc.op_mode        = 5u;
                 cpc.rows_or_tokens = (T * C) >> 1u;
@@ -5903,8 +6171,8 @@ private:
                 moe_readers_[l].header().dtype == MAGI2_DTYPE_W3A8) {
                 if (prefetched_moe_entry_layer_ == l) return true;
                 if (!moe_prefetcher_.wait()) return false;
-                const bool use_4ent = (n_moe_banks_ >= 3u && H >= 8u && n_moe_rings_ >= 4u);
-                const std::uint32_t n0 = std::min<std::uint32_t>(H, use_4ent ? 4u : 3u);
+                const std::uint32_t ent_n = (n_moe_banks_ >= 3u && H >= 8u) ? std::min<std::uint32_t>(5u, n_moe_rings_) : 3u;
+                const std::uint32_t n0 = std::min<std::uint32_t>(H, ent_n);
                 for (auto & s : prefetched_moe_entry_seq_) s = 0u;
                 for (std::uint32_t h = 0u; h < n0; ++h) {
                     if (!moe_prefetcher_.enqueue(make_v5_moe_prefetch_req(l, h, nullptr, true), &prefetched_moe_entry_seq_[h])) {
@@ -5931,9 +6199,22 @@ private:
         const bool v3 = use_v3_gpu();
         struct ScopedFastGemm {
             bool & flag;
-            explicit ScopedFastGemm(bool & f, bool v) noexcept : flag(f) { flag = v; }
-            ~ScopedFastGemm() noexcept { flag = false; }
-        } fg_guard(active_fast_gemm_, v3 && ctx.use_fast_gemm);
+            bool & cq4_flag;
+            bool & nf3_flag;
+            explicit ScopedFastGemm(bool & f, bool v, bool & cf, bool cv, bool & nf, bool nv) noexcept
+                : flag(f), cq4_flag(cf), nf3_flag(nf) {
+                flag     = v;
+                cq4_flag = cv;
+                nf3_flag = nv;
+            }
+            ~ScopedFastGemm() noexcept {
+                flag     = false;
+                cq4_flag = false;
+                nf3_flag = false;
+            }
+        } fg_guard(active_fast_gemm_, v3 && ctx.use_fast_gemm,
+                   active_compact_q4_, v3 && ctx.compact_q4_scale,
+                   active_nf3_wire_,   v3 && ctx.use_nf3_wire_step);
 
         if (ctx.cache_sig == 0ull || ws_ctx_uploaded_sig_ != ctx.cache_sig) {
             std::memcpy(ws_perm_.ptr,     ctx.perm.data(),       T * sizeof(std::int32_t));
@@ -5963,10 +6244,10 @@ private:
             }
             v10_carry.io_prefetched_layer = prefetched_moe_entry_layer_;
             if (prefetched_moe_entry_layer_ != UINT32_MAX) {
-                const bool use_4ent = (n_moe_banks_ >= 3u && hdr_.moe_num_heads >= 8u && n_moe_rings_ >= 4u);
-                const std::uint32_t n0 = std::min<std::uint32_t>(hdr_.moe_num_heads, use_4ent ? 4u : 3u);
+                const std::uint32_t ent_n = (n_moe_banks_ >= 3u && hdr_.moe_num_heads >= 8u) ? std::min<std::uint32_t>(5u, n_moe_rings_) : 3u;
+                const std::uint32_t n0 = std::min<std::uint32_t>(hdr_.moe_num_heads, ent_n);
                 v10_carry.entry_io_mask = (n0 > 0u) ? ((1u << n0) - 1u) : 0u;
-                for (std::uint32_t h = 0u; h < 4u; ++h) {
+                for (std::uint32_t h = 0u; h < 5u; ++h) {
                     v10_carry.entry_io_seq[h] = prefetched_moe_entry_seq_[h];
                 }
             }
@@ -5984,6 +6265,8 @@ private:
         } detail_prof_guard{vk_ctx_, ctx.profile_kernels};
 
         for (std::uint32_t l = hdr_.layer_start; l <= hdr_.layer_end_inclusive; ++l) {
+            active_nf3_wire_ = v3 && (ctx.use_nf3_wire_step ||
+                (ctx.nf3_partial_landing && hdr_.num_layers_total >= 16u && (l + 2u < hdr_.num_layers_total)));
             if (active_layer_ctr_) active_layer_ctr_->store(l, std::memory_order_relaxed);
             const std::string pfx = "block.layers." + std::to_string(l) + ".";
             const TensorView * mhc_a_w = find_tensor(pfx + "mhc_attn.proj.weight");
@@ -6920,14 +7203,15 @@ private:
         kTrkSlotCnt  = 10u,
     };
     std::vector<UmaBuffer>             gpu_banks_;
-    UmaBuffer                          gpu_moe_ring_[4];
-    std::size_t                        gpu_moe_ring_lead_[4]{};
+    UmaBuffer                          gpu_moe_ring_[5];
+    std::size_t                        gpu_moe_ring_lead_[5]{};
     UmaBuffer                          gpu_moe_luts_;
     std::vector<UmaBuffer>             gpu_moe_cache_banks_;
     std::vector<MoeCacheSlot>          gpu_moe_cache_slots_;
     UmaBuffer                          ws_streams_buf_;
     UmaBuffer                          ws_branch_buf_;
     UmaBuffer                          ws_scratch_a_buf_;
+    UmaBuffer                          ws_scratch_c_buf_;
     UmaBuffer                          ws_scratch_bcd_buf_;
     UmaBuffer                          ws_moe_buf_;
     UmaBuffer                          ws_v3_buf_;
@@ -6940,7 +7224,7 @@ private:
     std::uint32_t                      ws_cap_tokens_ = 0;
     std::uint64_t                      ws_ctx_uploaded_sig_ = 0ull;
     std::uint32_t                      prefetched_moe_entry_layer_ = UINT32_MAX;
-    std::uint64_t                      prefetched_moe_entry_seq_[4]{};
+    std::uint64_t                      prefetched_moe_entry_seq_[5]{};
     BufferSpan                         ws_streams_{};
     BufferSpan                         ws_branch_in_{};
     BufferSpan                         ws_branch_out_{};
@@ -6956,7 +7240,10 @@ private:
     BufferSpan                         ws_scratch_b_{};
     BufferSpan                         ws_scratch_c_{};
     BufferSpan                         ws_scratch_d_{};
+    BufferSpan                         ws_mod_out_{};
     BufferSpan                         ws_moe_interm_{};
+    BufferSpan                         ws_attn_out_{};
+    BufferSpan                         ws_dense_gu_{};
     BufferSpan                         ws_moe_idx_{};
     BufferSpan                         ws_moe_slots_{};
     BufferSpan                         ws_moe_probs_{};
@@ -6977,6 +7264,7 @@ private:
     BufferSpan                         ws_pa_rb_{};
     BufferSpan                         ws_wire_tx_{};
     BufferSpan                         ws_wire_rx_{};
+    BufferSpan                         ws_wire_rx_ag_{};
     BufferSpan                         ws_k_cent_{};
     BufferSpan                         ws_spark_tbl_{};
     AsyncMoePrefetcher                 moe_prefetcher_;
@@ -6993,7 +7281,9 @@ private:
     std::vector<std::uint32_t>         moe_cur_scratch_[4];
     std::vector<V5MoeAsg>              moe_flat_asg_scratch_[4];
     std::vector<std::uint32_t>         moe_tok_fill_scratch_[4];
-    bool                               active_fast_gemm_ = false;
+    bool                               active_fast_gemm_  = false;
+    bool                               active_compact_q4_ = false;
+    bool                               active_nf3_wire_   = false;
 #endif
     std::uint64_t                      pa_cache_ctx_sig_ = 0ull;
     std::uint64_t                      pa_cache_sig_ = 0ull;

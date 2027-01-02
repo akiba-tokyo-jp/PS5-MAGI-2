@@ -9,6 +9,7 @@
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -33,22 +34,16 @@ layout(push_constant) uniform Push {
 shared float s_sum[512];
 shared uint  s_keep[576];
 
-uint f32_to_bf16_u16(float f) {
-    uint b = floatBitsToUint(f);
-    if ((b & 0x7FFFFFFFu) <= 0x7F800000u) {
-        b += 0x00007FFFu + ((b >> 16u) & 1u);
-    } else {
-        b |= 0x00400000u;
-    }
-    return b >> 16u;
+uvec2 f32x2_to_bf16_u16(vec2 f) {
+    const uvec2 b = floatBitsToUint(f);
+    const uvec2 rn = b + 0x00007FFFu + ((b >> 16u) & 1u);
+    const uvec2 qn = b | 0x00400000u;
+    return mix(qn, rn, lessThanEqual(b & 0x7FFFFFFFu, uvec2(0x7F800000u))) >> 16u;
 }
 
 uint pack_bf16x2(float f0, float f1) {
-    return f32_to_bf16_u16(f0) | (f32_to_bf16_u16(f1) << 16u);
-}
-
-float round_bf16(float f) {
-    return uintBitsToFloat(f32_to_bf16_u16(f) << 16u);
+    const uvec2 h = f32x2_to_bf16_u16(vec2(f0, f1));
+    return h.x | (h.y << 16u);
 }
 
 vec4 ld_bf16_v4(uint w0, uint w1) {
@@ -58,7 +53,9 @@ vec4 ld_bf16_v4(uint w0, uint w1) {
 }
 
 vec4 round_bf16_v4(vec4 v) {
-    return vec4(round_bf16(v.x), round_bf16(v.y), round_bf16(v.z), round_bf16(v.w));
+    const uvec2 h0 = f32x2_to_bf16_u16(v.xy) << 16u;
+    const uvec2 h1 = f32x2_to_bf16_u16(v.zw) << 16u;
+    return vec4(uintBitsToFloat(h0.x), uintBitsToFloat(h0.y), uintBitsToFloat(h1.x), uintBitsToFloat(h1.y));
 }
 
 vec4 h4_vec(vec4 x) {
@@ -85,20 +82,37 @@ vec2 ld_str_pair(uint sr, uint W, uint u, bool bf16) {
     return vec2(uintBitsToFloat(src_a[b]), uintBitsToFloat(src_a[b + 1u]));
 }
 
-float deq_qval(int qi, bool is_q4, float d) {
-    if (!is_q4) return float(qi) * d;
-    const uint uq = uint(qi) & 15u;
-    const float t = (float(uq & 7u) + 0.5) * (1.0 / 7.5);
-    const float mag_v = t * (0.70 + 0.30 * t) * d;
-    return (((uq & 8u) != 0u) && (d > 0.0)) ? -mag_v : mag_v;
+vec4 deq_q4(uvec4 uq, bool nf3, float d) {
+    vec4 mag;
+    uvec4 sb;
+    if (nf3) {
+        const uvec4 m = uq & 3u;
+        mag = mix(mix(vec4(0.104711), vec4(0.323336), equal(m, uvec4(1u))),
+                  mix(vec4(0.574689), vec4(0.908295), equal(m, uvec4(3u))),
+                  greaterThanEqual(m, uvec4(2u))) * d;
+        sb = uq & 4u;
+    } else {
+        const vec4 t = (vec4(uq & 7u) + 0.5) * (1.0 / 7.5);
+        mag = (t * (0.70 + 0.30 * t)) * d;
+        sb = uq & 8u;
+    }
+    return (d > 0.0) ? mix(mag, -mag, notEqual(sb, uvec4(0u))) : mag;
 }
 
-int enc_qval(float v, bool is_q4, float inv_d) {
-    if (!is_q4) return clamp(int(roundEven(v * inv_d)), -127, 127);
-    const float y = min(abs(v) * inv_d, 1.0);
-    const float t = (sqrt(0.49 + 1.2 * y) - 0.70) * 12.5 - 0.5;
-    const int mag = clamp(int(roundEven(t)), 0, 7);
-    return ((v < 0.0) ? 8 : 0) | mag;
+ivec4 enc_qval4(vec4 v, bool is_q4, bool is_nf3, float inv_d) {
+    if (!is_q4) {
+        return clamp(ivec4(roundEven(v * inv_d)), ivec4(-127), ivec4(127));
+    }
+    const vec4 y = min(abs(v) * inv_d, vec4(1.0));
+    if (is_nf3) {
+        const ivec4 mag3 = ivec4(greaterThanEqual(y, vec4(0.208049))) +
+                           ivec4(greaterThanEqual(y, vec4(0.436400))) +
+                           ivec4(greaterThanEqual(y, vec4(0.720542)));
+        return mix(ivec4(0), ivec4(4), lessThan(v, vec4(0.0))) | mag3;
+    }
+    const vec4 t = (sqrt(vec4(0.49) + 1.2 * y) - vec4(0.70)) * 12.5 - vec4(0.5);
+    const ivec4 mag = clamp(ivec4(roundEven(t)), ivec4(0), ivec4(7));
+    return mix(ivec4(0), ivec4(8), lessThan(v, vec4(0.0))) | mag;
 }
 
 void main() {
@@ -114,24 +128,42 @@ void main() {
         const uint lane   = tid & 7u;
         if (blk_id >= pc.count) return;
 
-        const uint  b_u32   = pc.param_a + blk_id * 16u + lane * 2u;
-        const uint  q4_blks = (pc.param_e != 0u) ? pc.param_d : 0u;
-        const bool  is_q4   = (blk_id < q4_blks);
-        const float qdiv    = is_q4 ? 1.0 : 127.0;
-        const uint  q_base  = pc.dim + (is_q4 ? (blk_id * 5u) : (q4_blks * 5u + (blk_id - q4_blks) * 9u));
+        const uint  b_u32       = pc.param_a + blk_id * 16u + lane * 2u;
+        const uint  q4_blks     = (pc.param_e != 0u) ? pc.param_d : 0u;
+        const bool  compact_nf3 = (pc.param_e == 3u);
+        const bool  compact_q4  = (pc.param_e >= 2u);
+        const uint  quad_words  = compact_nf3 ? 13u : 17u;
+        const uint  sub_words   = compact_nf3 ? 3u  : 4u;
+        const bool  is_q4       = (blk_id < q4_blks);
+        const float qdiv        = is_q4 ? 1.0 : 127.0;
+        const uint  quad_base   = pc.dim + (blk_id >> 2u) * quad_words;
+        const uint  q_base      = pc.dim + (is_q4
+            ? (compact_q4 ? ((blk_id >> 2u) * quad_words + (blk_id & 3u) * sub_words) : (blk_id * 5u))
+            : ((compact_q4 ? ((q4_blks >> 2u) * quad_words) : (q4_blks * 5u)) + (blk_id - q4_blks) * 9u));
 
         vec4 v;
         if (pc.op_mode == 1u) {
-            const float d_in = uintBitsToFloat(src_a[q_base]);
+            float d_in;
+            if (compact_q4 && is_q4) {
+                const uint b8 = bitfieldExtract(src_a[quad_base], int((blk_id & 3u) * 8u), 8);
+                d_in = unpackHalf2x16(b8 << 7u).x;
+            } else {
+                d_in = uintBitsToFloat(src_a[q_base]);
+            }
             if (is_q4) {
-                const uint qw = src_a[q_base + 1u + (lane >> 1u)];
-                const int  sh = int((lane & 1u) * 16u);
-                v = vec4(
-                    deq_qval(int(bitfieldExtract(qw, sh +  0, 4)), true, d_in),
-                    deq_qval(int(bitfieldExtract(qw, sh +  4, 4)), true, d_in),
-                    deq_qval(int(bitfieldExtract(qw, sh +  8, 4)), true, d_in),
-                    deq_qval(int(bitfieldExtract(qw, sh + 12, 4)), true, d_in));
-                v = fwht32_8lane(v, lane, 0.125);
+                uvec4 uq4;
+                if (compact_nf3) {
+                    const uint bp = lane * 12u, wi = bp >> 5u, sh = bp & 31u;
+                    const uint lo = src_a[q_base + 1u + wi];
+                    const uint p12 = ((sh <= 20u) ? (lo >> sh) : ((lo >> sh) | (src_a[q_base + 2u + wi] << (32u - sh)))) & 0xFFFu;
+                    uq4 = uvec4(p12 & 7u, (p12 >> 3u) & 7u, (p12 >> 6u) & 7u, (p12 >> 9u) & 7u);
+                } else {
+                    const uint qw = src_a[q_base + 1u + (lane >> 1u)];
+                    const int  sh = int((lane & 1u) * 16u);
+                    uq4 = uvec4(bitfieldExtract(qw, sh + 0, 4), bitfieldExtract(qw, sh + 4, 4),
+                                bitfieldExtract(qw, sh + 8, 4), bitfieldExtract(qw, sh + 12, 4));
+                }
+                v = fwht32_8lane(deq_q4(uq4, compact_nf3, d_in), lane, 0.125);
             } else {
                 const int qw = int(src_a[q_base + 1u + lane]);
                 v = vec4(
@@ -161,47 +193,62 @@ void main() {
         for (uint d = 1u; d <= 4u; d <<= 1u) {
             amax = max(amax, subgroupShuffleXor(amax, d));
         }
-        const float d_out = amax / qdiv;
+        float d_out = amax / qdiv;
+        uint  u8_d  = 0u;
+        if (compact_q4 && is_q4) {
+            const uint h16 = packHalf2x16(vec2(max(d_out, 0.0), 0.0)) & 0x7FFFu;
+            u8_d  = min((h16 + 0x3Fu + ((h16 >> 7u) & 1u)) >> 7u, 0xF7u);
+            d_out = unpackHalf2x16(u8_d << 7u).x;
+        }
         const float inv_d = (d_out > 0.0) ? (1.0 / d_out) : 0.0;
         const bool re_enc = (pc.op_mode == 1u);
-        if (lane == 0u) {
-            if (re_enc) dst_b[q_base] = floatBitsToUint(d_out);
-            else        dst_a[q_base] = floatBitsToUint(d_out);
+        bool wr_sc  = (lane == 0u);
+        uint sc_idx = q_base;
+        uint sc_val = floatBitsToUint(d_out);
+        if (compact_q4 && is_q4) {
+            const uint b1 = subgroupShuffleXor(u8_d,  8u);
+            const uint b2 = subgroupShuffleXor(u8_d, 16u);
+            const uint b3 = subgroupShuffleXor(u8_d, 24u);
+            wr_sc  = ((tid & 31u) == 0u);
+            sc_idx = quad_base;
+            sc_val = u8_d | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        if (wr_sc) {
+            if (re_enc) dst_b[sc_idx] = sc_val;
+            else        dst_a[sc_idx] = sc_val;
         }
 
-        const int q0 = enc_qval(v.x, is_q4, inv_d);
-        const int q1 = enc_qval(v.y, is_q4, inv_d);
-        const int q2 = enc_qval(v.z, is_q4, inv_d);
-        const int q3 = enc_qval(v.w, is_q4, inv_d);
-
+        const ivec4 qv = enc_qval4(v, is_q4, compact_nf3, inv_d);
+        const uvec4 uq = uvec4(qv);
+        bool wr_pay  = true;
+        uint pay_off = q_base + 1u + lane;
+        uint pay_pk  = (uq.x & 0xFFu) | ((uq.y & 0xFFu) << 8u) | ((uq.z & 0xFFu) << 16u) | ((uq.w & 0xFFu) << 24u);
         if (is_q4) {
-            const uint lo16 = (uint(q0) & 0xFu) | ((uint(q1) & 0xFu) << 4u) |
-                              ((uint(q2) & 0xFu) << 8u) | ((uint(q3) & 0xFu) << 12u);
-            const uint hi16 = subgroupShuffleXor(lo16, 1u);
-            if ((lane & 1u) == 0u) {
-                const uint pk = lo16 | (hi16 << 16u);
-                if (re_enc) dst_b[q_base + 1u + (lane >> 1u)] = pk;
-                else        dst_a[q_base + 1u + (lane >> 1u)] = pk;
-            }
-            if (re_enc) {
-                vec4 dq = vec4(
-                    deq_qval(q0, true, d_out), deq_qval(q1, true, d_out),
-                    deq_qval(q2, true, d_out), deq_qval(q3, true, d_out));
-                dq = fwht32_8lane(dq, lane, 0.125);
-                dst_a[b_u32 + 0u] = pack_bf16x2(dq.x, dq.y);
-                dst_a[b_u32 + 1u] = pack_bf16x2(dq.z, dq.w);
-            }
-        } else {
-            const uint pk = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u) |
-                            ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
-            if (re_enc) {
-                dst_b[q_base + 1u + lane] = pk;
-                const vec4 dq = vec4(float(q0), float(q1), float(q2), float(q3)) * d_out;
-                dst_a[b_u32 + 0u] = pack_bf16x2(dq.x, dq.y);
-                dst_a[b_u32 + 1u] = pack_bf16x2(dq.z, dq.w);
+            pay_off = q_base + 1u + (lane >> 1u);
+            if (compact_nf3) {
+                const uint p12  = (uq.x & 7u) | ((uq.y & 7u) << 3u) | ((uq.z & 7u) << 6u) | ((uq.w & 7u) << 9u);
+                const uint p24  = p12 | (subgroupShuffleXor(p12, 1u) << 12u);
+                const uint p_x2 = subgroupShuffleXor(p24, 2u);
+                const uint p_x6 = subgroupShuffleXor(p24, 6u);
+                wr_pay = ((lane & 1u) == 0u && lane <= 4u);
+                pay_pk = (lane == 0u) ? (p24 | (p_x2 << 24u))
+                       : ((lane == 2u) ? ((p24 >> 8u) | (p_x6 << 16u))
+                                       : ((p24 >> 16u) | (p_x2 << 8u)));
             } else {
-                dst_a[q_base + 1u + lane] = pk;
+                const uint lo16 = (uq.x & 0xFu) | ((uq.y & 0xFu) << 4u) | ((uq.z & 0xFu) << 8u) | ((uq.w & 0xFu) << 12u);
+                wr_pay = ((lane & 1u) == 0u);
+                pay_pk = lo16 | (subgroupShuffleXor(lo16, 1u) << 16u);
             }
+        }
+        if (wr_pay) {
+            if (re_enc) dst_b[pay_off] = pay_pk;
+            else        dst_a[pay_off] = pay_pk;
+        }
+        if (re_enc) {
+            const vec4 dq = is_q4 ? fwht32_8lane(deq_q4(uq, compact_nf3, d_out), lane, 0.125)
+                                  : (vec4(qv) * d_out);
+            dst_a[b_u32 + 0u] = pack_bf16x2(dq.x, dq.y);
+            dst_a[b_u32 + 1u] = pack_bf16x2(dq.z, dq.w);
         }
         return;
     }
@@ -226,19 +273,19 @@ void main() {
         const uint sr = uint(inv_perm[pc.param_a + wg_flat]);
         const bool str_bf16 = (pc.param_e != 0u);
         float sq = 0.0;
-        for (uint u = tid; u < wp; u += 256u) {
+        [[dont_unroll]] for (uint u = tid; u < wp; u += 256u) {
             const vec2 v = ld_str_pair(sr, W, u, str_bf16);
             sq += dot(v, v);
         }
         s_sum[tid] = sq;
         barrier();
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        [[dont_unroll]] for (uint stride = 128u; stride > 0u; stride >>= 1u) {
             if (tid < stride) s_sum[tid] += s_sum[tid + stride];
             barrier();
         }
         const float inv_rms = inversesqrt(s_sum[0] / float(W) + 1.0e-6);
         const uint dst_base = wg_flat * W;
-        for (uint u = tid; u < wp; u += 256u) {
+        [[dont_unroll]] for (uint u = tid; u < wp; u += 256u) {
             const vec2 v = ld_str_pair(sr, W, u, str_bf16) * inv_rms;
             dst_a[dst_base + 2u * u + 0u] = floatBitsToUint(v.x);
             dst_a[dst_base + 2u * u + 1u] = floatBitsToUint(v.y);
@@ -258,7 +305,7 @@ void main() {
         const uint pair = tid & 63u;   // 0..63 (2 FP16 dims)
         vec2 acc = vec2(0.0);
         const uint k0 = vblk * 64u + sub * 16u;
-        for (uint i = 0u; i < 16u; ++i) {
+        [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
             acc += unpackHalf2x16(src_a[((k0 + i) * hkv + kvh) * 64u + pair]);
         }
         s_sum[sub * 128u + 2u * pair + 0u] = acc.x;
@@ -267,7 +314,7 @@ void main() {
 
         if (sub == 0u) {
             vec2 tot = vec2(0.0);
-            for (uint s = 0u; s < 4u; ++s) {
+            [[dont_unroll]] for (uint s = 0u; s < 4u; ++s) {
                 tot.x += s_sum[s * 128u + 2u * pair + 0u];
                 tot.y += s_sum[s * 128u + 2u * pair + 1u];
             }
@@ -306,7 +353,7 @@ void main() {
         if ((seq_row0 + bm_q) > pc.dim || v_span <= keep_vblks || total_blks > 510u) {
             const uint fcnt = blk_hi - blk_lo;
             if (tid == 0u) dst_a[out_base] = fcnt * 2u;
-            for (uint i = tid; i < fcnt; i += 256u) {
+            [[dont_unroll]] for (uint i = tid; i < fcnt; i += 256u) {
                 dst_a[out_base + 1u + i] = blk_lo + i;
             }
             return;
@@ -318,11 +365,11 @@ void main() {
             vec2 qsum = vec2(0.0);
             float qcnt = 0.0;
             const uint qh0 = kvh * gqa;
-            for (uint ql = 0u; ql < bm_q; ++ql) {
+            [[dont_unroll]] for (uint ql = 0u; ql < bm_q; ++ql) {
                 const uint sr = seq_row0 + ql;
                 if (sr < pc.count) {
                     const uint sorted_r = has_gates ? uint(inv_perm[sr]) : 0u;
-                    for (uint g = 0u; g < gqa; ++g) {
+                    [[dont_unroll]] for (uint g = 0u; g < gqa; ++g) {
                         float gw = 1.0;
                         if (has_gates) {
                             const float gs = 1.0 / (1.0 + exp(-uintBitsToFloat(dst_b[sorted_r * hq + qh0 + g])));
@@ -339,12 +386,12 @@ void main() {
 
         vec2 qm0 = vec2(0.0);
         const int q_blk = int(seq_row0 >> 6u);
-        for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
+        [[dont_unroll]] for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
             float sc = 1.0e20;
             if (abs(int(b) - q_blk) > 2) {
                 sc = 0.0;
                 const uint cb = (b * hkv + kvh) * 64u;
-                for (uint u = 0u; u < 64u; ++u) {
+                [[dont_unroll]] for (uint u = 0u; u < 64u; ++u) {
                     qm0 = unpackHalf2x16(s_keep[u]);
                     sc += dot(qm0, unpackHalf2x16(src_b[cb + u]));
                 }
@@ -353,10 +400,10 @@ void main() {
         }
         barrier();
 
-        for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
+        [[dont_unroll]] for (uint b = v_b0 + tid; b < v_b1; b += 256u) {
             const float my_s = s_sum[b];
             uint rnk = 0u;
-            for (uint j = v_b0; j < v_b1; ++j) {
+            [[dont_unroll]] for (uint j = v_b0; j < v_b1; ++j) {
                 const float js = s_sum[j];
                 if (js > my_s || (js == my_s && j < b)) ++rnk;
             }
@@ -366,14 +413,14 @@ void main() {
 
         if (tid == 0u) {
             uint wr = 0u;
-            for (uint b = v_b0; b < v_b1; ++b) {
+            [[dont_unroll]] for (uint b = v_b0; b < v_b1; ++b) {
                 if (s_keep[64u + b] != 0u) {
                     dst_a[out_base + 1u + wr] = b;
                     ++wr;
                 }
             }
             // Unconditionally append all non-pure-video blocks belonging to this KV half (boundary video tail + 100% of Audio & Text keys!)
-            for (uint b = max(n_vblks, blk_lo); b < blk_hi; ++b) {
+            [[dont_unroll]] for (uint b = max(n_vblks, blk_lo); b < blk_hi; ++b) {
                 dst_a[out_base + 1u + wr] = b;
                 ++wr;
             }

@@ -263,8 +263,10 @@ def encode_loop_runtime_flags(
     q8_landing_layers: int | None = None,
     fast_gemm: bool = False,
     profile_kernels: bool = False,
+    compact_q4_scale: bool = False,
+    nf3_early_steps: int = 0,
 ) -> int:
-    """Pack v13/v15 runtime-toggleable flags into MG2L `has_first_frame` uint32 (0 = exact v12/v13 parity)."""
+    """Pack v13..v18 runtime-toggleable flags into MG2L `has_first_frame` uint32 (0 = exact parity)."""
     flags = (1 if has_first_frame else 0) | (2 if enable_spark else 0)
     if spark_early_steps > 0:
         flags |= (min(15, int(spark_early_steps)) & 0xF) << 2
@@ -280,6 +282,10 @@ def encode_loop_runtime_flags(
         flags |= 1 << 23
     if profile_kernels:
         flags |= 1 << 24
+    if compact_q4_scale:
+        flags |= 1 << 25
+    if nf3_early_steps > 0:
+        flags |= (min(15, int(nf3_early_steps)) & 0xF) << 26
     return flags
 
 
@@ -302,6 +308,8 @@ def run_dual_ps5_denoise_loop(
     q8_landing_layers: int | None = None,
     fast_gemm: bool = False,
     profile_kernels: bool = False,
+    compact_q4_scale: bool = False,
+    nf3_early_steps: int = 0,
     session_id: int = 1,
     timeout: float = 86400.0,
 ) -> tuple[Any, Any]:
@@ -319,6 +327,8 @@ def run_dual_ps5_denoise_loop(
         q8_landing_layers=q8_landing_layers,
         fast_gemm=fast_gemm,
         profile_kernels=profile_kernels,
+        compact_q4_scale=compact_q4_scale,
+        nf3_early_steps=nf3_early_steps,
     )
     ff_bytes = (
         first_frame.flatten(1).transpose(0, 1).contiguous().float().numpy().tobytes()
@@ -828,14 +838,14 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=352, help="Video height (multiple of 16, default: 352)")
     parser.add_argument("--seconds", type=float, default=5.0, help="Clip duration in seconds (default: 5.0)")
     parser.add_argument("--fps", type=float, default=12.5, help="Frame rate (12.5 or 25.0, default: 12.5)")
-    parser.add_argument("--steps", type=int, default=None, help="Euler steps (default: 6 for exact/balanced, 5 for fast, 4 for turbo)")
+    parser.add_argument("--steps", type=int, default=None, help="Euler steps (default: 6 for exact/balanced, 4 for turbo)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
     parser.add_argument("--wire-quant", choices=("q4_hybrid", "q8_0", "q4_0", "bf16", "f32"), default="q4_hybrid")
     parser.add_argument(
         "--preset",
-        choices=("exact", "balanced", "fast", "turbo"),
+        choices=("exact", "balanced", "turbo"),
         default="balanced",
-        help="Runtime speed/quality preset (default: balanced = 6-step 100%% Full-Attn & Top-8 + fast_gemm/fast_wire; exact = all ② OFF; fast = 5-step draft)",
+        help="Runtime speed/quality preset (default: balanced = 6-step 100%% Full-Attn & Top-8 + fast_gemm/compact_q4; exact = bit-exact reference)",
     )
     parser.add_argument("--enable-spark", action="store_true", help="Enable optional Spark sparse attention on all steps after warmup (default: OFF)")
     parser.add_argument("--spark-steps", type=int, default=None, help="Run Spark sparse attention only on first N steps, then 100%% Full-Attention landing (0 = OFF)")
@@ -845,20 +855,24 @@ def main() -> None:
     parser.add_argument("--q8-landing-layers", type=int, default=None, help="Number of tail layers upgraded to Q8_0 Video wire on final step (default: 10)")
     parser.add_argument("--fast-gemm", dest="fast_gemm", action="store_true", default=None, help="Enable high-occupancy BM=64 + 256-elem FP16-accum GEMM pipeline")
     parser.add_argument("--no-fast-gemm", dest="fast_gemm", action="store_false", help="Use bit-exact BM=64 + 32-elem FP32-flush GEMM pipeline (matches BM=128 exact bit-for-bit)")
+    parser.add_argument("--compact-q4-scale", dest="compact_q4_scale", action="store_true", default=None, help="Group 4x32 Video FWHT-NF4 wire blocks with UFP8-E5M3x4 scale (17 B/blk, -15%% LAN bytes)")
+    parser.add_argument("--no-compact-q4-scale", dest="compact_q4_scale", action="store_false", help="Use 32-bit FP32 scale per 32-element Video FWHT-NF4 wire block (20 B/blk)")
+    parser.add_argument("--nf3-early-steps", type=int, default=None, help="Number of early Euler steps using 13.0 B/blk Quad-UFP8 FWHT-32 NF3 Video wire (0 = disabled)")
     parser.add_argument("--profile-kernels", action="store_true", help="Enable per-dispatch Vulkan GPU timestamp breakdown in /health")
     parser.add_argument("--host-device", type=str, default="cpu", help="Host encoder/decoder device (cpu, cuda, or auto)")
     parser.add_argument("--no-prompt-cache", action="store_true", help="Disable deterministic SHA-256 prompt feature disk cache")
     args = parser.parse_args()
 
     preset_defaults = {
-        "exact":    {"steps": 6, "fast_gemm": False, "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 0, "q8_tail": 10},
-        "balanced": {"steps": 6, "fast_gemm": True,  "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 5, "q8_tail": 2},
-        "fast":     {"steps": 5, "fast_gemm": True,  "spark_steps": 3, "v_topk": 4, "v_steps": 3, "edge_steps": 3, "q8_tail": 2},
-        "turbo":    {"steps": 4, "fast_gemm": True,  "spark_steps": 2, "v_topk": 4, "v_steps": 2, "edge_steps": 2, "q8_tail": 2},
+        "exact":    {"steps": 6, "fast_gemm": False, "compact_q4": False, "nf3_steps": 0, "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 0, "q8_tail": 10},
+        "balanced": {"steps": 6, "fast_gemm": True,  "compact_q4": True,  "nf3_steps": 6, "spark_steps": 0, "v_topk": 8, "v_steps": 0, "edge_steps": 5, "q8_tail": 0},
+        "turbo":    {"steps": 4, "fast_gemm": True,  "compact_q4": True,  "nf3_steps": 3, "spark_steps": 2, "v_topk": 4, "v_steps": 2, "edge_steps": 2, "q8_tail": 1},
     }[args.preset]
 
     eff_steps       = int(args.steps) if args.steps is not None else int(preset_defaults["steps"])
     eff_fast_gemm   = bool(args.fast_gemm) if args.fast_gemm is not None else bool(preset_defaults["fast_gemm"])
+    eff_compact_q4  = bool(args.compact_q4_scale) if args.compact_q4_scale is not None else bool(preset_defaults["compact_q4"])
+    eff_nf3_steps   = int(args.nf3_early_steps) if args.nf3_early_steps is not None else int(preset_defaults["nf3_steps"])
     eff_spark_steps = int(args.spark_steps) if args.spark_steps is not None else int(preset_defaults["spark_steps"])
     eff_v_topk      = int(args.video_early_topk) if args.video_early_topk is not None else int(preset_defaults["v_topk"])
     eff_v_steps     = int(args.video_early_steps) if args.video_early_steps is not None else int(preset_defaults["v_steps"])
@@ -982,6 +996,7 @@ def main() -> None:
 
         # v12 A-7: Preload BOTH CPU AudioVAE AND Host GPU TurboVAED (+ MIOpen kernel warmup) while Dual-PS5 runs denoising!
         def _bg_preload_vaes() -> None:
+            time.sleep(0.5)
             try:
                 from ear_vae_standalone import AudioVAE as _AudioVAE
 
@@ -1019,7 +1034,7 @@ def main() -> None:
         t_ps5 = time.monotonic()
         print(
             f"[2/4] Dispatching {args.steps}-step shifted Euler denoising ({seq_in['valid']} tokens, "
-            f"preset={args.preset}, fast_gemm={eff_fast_gemm}, spark_steps={eff_spark_steps}, "
+            f"preset={args.preset}, fast_gemm={eff_fast_gemm}, compact_q4={eff_compact_q4}, nf3_steps={eff_nf3_steps}, spark_steps={eff_spark_steps}, "
             f"vid_topk={eff_v_topk}@{eff_v_steps}, fast_edge={eff_edge_steps}, q8_tail={eff_q8_tail}) to Dual-PS5...",
             flush=True,
         )
@@ -1038,6 +1053,8 @@ def main() -> None:
             q8_landing_layers=eff_q8_tail,
             fast_gemm=eff_fast_gemm,
             profile_kernels=args.profile_kernels,
+            compact_q4_scale=eff_compact_q4,
+            nf3_early_steps=eff_nf3_steps,
         )
         ps5_elapsed = time.monotonic() - t_ps5
         preload_thr.join(timeout=30.0)
@@ -1062,6 +1079,8 @@ def main() -> None:
                         "seed": args.seed,
                         "preset": args.preset,
                         "fast_gemm": eff_fast_gemm,
+                        "compact_q4_scale": eff_compact_q4,
+                        "nf3_early_steps": eff_nf3_steps,
                         "spark_enabled": bool(args.enable_spark or eff_spark_steps > 0),
                         "spark_early_steps": eff_spark_steps,
                         "video_early_topk": eff_v_topk,

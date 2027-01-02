@@ -1188,10 +1188,13 @@ inline bool serve_tail_rpc_connection(
                             ? (step < rtf.spark_early_steps)
                             : (rtf.legacy_spark && (lh.steps >= 3u && step >= (lh.steps + 4u) / 5u));
                         cached_ctx.force_q8_wire_step  = (lh.steps >= 2u && (step + 1u == lh.steps));
-                        cached_ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps);
+                        cached_ctx.fast_edge_wire_step = (rtf.fast_edge_steps > 0u && step < rtf.fast_edge_steps && !cached_ctx.force_q8_wire_step);
                         cached_ctx.q8_landing_tail     = rtf.q8_landing_tail;
                         cached_ctx.use_fast_gemm       = rtf.use_fast_gemm;
                         cached_ctx.profile_kernels     = rtf.profile_kernels;
+                        cached_ctx.compact_q4_scale    = rtf.compact_q4_scale;
+                        cached_ctx.use_nf3_wire_step   = (rtf.nf3_early_steps > 0u && step < rtf.nf3_early_steps && !cached_ctx.force_q8_wire_step);
+                        cached_ctx.nf3_partial_landing = (cached_ctx.force_q8_wire_step && rtf.nf3_early_steps >= lh.steps);
                         if (rtf.video_early_steps > 0u && step < rtf.video_early_steps &&
                             rtf.video_early_topk >= 2u && rtf.video_early_topk < 8u) {
                             cached_ctx.use_moe_prune_step = true;

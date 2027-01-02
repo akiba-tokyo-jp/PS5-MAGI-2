@@ -1898,6 +1898,8 @@ class TestPS5Magi2Suite(unittest.TestCase):
             [sys.executable, str(ROOT / "tools/magi2_client_pipeline.py"), "--help"], text=True
         )
         self.assertIn("--wire-quant {q4_hybrid,q8_0,q4_0,bf16,f32}", help_client)
+        self.assertIn("--preset {exact,balanced,turbo}", help_client)
+        self.assertNotIn("{exact,balanced,fast", help_client)
         self.assertIn("default: balanced", help_client)
 
         if not Path("/usr/include/vulkan/vulkan.h").is_file() or converter.torch is None:
@@ -2064,16 +2066,25 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 import magi2_client_pipeline as mcp
 
                 fg_only_flags = mcp.encode_loop_runtime_flags(fast_gemm=True)
+                v18_bal_flags = mcp.encode_loop_runtime_flags(
+                    fast_gemm=True,
+                    compact_q4_scale=True,
+                    nf3_early_steps=6,
+                    fast_edge_steps=5,
+                    q8_landing_layers=0,
+                )
                 all_on_flags = mcp.encode_loop_runtime_flags(
                     fast_gemm=True,
+                    compact_q4_scale=True,
                     spark_early_steps=3,
                     video_early_steps=3,
                     video_early_topk=4,
                     fast_edge_steps=3,
-                    q8_landing_layers=2,
+                    q8_landing_layers=1,
                 )
                 for tag_id, flg, wdt in (
                     (953, fg_only_flags, converter.MAGI2_DTYPE_Q8_0),
+                    (956, v18_bal_flags, converter.MAGI2_DTYPE_Q4_HYBRID),
                     (954, all_on_flags, converter.MAGI2_DTYPE_Q4_HYBRID),
                     (955, 0, converter.MAGI2_DTYPE_Q8_0),
                 ):
@@ -2095,12 +2106,49 @@ class TestPS5Magi2Suite(unittest.TestCase):
                 fg_acos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[953][vid_l * 16 :])
                 self.assertGreater(fg_vcos, 0.9990, f"v13 fast_gemm video parity failed: {fg_vcos:.6f}")
                 self.assertGreater(fg_acos, 0.9990, f"v13 fast_gemm audio parity failed: {fg_acos:.6f}")
+                bal_vcos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[956][: vid_l * 16])
+                bal_acos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[956][vid_l * 16 :])
+                self.assertGreater(bal_vcos, 0.9650, f"v18 balanced compact_q4+nf3 video parity failed: {bal_vcos:.6f}")
+                self.assertGreater(bal_acos, 0.9750, f"v18 balanced compact_q4+nf3 audio parity failed: {bal_acos:.6f}")
                 all_vcos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][: vid_l * 16], outs[954][: vid_l * 16])
                 all_acos = _cosine_similarity(outs[converter.MAGI2_DTYPE_BF16][vid_l * 16 :], outs[954][vid_l * 16 :])
                 self.assertGreater(all_vcos, 0.9700, f"v13 all-on tradeoff video parity failed: {all_vcos:.6f}")
                 self.assertGreater(all_acos, 0.9850, f"v13 all-on tradeoff audio parity failed: {all_acos:.6f}")
                 revert_max_diff = max(abs(a - b) for a, b in zip(outs[converter.MAGI2_DTYPE_Q8_0], outs[955]))
                 self.assertEqual(revert_max_diff, 0.0, f"Toggling ② OFF must bit-identically restore exact mode: max_diff={revert_max_diff}")
+
+                # Also exercise T=588 (T_0=320 >= 256, T_1=268 >= 256) so v18 2-chunk RS_Sum + ws_wire_rx_ag_ +
+                # 4-stage AG (25%->50%->75%->100%) + 75% Split-KV + 18 B/blk compact_q4_scale are verified end-to-end!
+                tot588, val588, vid588, aud588 = 588, 586, 512, 68
+                txt588_n = tot588 - vid588 - aud588
+                mod588 = [0] * vid588 + [1] * aud588 + [2] * txt588_n
+                txt588 = ut((txt588_n, 256), 0.5).reshape(-1).tolist()
+                coords588 = [v for i in range(tot588) for v in (float(i % 4), float(i % 8), 0.0, 0.0, 4.0, 1.0, 1.0, 8.0, 1.0, 1.0)]
+                vid588_i = ut((vid588 * 16,), 0.5).tolist()
+                aud588_i = ut((aud588 * 16,), 0.5).tolist()
+                outs588: dict[int, list[float]] = {}
+                for tag_id, flg, wdt in (
+                    (961, 0, converter.MAGI2_DTYPE_BF16),
+                    (962, v18_bal_flags, converter.MAGI2_DTYPE_Q4_HYBRID),
+                    (963, 0, converter.MAGI2_DTYPE_BF16),
+                ):
+                    lhdr588 = struct.pack("<4s10I2fI", b"MG2L", tot588, val588, vid588, 4, aud588, txt588_n, 10, 2, flg, wdt, 7.0, 3.0, tag_id if tag_id != 963 else 961)
+                    lbody588 = b"".join([
+                        lhdr588,
+                        struct.pack(f"<{tot588 * 64}f", *([0.0] * (tot588 * 64))),
+                        struct.pack(f"<{vid588 * 16}f", *vid588_i),
+                        struct.pack(f"<{aud588 * 16}f", *aud588_i),
+                        struct.pack(f"<{txt588_n * 256}f", *txt588),
+                        struct.pack(f"<{tot588 * 10}f", *coords588),
+                        struct.pack(f"<{tot588}i", *mod588),
+                    ])
+                    lreq588 = urllib.request.Request(f"http://127.0.0.1:{hh}/v1/magi2/denoise_loop", data=lbody588, method="POST", headers={"Content-Type": "application/octet-stream"})
+                    with urllib.request.urlopen(lreq588, timeout=90) as lresp588:
+                        outs588[tag_id] = list(struct.unpack(f"<{(vid588 + aud588) * 16}f", lresp588.read()))
+                self.assertTrue(all(math.isfinite(x) for x in outs588[962]), "Non-finite output in T=588 v18 balanced")
+                self.assertGreater(_cosine_similarity(outs588[961][: vid588 * 16], outs588[962][: vid588 * 16]), 0.9500)
+                self.assertGreater(_cosine_similarity(outs588[961][vid588 * 16 :], outs588[962][vid588 * 16 :]), 0.9850)
+                self.assertEqual(max(abs(a - b) for a, b in zip(outs588[961], outs588[963])), 0.0)
 
                 # Verify 4-bank MoE arena + 4-window wait_async & GPU overlap profiler in /health
                 for port_i in (hh, th):
