@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 High-Occupancy v13 Fast GEMM Shader (local_size_x = 256 = 4 Wave64 waves):
-//   Tile: BM = 64 x BN = 64 (or 32 Gate + 32 Up in Fused SwiGLU7), BK = 32 (8.25 KiB LDS, ~48 VGPRs = 20 Wave64/WGP!)
-//   v13/v15 Parameterized High-Occupancy BM=64 GEMM:
-//     1. Pure BM=64 register footprint (~2.5x higher wave occupancy on PS5 gfx1013 & 2x tighter fit on MoE buckets!)
-//     2. Two runtime-selectable accumulation modes via pc.flags bit 6 (64u):
-//        - bit 6 = 0 (--fast-gemm): Persistent 256-element (8 x BK=32) v_pk_fma_f16 register accumulation before FP32 flush
-//        - bit 6 = 1 (--no-fast-gemm / exact): 32-element (1 x BK=32) FP32 flush in identical K-reduction order to BM=128 (bit-identical!)
-//     3. Single-uvec4 coalesced X prefetch + SGPR 16-row adaptive sub-tile skip + optional fused 3-way BF16 residual combine (bit 5).
+// PS5 gfx1013 Wave64 Wide-Tile v17 Fast GEMM Shader (local_size_x = 256 = 4 Wave64 waves):
+//   Tile: BM = 64 x BN = 128 (or 64 Gate + 64 Up in Fused SwiGLU7), BK = 32 (12.125 KiB LDS -> 5 WGs/WGP = 20 Wave64/WGP!)
+//   Breaks the 50.0% (10.3 TFLOPS) 4x4 LDS-to-VALU ceiling via 4x8 Register Blocking:
+//     1. 32 v_pk_fma_f16 (32 VALU cycles) per 12 ds_read_b64 (24 LDS cycles) = 2.67 FMA/LDS (+33% LDS intensity -> VALU-dominant!)
+//     2. Cuts BF16 X global GDDR6 loads, MoE Pre-Gather indirect lookups, store_x_bf16_lds64 unpacks, and s_barriers per MAC by 50%!
+//     3. Dual runtime accumulation modes via pc.flags bit 6 (64u):
+//        - bit 6 = 0 (--fast-gemm): Persistent 256-element (8 x BK=32) v_pk_fma_f16 accumulation (bit-identical to v16 balanced!)
+//        - bit 6 = 1 (--no-fast-gemm / exact): 32-element (1 x BK=32) FP32 flush (bit-identical to v16 exact & BM=128!)
 // Strictly < 32 KiB RDNA 2 SQC I-cache ceiling.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -32,7 +33,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared f16vec4 s_x[8][65];
-shared f16vec4 s_w[8][65];
+shared f16vec4 s_w[8][129];
 
 uint f32_to_bf16_u16(float f) {
     const uint b = floatBitsToUint(f);
@@ -75,53 +76,53 @@ void store_w_i8_lds(uint wc, uint kp4_0, uvec2 wu) {
     s_w[kp4_0 + 1u][wc] = unpack_i8x4_scaled(int(wu.y));
 }
 
-void accum_lds_bk32_64(
+void accum_lds_bk32_64x128(
     uint lane_m,
     uint n_grp,
     uint seg_rows,
-    inout f16vec2 tl0[4],
-    inout f16vec2 th0[4],
-    inout f16vec2 tl1[4],
-    inout f16vec2 th1[4]
+    inout f16vec2 tl[4][4],
+    inout f16vec2 th[4][4]
 ) {
     const uint wc0 = 2u * n_grp;
-    const uint wc1 = wc0 + 32u;
     for (uint kp4 = 0u; kp4 < 8u; ++kp4) {
-        const f16vec4 wl0 = s_w[kp4][wc0 + 0u];
-        const f16vec4 wh0 = s_w[kp4][wc0 + 1u];
-        const f16vec4 wl1 = s_w[kp4][wc1 + 0u];
-        const f16vec4 wh1 = s_w[kp4][wc1 + 1u];
+        const f16vec4 wl0 = s_w[kp4][wc0 +  0u], wh0 = s_w[kp4][wc0 +  1u];
+        const f16vec4 wl1 = s_w[kp4][wc0 + 32u], wh1 = s_w[kp4][wc0 + 33u];
+        const f16vec4 wl2 = s_w[kp4][wc0 + 64u], wh2 = s_w[kp4][wc0 + 65u];
+        const f16vec4 wl3 = s_w[kp4][wc0 + 96u], wh3 = s_w[kp4][wc0 + 97u];
         for (uint r = 0u; r < 4u; ++r) {
             if (r * 16u < seg_rows) {
                 const f16vec4 xv = s_x[kp4][lane_m + r * 16u];
-                tl0[r] = fma(xv.xy, wl0.xy, fma(xv.zw, wl0.zw, tl0[r]));
-                th0[r] = fma(xv.xy, wh0.xy, fma(xv.zw, wh0.zw, th0[r]));
-                tl1[r] = fma(xv.xy, wl1.xy, fma(xv.zw, wl1.zw, tl1[r]));
-                th1[r] = fma(xv.xy, wh1.xy, fma(xv.zw, wh1.zw, th1[r]));
+                tl[r][0] = fma(xv.xy, wl0.xy, fma(xv.zw, wl0.zw, tl[r][0]));
+                th[r][0] = fma(xv.xy, wh0.xy, fma(xv.zw, wh0.zw, th[r][0]));
+                tl[r][1] = fma(xv.xy, wl1.xy, fma(xv.zw, wl1.zw, tl[r][1]));
+                th[r][1] = fma(xv.xy, wh1.xy, fma(xv.zw, wh1.zw, th[r][1]));
+                tl[r][2] = fma(xv.xy, wl2.xy, fma(xv.zw, wl2.zw, tl[r][2]));
+                th[r][2] = fma(xv.xy, wh2.xy, fma(xv.zw, wh2.zw, th[r][2]));
+                tl[r][3] = fma(xv.xy, wl3.xy, fma(xv.zw, wl3.zw, tl[r][3]));
+                th[r][3] = fma(xv.xy, wh3.xy, fma(xv.zw, wh3.zw, th[r][3]));
             }
         }
     }
 }
 
-void flush_fp16_to_fp32_64(
+void flush_fp16_to_fp32_64x128(
     uint seg_rows,
-    inout f16vec2 tl0[4],
-    inout f16vec2 th0[4],
-    inout f16vec2 tl1[4],
-    inout f16vec2 th1[4],
-    inout vec2 acc[4][2]
+    inout f16vec2 tl[4][4],
+    inout f16vec2 th[4][4],
+    inout vec2 acc[4][4]
 ) {
     for (uint r = 0u; r < 4u; ++r) {
         if (r * 16u < seg_rows) {
-            acc[r][0] += vec2(float(tl0[r].x) + float(tl0[r].y), float(th0[r].x) + float(th0[r].y));
-            acc[r][1] += vec2(float(tl1[r].x) + float(tl1[r].y), float(th1[r].x) + float(th1[r].y));
-            tl0[r] = f16vec2(0.0); th0[r] = f16vec2(0.0);
-            tl1[r] = f16vec2(0.0); th1[r] = f16vec2(0.0);
+            for (uint p = 0u; p < 4u; ++p) {
+                acc[r][p] += vec2(float(tl[r][p].x) + float(tl[r][p].y), float(th[r][p].x) + float(th[r][p].y));
+                tl[r][p] = f16vec2(0.0);
+                th[r][p] = f16vec2(0.0);
+            }
         }
     }
 }
 
-void run_tile_64x64(
+void run_tile_64x128(
     uint tid,
     uint sr0, uint sr1,
     uint sc0, uint sc1,
@@ -136,20 +137,25 @@ void run_tile_64x64(
 
     const uint seg_rows = sr1 - sr0;
     const uint r_cap    = min(64u, (seg_rows + 15u) & ~15u);
-    const uint wc       = tid >> 2u;
-    const uint c_load   = is_swiglu ? (sc0 + (wc & 31u)) : (sc0 + wc);
-    const bool w_valid  = (c_load < sc1);
-    const uint w_row_idx = w_row_base + ((is_swiglu && wc >= 32u) ? (half_rows + c_load) : c_load);
+    const uint wc0      = tid >> 2u; // 0..63
+    const uint c_load0  = sc0 + wc0;
+    const uint c_load1  = is_swiglu ? c_load0 : (c_load0 + 64u);
+    const bool w_valid0 = (c_load0 < sc1);
+    const bool w_valid1 = (c_load1 < sc1);
+    const uint w_row0   = w_row_base + c_load0;
+    const uint w_row1   = w_row_base + (is_swiglu ? (half_rows + c_load1) : c_load1);
 
     const uint lane_m = tid & 15u;
     const uint n_grp  = tid >> 4u;
 
-    vec2 acc[4][2];
-    f16vec2 tl0[4], th0[4], tl1[4], th1[4];
+    vec2 acc[4][4];
+    f16vec2 tl[4][4], th[4][4];
     for (uint r = 0u; r < 4u; ++r) {
-        acc[r][0] = vec2(0.0); acc[r][1] = vec2(0.0);
-        tl0[r] = f16vec2(0.0); th0[r] = f16vec2(0.0);
-        tl1[r] = f16vec2(0.0); th1[r] = f16vec2(0.0);
+        for (uint p = 0u; p < 4u; ++p) {
+            acc[r][p] = vec2(0.0);
+            tl[r][p]  = f16vec2(0.0);
+            th[r][p]  = f16vec2(0.0);
+        }
     }
 
     const uint xr    = tid >> 2u;
@@ -157,62 +163,67 @@ void run_tile_64x64(
     const uint w_kp4 = x_kp4;
     const uint x_row = (((pc.flags & 16u) != 0u) && xr < seg_rows) ? aux_u32[pc.num_rows * 4u + sr0 + xr] : (sr0 + xr);
     const uint x_eb0 = x_row * x_stride + x_col_off + x_kp4 * 4u;
-    const uint w_eb0 = w_row_idx * pc.in_features + w_kp4 * 4u;
+    const uint w_eb0 = w_row0 * pc.in_features + w_kp4 * 4u;
+    const uint w_eb1 = w_row1 * pc.in_features + w_kp4 * 4u;
 
     uvec4 ix0 = (xr < seg_rows) ? x_u4[x_eb0 >> 3u] : uvec4(0u);
     if (xr < r_cap) store_x_bf16_lds64(xr, x_kp4, ix0);
-    store_w_i8_lds(wc, w_kp4, w_valid ? w_u2[w_eb0 >> 3u] : uvec2(0u));
+    store_w_i8_lds(wc0,       w_kp4, w_valid0 ? w_u2[w_eb0 >> 3u] : uvec2(0u));
+    store_w_i8_lds(wc0 + 64u, w_kp4, w_valid1 ? w_u2[w_eb1 >> 3u] : uvec2(0u));
     memoryBarrierShared();
     barrier();
 
     for (uint k0 = 0u; k0 + 32u < pc.in_features; k0 += 32u) {
         const uint nk = k0 + 32u;
-        const uvec4 nx0 = (xr < seg_rows) ? x_u4[(x_eb0 + nk) >> 3u] : uvec4(0u);
-        const uvec2 nwu = w_valid ? w_u2[(w_eb0 + nk) >> 3u] : uvec2(0u);
+        const uvec4 nx0  = (xr < seg_rows) ? x_u4[(x_eb0 + nk) >> 3u] : uvec4(0u);
+        const uvec2 nwu0 = w_valid0 ? w_u2[(w_eb0 + nk) >> 3u] : uvec2(0u);
+        const uvec2 nwu1 = w_valid1 ? w_u2[(w_eb1 + nk) >> 3u] : uvec2(0u);
 
-        accum_lds_bk32_64(lane_m, n_grp, seg_rows, tl0, th0, tl1, th1);
+        accum_lds_bk32_64x128(lane_m, n_grp, seg_rows, tl, th);
         if (flush32 || (k0 & 224u) == 224u) {
-            flush_fp16_to_fp32_64(seg_rows, tl0, th0, tl1, th1, acc);
+            flush_fp16_to_fp32_64x128(seg_rows, tl, th, acc);
         }
         barrier();
 
         if (xr < r_cap) store_x_bf16_lds64(xr, x_kp4, nx0);
-        store_w_i8_lds(wc, w_kp4, nwu);
+        store_w_i8_lds(wc0,       w_kp4, nwu0);
+        store_w_i8_lds(wc0 + 64u, w_kp4, nwu1);
         memoryBarrierShared();
         barrier();
     }
-    accum_lds_bk32_64(lane_m, n_grp, seg_rows, tl0, th0, tl1, th1);
-    flush_fp16_to_fp32_64(seg_rows, tl0, th0, tl1, th1, acc);
+    accum_lds_bk32_64x128(lane_m, n_grp, seg_rows, tl, th);
+    flush_fp16_to_fp32_64x128(seg_rows, tl, th, acc);
     barrier();
 
     const uint out_stride = is_swiglu ? half_rows : pc.out_features;
-    const uint n_pairs = is_swiglu ? 1u : 2u;
-    vec2 sc_g[2];
-    vec2 sc_u = vec2(1.0);
-    vec2 bi_p[2];
-    for (uint p = 0u; p < n_pairs; ++p) {
+    const uint n_pairs = is_swiglu ? 2u : 4u;
+    vec2 sc_g[4];
+    vec2 sc_u[2];
+    vec2 bi_p[4];
+    [[dont_unroll]] for (uint p = 0u; p < n_pairs; ++p) {
         const uint c0 = sc0 + 2u * n_grp + 32u * p;
         sc_g[p] = vec2(1.0);
         bi_p[p] = vec2(0.0);
+        if (p < 2u) sc_u[p] = vec2(1.0);
         for (uint b = 0u; b < 2u; ++b) {
             const uint c = c0 + b;
             if (c < sc1) {
                 sc_g[p][b] = w_sc[w_row_base + c] * 64.0;
-                if (is_swiglu) sc_u[b] = w_sc[w_row_base + half_rows + c] * 64.0;
+                if (is_swiglu && p < 2u) sc_u[p][b] = w_sc[w_row_base + half_rows + c] * 64.0;
                 if (has_bias) bi_p[p][b] = uintBitsToFloat(aux_u32[c]);
             }
         }
     }
 
-    for (uint ri = 0u; ri < 4u; ++ri) {
+    [[dont_unroll]] for (uint ri = 0u; ri < 4u; ++ri) {
         const uint r = sr0 + lane_m + ri * 16u;
         if (r >= sr1) continue;
         const float pr = (!y_bf16 && is_moe_down) ? uintBitsToFloat(mp_u32[r]) : 1.0;
-        for (uint p = 0u; p < n_pairs; ++p) {
+        [[dont_unroll]] for (uint p = 0u; p < n_pairs; ++p) {
             const uint c0 = sc0 + 2u * n_grp + 32u * p;
             if (c0 >= sc1) continue;
             const vec2 rv = is_swiglu
-                ? eval_swiglu7_v2(acc[ri][0] * sc_g[0], acc[ri][1] * sc_u)
+                ? eval_swiglu7_v2(acc[ri][p] * sc_g[p], acc[ri][p + 2u] * sc_u[p])
                 : (acc[ri][p] * sc_g[p] + bi_p[p]);
             if (y_bf16) {
                 if (c0 + 1u < sc1) {
@@ -245,15 +256,14 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const bool is_moe = (pc.op_mode >= 2u);
     const bool is_swiglu = (pc.op_mode == 1u || pc.op_mode == 2u);
-    const uint tile_cols = is_swiglu ? 32u : 64u;
+    const uint tile_cols = is_swiglu ? 64u : 128u;
     const uint target_cols = (pc.op_mode == 1u) ? (pc.out_features >> 1u) : pc.out_features;
     const uint num_x = gl_NumWorkGroups.x;
     const uint num_y = gl_NumWorkGroups.y;
     uint wg_x = gl_WorkGroupID.x;
     uint wg_y = gl_WorkGroupID.y;
     if (!is_moe && num_x > 1u && num_y > 1u) {
-        // v16 Y-Band GL2 Swizzle (GROUP_Y = 4 = 256 rows = 3.0 MiB of BF16 X < 4 MiB PS5 GL2 cache!):
-        // Keeps X 100% GL2-resident across all wg_x columns (1x X read) while 4 adjacent workgroups share each 384 KiB W tile (4x W reuse)!
+        // Y-Band GL2 Swizzle (GROUP_Y = 4 = 256 rows = 3.0 MiB of BF16 X + 0.75 MiB of INT8 W = 3.75 MiB < 4 MiB PS5 GL2 cache!):
         const uint y_base = wg_y & ~3u;
         const uint cur_gy = min(4u, num_y - y_base);
         const uint loc    = (wg_y - y_base) * num_x + wg_x;
@@ -304,7 +314,7 @@ void main() {
             }
             const uint w_base = is_moe ? (active_slot * pc.moe_rows_per_expert) : (mod_id * pc.out_features);
             const uint h_rows = is_moe ? pc.out_features : target_cols;
-            run_tile_64x64(tid, cur, seg_end, sc0, sc1, w_base, h_rows, x_col_off, x_stride, is_swiglu, pc.op_mode == 3u);
+            run_tile_64x128(tid, cur, seg_end, sc0, sc1, w_base, h_rows, x_col_off, x_stride, is_swiglu, pc.op_mode == 3u);
             cur = seg_end;
         }
         sc0 = sc1;

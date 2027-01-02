@@ -2370,7 +2370,9 @@ private:
             gpc.flags        = (eff_x_bf16 ? 1u : 0u) | (y_is_bf16 ? 2u : 0u) |
                                ((bias != nullptr) ? 4u : 0u) | (bf16_round_f32_out ? 8u : 0u) |
                                (do_fuse_3way ? 32u : 0u) | (flush32 ? 64u : 0u) | (head_blocks << 8u);
-            const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u);
+            const std::uint32_t gx = use_bm64
+                ? ((op_mode == 1u) ? (((out_features >> 1u) + 63u) >> 6u) : ((out_features + 127u) >> 7u))
+                : ((op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u));
             const std::uint32_t gy = use_bm64 ? ((r_cnt + 63u) >> 6u) : ((r_cnt + 127u) >> 7u);
             return vk_ctx_.record_dispatch(use_bm64 ? kPipeV3GemmFast : kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar, trk_subcat);
         }
@@ -2932,8 +2934,9 @@ private:
                 gpc.op_mode             = 2u;
                 gpc.flags               = 1u | 2u | 16u | flush32_flag | (H << 8u) | (h << 16u);
                 gpc.moe_rows_per_expert = 2u * f_exp;
+                const std::uint32_t gu_gx = use_bm64_moe ? ((f_exp + 63u) >> 6u) : ((f_exp + 31u) >> 5u);
                 if (!vk_ctx_.record_dispatch(moe_gemm_pipe, gspans, 6u, &gpc, sizeof(gpc),
-                                             (f_exp + 31u) >> 5u, num_tiles, 1u, need_bar)) {
+                                             gu_gx, num_tiles, 1u, need_bar)) {
                     return false;
                 }
             }
@@ -2952,8 +2955,9 @@ private:
                 gpc.op_mode             = 3u;
                 gpc.flags               = 1u | 2u | flush32_flag; // x_bf16 | y_bf16 | optional flush32
                 gpc.moe_rows_per_expert = d;
+                const std::uint32_t dn_gx = use_bm64_moe ? ((d + 127u) >> 7u) : ((d + 63u) >> 6u);
                 if (!vk_ctx_.record_dispatch(moe_gemm_pipe, gspans, 6u, &gpc, sizeof(gpc),
-                                             (d + 63u) >> 6u, num_tiles, 1u, true)) {
+                                             dn_gx, num_tiles, 1u, true)) {
                     return false;
                 }
             }

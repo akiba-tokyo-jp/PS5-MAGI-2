@@ -20,12 +20,12 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 
 | 項目 | **既定 `--preset balanced`**（6 step） | 厳密基準 `--preset exact`（6 step） | ラフ高速 `--preset fast`（5 step） |
 | :--- | :--- | :--- | :--- |
-| **PS5 × 2台 推論時間（`q4_hybrid`）** | **`7分50.7秒`**（`470.65秒`） | 約 `8分10秒〜8分43.6秒`（着地1step `82.16秒`） | **`6分40.8秒`**（`400.76秒`） |
-| **エンドツーエンド総計（キャッシュ時・MP4結合込）** | **`約 7分57.3秒`**（`477.28秒`） | 約 `8分17秒〜8分50秒` | **`約 6分47秒`**（`407.4秒`） |
-| **1レイヤー処理時間（序盤〜中盤 / 着地）** | **`1.917〜1.955秒`** ／ 着地 **`2.078秒`** | `< 1.99秒` ／ 着地 **`2.048〜2.063秒`** | **`約 1.929秒`** ／ 着地 `2.122秒` |
-| **1レイヤー処理時間（全ステップ平均）** | **`1.961秒 / レイヤー`** | 約 `2.01〜2.18秒 / レイヤー` | **`2.004秒 / レイヤー`** |
+| **PS5 × 2台 推論時間（`q4_hybrid`）** | **`7分38.0秒`**（`458.03秒`） | 約 `8分00秒〜8分35秒`（着地1step `82.35秒`） | **`約 6分30秒`** |
+| **エンドツーエンド総計（キャッシュ時・MP4結合込）** | **`約 7分44.6秒`**（`464.64秒`） | 約 `8分07秒〜8分42秒` | **`約 6分37秒`** |
+| **1レイヤー処理時間（序盤〜中盤 / 着地）** | **`1.884〜1.909秒`** ／ 着地 **`2.007秒`** | `< 1.96秒` ／ 着地 **`2.058〜2.060秒`** | **`約 1.89秒`** ／ 着地 `2.05秒` |
+| **1レイヤー処理時間（全ステップ平均）** | **`1.908秒 / レイヤー`** | 約 `2.00〜2.15秒 / レイヤー` | **`約 1.95秒 / レイヤー`** |
 | **Attention / MoE 構成** | 全6step **100% Full-Attn & フル `Top-8`** | 全6step **100% Full-Attn & フル `Top-8`** | 序盤3step `Spark`+`Top-4` → 後半2step Full-Attn & `Top-8` |
-| **GEMM 累積精度** | `BM=64`・256要素 `v_pk_fma_f16` → FP32 | `BM=64`・32要素ごと FP32 フラッシュ | `BM=64`・256要素 `v_pk_fma_f16` → FP32 |
+| **GEMM 累積精度** | `BM=64×BN=128`・256要素 `v_pk_fma_f16` → FP32 | `BM=64×BN=128`・32要素ごと FP32 フラッシュ | `BM=64×BN=128`・256要素 `v_pk_fma_f16` → FP32 |
 
 * ホスト前後処理：新規プロンプトの初回 `Qwen3.5-27B`（W4A8）抽出は **`18.8〜25.2秒`**（2回目以降はキャッシュで `0.01秒`）、PS5 推論裏での VAE 事前ロードによりデコード＋MP4 書き出しは **`約 6.6秒`** です。
 
@@ -48,9 +48,9 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 
 ### 4. RDNA 2 Wave64 専用シェーダ（全9本 `< 32 KiB`）
 すべてのコンピュートシェーダを RDNA 2（`gfx1013`）の **`32 KiB` 命令キャッシュ上限未満** に収めた Wave64 専用コードとして実装しています。
-* **`BM=64` デュアル累積＆GL2 バンドスイズリング GEMM（`26,004 B`）**：トランク GEMM に `GROUP_Y = 4`（256行 ＝ `3.0 MiB < 4 MiB` GL2 キャッシュ）の 2D スイズリングを適用して重みタイルの GL2 再利用と GDDR6 読込削減（`-73.4%`）を両立し、`merge_w` エピローグに 3経路 BF16 残差加算を融合しています。実行時フラグで高速 256要素 `v_pk_fma_f16` 累積（`balanced`）と厳密 32要素 FP32 フラッシュ（`exact`、`BM=128` 基準と 1ステップ 40層で `max_abs = 0.0` ビット一致）を切り替えられます。
-* **Wave64 ゼロバリア `Pass 0` ＆ `v_pk_fma_f16` FlashAttention（`32,612 B`）**：`Pass 0`（QK-RMSNorm + 4軸 FourierRoPE）を Wave64 シャッフルのみで完結させてバリア・LDS を排除し、分岐なしフルタイル高速パス・`Q @ K^T` 128要素一括 `v_pk_fma_f16` 累積・KV レジスタ先読み・`exp2` Online-Softmax により 100% Full-Attention を高速実行します。
-* **融合カーネル＆GPU タイムスタンプ計測**：16重み一括 `dwordx4` `W3A8 / W4_INT8 → INT8` 展開＆完全 GPU `PreAdapter`（`30,932 B`）、ゼロバリア `mHC`＋`RMSNorm + ConvRot-256` 融合（`32,264 B`）に加え、Vulkan ハードウェアタイムスタンプ（`--profile-kernels`）で8カテゴリの GPU 実稼働時間を `/health` から取得できます（40層実測 `cb_active = 69.88s`：トランク GEMM `27.53s`、MoE GEMM `25.06s`、Attention `21.48s`、mHC/Norm/Rot `3.31s`、展開ほか `3.01s`）。
+* **`BM=64 × BN=128`（`4×8` レジスタブロッキング）＆GL2 スイズリング GEMM（`28,612 B`）**：出力タイル幅を倍化した `4×8` レジスタブロッキングにより LDS 読込あたりの演算密度を `2.67 FMA / ds_read_b64` へ引き上げて従来の `50.0%` 天井を突破（`QKV` `11.00 TFLOPS = 53.5%`・`Dense GU` `11.04 TFLOPS = 53.7%`・MoE `W_down` `9.54 TFLOPS = 46.4%`）しつつ、活性 `X` 読込・MoE 間接参照・バリア数を半減しています。`GROUP_Y = 4` の 2D GL2 スイズリングと `merge_w` 3経路 BF16 残差加算融合を備え、実行時フラグで高速 256要素 `v_pk_fma_f16` 累積（`balanced`）と厳密 32要素 FP32 フラッシュ（`exact`、`BM=128` 基準と 1ステップ 40層で `max_abs = 0.0` ビット一致）を切り替えられます。
+* **4-WG/WGP バンク競合ゼロ＆完全アンロール `v_pk_fma_f16` FlashAttention（`31,392 B`）**：RDNA 2 WGP（128 KiB LDS）上で `4 WGs/WGP`（`16 Wave64/WGP`、108 VGPR）を維持しつつ、`s_kv` の2方向バンク競合解消と転置 `f16vec4 s_p4`（`P @ V` 重み LDS 読込 `-50%`）、`Q @ K^T` および `P @ V` の両ホットループ完全アンロールにより Attention 実行時間を `21.46s → 19.08s`（`+12.5%` 高速化、`8.01 TFLOPS / PS5`）へ短縮しています。
+* **融合カーネル・連続生成＆サブカテゴリ別 GPU タイムスタンプ計測**：16重み一括 `dwordx4` `W3A8 / W4_INT8 → INT8` 展開＆完全 GPU `PreAdapter`（`30,932 B`）、ゼロバリア `mHC`＋`RMSNorm + ConvRot-256` 融合（`32,264 B`）、送受信スレッド常駐化による PS5 再起動なしの連続クリップ生成に加え、Vulkan ハードウェアタイムスタンプ（`--profile-kernels`）でトランク種類別・MoE・Attention の GPU 実稼働時間を `/health` から分離計測できます（40層実測 `cb_active = 65.53〜65.90s`：MoE GEMM `23.97s`、Attention `19.25s`、トランク GEMM `17.75s`、mHC/Norm/Rot `3.23s`、展開ほか `1.70s`）。
 
 ### 5. 蒸留 LoRA 事前融合・メモリ＆HTTP 安全保護
 * **6ステップ蒸留 LoRA**：モデル変換時に `magi2_dmd2_v3_4-6step_WIP_g0042` を FP32 で事前融合し、CFG 不要の 6ステップ Euler サンプリング（`video_shift=7.0`, `audio_shift=3.0`）で生成します。
@@ -60,7 +60,7 @@ PlayStation 5 × 2台（1GbE LAN 接続）を使って、482B パラメータの
 
 ## 品質検証と再現測定
 
-* **実機潜在比較（同一量子化重み `W4_INT8` + `W3A8` 基準）**：6ステップ完走後の潜在表現（`v_lat` / `a_lat`）において、既定 `--preset balanced`（`470.65秒`）は `--preset exact` 基準比で **映像 `cos = 0.9303`（`PSNR = 23.31 dB`）・音声 `cos = 0.9792`（`PSNR = 26.76 dB`）**、`--preset exact` は全ステップ `Q8_0` 通信基準（`911.45秒`）比で **映像 `cos = 0.9162`・音声 `cos = 0.9606`** です。また `--preset fast` 実行直後に PS5 を再起動せず `--preset exact` へ戻した 1ステップ検証では、映像・音声とも **`cosine = 1.000000`・`max_abs = 0.000000`（`PSNR = inf dB`）** で元の `exact` 出力に完全一致することを確認しています。
+* **実機潜在比較（同一量子化重み `W4_INT8` + `W3A8` 基準）**：6ステップ完走後の潜在表現（`v_lat` / `a_lat`）において、既定 `--preset balanced`（`458.03秒`）は `--preset exact` 基準比で **映像 `cos = 0.9303`（`PSNR = 23.31 dB`）・音声 `cos = 0.9792`（`PSNR = 26.76 dB`）**、`--preset exact` は全ステップ `Q8_0` 通信基準（`911.45秒`）比で **映像 `cos = 0.9162`・音声 `cos = 0.9606`** です。また `--preset fast` 実行直後に PS5 を再起動せず `--preset exact` へ戻した 1ステップ検証では、映像・音声とも **`cosine = 1.000000`・`max_abs = 0.000000`（`PSNR = inf dB`）** で元の `exact` 出力に完全一致することを確認しています。
 * **離散 `Top-8` MoE ルーティングの感度と固定ルーティング精度**：MAGI-2 は 36層の MoE 層それぞれに **4,096 個（16ヘッド × 256個）** のエキスパートを持ち、6ステップで 1トークンあたり **3,456 回の `Top-8` 選択（計 27,648 枠）** を行うため、微小な丸め差でも境界順位（8位/9位）の分岐により動きのタイミングが数フレーム前後します。エキスパート選択を固定した 6層×6ステップ制御実験（`tests/test_ps5_magi2.py` `test_10`）では、対 `BF16` 参照で `exact` が `cos > 0.9995`、`--fast-gemm` 経路でも `cos > 0.9990` を満たします（無圧縮 482B `BF16` フルモデル［約 964 GB］との直接比較はメモリ制約上対象外とし、単体量子化精度とミニ構成パリティを単体テストで検証しています）。
 * **再現測定コマンド**：推論時に自動保存される `.latents.pt` 同士を以下のツールで比較できます。
 
@@ -133,7 +133,7 @@ python3 tools/magi2_client_pipeline.py \
 **`PS5-MAGI-2`** (`Title PPSA99196`, HTTP `:8090`, Dual-PS5 RPC `:8091`) runs Sand AI's **482B-parameter (~28B active/token) 40-layer joint audio-video Diffusion Transformer (`sand-ai/MAGI-2`)** natively across two PlayStation 5 consoles over 1GbE LAN using C++20, Direct-Vulkan (9 `gfx1013` Wave64 SPIR-V shaders `< 32 KiB`), and `16 KiB`-page aligned `QD=8` zero-copy Gen4 NVMe `O_DIRECT` streaming (`~2,365 MiB/s` / `~2.31 GiB/s`).
 
 * **Performance (`640×352` · `5.0s` · `12.5 fps` · `15,273 tokens` · 44.1 kHz Stereo Audio)**:
-  * **Default `--preset balanced` (6 steps, 100% Exact Full-Attention & Full `Top-8` MoE)**: **`7m 50.7s`** (`470.65s` Dual-PS5 denoising, **`1.961s / layer`** average, **`1.917–1.955s / layer`** on Steps 1–5; **`~7m 57.3s`** cached end-to-end with `~6.6s` pre-warmed host VAE decode & MP4 mux).
-  * **Strict `--preset exact` (6 steps, 32-elem FP32-flush `BM=64` GEMM, bit-identical `max_abs = 0.0` to `BM=128` on 1-step 40L)**: **`2.048–2.063s / layer`** on `Q8_0` landing steps (`< 1.99s / layer` on `q4_hybrid` steps).
-  * **Draft `--preset fast` (5 steps, early `Spark` + `Top-4` -> Full-Attention & `Top-8` landing)**: **`6m 40.8s`** (`400.76s` Dual-PS5; runtime-toggleable back to `exact` with `max_abs = 0.0` without rebooting PS5).
-* **Key Design**: Full-40L 50/50 `SP + TP` sharding (`20.56 TFLOPS FP32` / `41.12 TFLOPS FP16` combined), Onion WB `HOST_CACHED` wire/readback buffers over unidirectional 2-socket TCP with 2-slot async ping-pong 4-chunk `RS`/`AG` & single-CB `Tr2 RS` overlap, modality-aware `FWHT-32 Hadamard-NF4` video wire sync with 100% `Q8_0` audio/text preservation, `4+4` balanced 4-ring NVMe streaming (`0.012 ms/layer` steady-state exposed wait) + 3-bank MoE unpack arena (`4,576 MiB` workspace), `GROUP_Y=4` GL2 band-swizzled `BM=64` GEMM (`-73.4%` Trunk GDDR6 traffic), Wave64 zero-barrier `Pass 0` & branchless `v_pk_fma_f16` FlashAttention, and bounded `128 MiB` HTTP/RPC `413` protection.
+  * **Default `--preset balanced` (6 steps, 100% Exact Full-Attention & Full `Top-8` MoE)**: **`7m 38.0s`** (`458.03s` Dual-PS5 denoising, **`1.908s / layer`** average, **`1.884–1.909s / layer`** on Steps 1–5; **`~7m 44.6s`** cached end-to-end with `~6.6s` pre-warmed host VAE decode & MP4 mux).
+  * **Strict `--preset exact` (6 steps, 32-elem FP32-flush `BM=64×BN=128` GEMM, bit-identical `max_abs = 0.0` to `BM=128` on 1-step 40L)**: **`2.058–2.060s / layer`** on `Q8_0` landing steps (`< 1.96s / layer` on `q4_hybrid` steps).
+  * **Draft `--preset fast` (5 steps, early `Spark` + `Top-4` -> Full-Attention & `Top-8` landing)**: **`~6m 30s`** (runtime-toggleable back to `exact` with `max_abs = 0.0` without rebooting PS5).
+* **Key Design**: Full-40L 50/50 `SP + TP` sharding (`20.56 TFLOPS FP32` / `41.12 TFLOPS FP16` combined), persistent full-duplex RPC threads for zero-restart continuous clip generation, Onion WB `HOST_CACHED` wire/readback buffers over unidirectional 2-socket TCP with 2-slot async ping-pong `RS`/`AG` & single-CB `Tr2 RS` overlap, modality-aware `FWHT-32 Hadamard-NF4` video wire sync with 100% `Q8_0` audio/text preservation, `4+4` balanced 4-ring NVMe streaming + 3-bank MoE unpack arena (`4,576 MiB` workspace), `BM=64 × BN=128` (`4×8` register-blocked, `2.67 FMA/LDS`) `GROUP_Y=4` GL2 band-swizzled GEMM (`53.5–53.7%` peak Trunk utilization), conflict-free 4-WG/WGP unrolled `Q@K^T` & `P@V` `v_pk_fma_f16` FlashAttention (`+12.5%` faster, `8.01 TFLOPS/PS5`), execution-isolated per-sub-category Vulkan GPU timestamp profiling (`cb_active = 65.53–65.90s`), and bounded `128 MiB` HTTP/RPC `413` protection.
