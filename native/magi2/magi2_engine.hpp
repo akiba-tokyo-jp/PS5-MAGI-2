@@ -2312,6 +2312,24 @@ private:
         bool eff_x_bf16 = x_is_bf16;
         bool need_bar = barrier_before;
 
+        const auto trk_subcat = [&]() noexcept -> GpuProfSubCat {
+            switch (trk_slot) {
+                case kTrkAttnQkv:  return kGpuSubTrkQkv;
+                case kTrkAttnPrj:  return kGpuSubTrkAttnPrj;
+                case kTrkMoeSplit: return kGpuSubTrkSplit;
+                case kTrkMoeMerge: return kGpuSubTrkMerge;
+                case kTrkMoeSGu:   return kGpuSubTrkSharedGu;
+                case kTrkMoeSDn:   return kGpuSubTrkSharedDn;
+                case kTrkMoeMGu:   return kGpuSubTrkModGu;
+                case kTrkMoeMDn:   return kGpuSubTrkModDn;
+                case kTrkAux:      return kGpuSubTrkRouterGate;
+                default:
+                    if (op_mode == 1u) return kGpuSubTrkDenseGu;
+                    if (in_features == hdr_.intermediate_size && out_features == hdr_.hidden_size) return kGpuSubTrkDenseDn;
+                    return kGpuSubTrkRouterGate;
+            }
+        }();
+
         if (is_planar_rot) {
             const std::uint32_t slot = (trk_slot < kTrkSlotCnt) ? trk_slot : 0u;
             if (!x_already_rotated) {
@@ -2354,7 +2372,7 @@ private:
                                (do_fuse_3way ? 32u : 0u) | (flush32 ? 64u : 0u) | (head_blocks << 8u);
             const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u);
             const std::uint32_t gy = use_bm64 ? ((r_cnt + 63u) >> 6u) : ((r_cnt + 127u) >> 7u);
-            return vk_ctx_.record_dispatch(use_bm64 ? kPipeV3GemmFast : kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar);
+            return vk_ctx_.record_dispatch(use_bm64 ? kPipeV3GemmFast : kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar, trk_subcat);
         }
 
         if (dt == MAGI2_DTYPE_F32 || dt == MAGI2_DTYPE_BF16) {
@@ -2378,7 +2396,7 @@ private:
                                (head_blocks << 8u);
             const std::uint32_t gx = (op_mode == 1u) ? (((out_features >> 1u) + 31u) >> 5u) : ((out_features + 63u) >> 6u);
             const std::uint32_t gy = (r_cnt + 127u) >> 7u;
-            return vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar);
+            return vk_ctx_.record_dispatch(kPipeV3Gemm, gspans, 6u, &gpc, sizeof(gpc), gx, gy, 1u, need_bar, trk_subcat);
         }
         return false;
     }

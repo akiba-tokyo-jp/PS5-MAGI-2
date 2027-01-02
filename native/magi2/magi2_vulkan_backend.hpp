@@ -142,12 +142,33 @@ enum GpuProfCat : std::uint32_t {
     kGpuCatCount        = 8u,
 };
 
+enum GpuProfSubCat : std::uint32_t {
+    kGpuSubNone         = 0u,
+    kGpuSubTrkQkv       = 1u,
+    kGpuSubTrkAttnPrj   = 2u,
+    kGpuSubTrkSplit     = 3u,
+    kGpuSubTrkMerge     = 4u,
+    kGpuSubTrkSharedGu  = 5u,
+    kGpuSubTrkSharedDn  = 6u,
+    kGpuSubTrkModGu     = 7u,
+    kGpuSubTrkModDn     = 8u,
+    kGpuSubTrkDenseGu   = 9u,
+    kGpuSubTrkDenseDn   = 10u,
+    kGpuSubTrkRouterGate= 11u,
+    kGpuSubMoeGu        = 12u,
+    kGpuSubMoeDn        = 13u,
+    kGpuSubAttnPass0    = 14u,
+    kGpuSubAttnMain     = 15u,
+    kGpuSubCount        = 16u,
+};
+
 struct GpuStepTimestampProfile {
     std::uint64_t cb_active_us        = 0u;
     std::uint64_t kernel_sum_us       = 0u;
     std::uint64_t barrier_ovh_us      = 0u;
     std::uint64_t inter_cb_gap_us     = 0u;
     std::uint64_t cat_us[kGpuCatCount]{};
+    std::uint64_t sub_us[kGpuSubCount]{};
     std::uint32_t cb_submits          = 0u;
     std::uint32_t dispatches          = 0u;
 };
@@ -646,6 +667,7 @@ public:
         prof_prev_cb_end_tick_   = 0u;
         prof_has_prev_cb_end_    = false;
         for (std::uint32_t c = 0u; c < kGpuCatCount; ++c) prof_cat_ticks_[c] = 0u;
+        for (std::uint32_t sc = 0u; sc < kGpuSubCount; ++sc) prof_sub_ticks_[sc] = 0u;
         prof_cb_submits_         = 0u;
         prof_dispatches_         = 0u;
     }
@@ -663,6 +685,9 @@ public:
         for (std::uint32_t c = 0u; c < kGpuCatCount; ++c) {
             ksum_ticks    += prof_cat_ticks_[c];
             out.cat_us[c]  = ticks_to_us(prof_cat_ticks_[c]);
+        }
+        for (std::uint32_t sc = 0u; sc < kGpuSubCount; ++sc) {
+            out.sub_us[sc] = ticks_to_us(prof_sub_ticks_[sc]);
         }
         out.kernel_sum_us  = ticks_to_us(ksum_ticks);
         out.barrier_ovh_us = (ts_detail_kernels_ && prof_cb_active_ticks_ > ksum_ticks)
@@ -797,6 +822,28 @@ public:
         }
     }
 
+    static GpuProfSubCat classify_sub_dispatch(
+        Magi2PipeId   pid,
+        const void *  push_data,
+        std::uint32_t push_bytes,
+        GpuProfSubCat sub_hint
+    ) noexcept {
+        if (sub_hint != kGpuSubNone) return sub_hint;
+        if ((pid == kPipeV3Attn || pid == kPipeAttn) && push_data && push_bytes >= sizeof(PushAttn)) {
+            const auto * ap = static_cast<const PushAttn *>(push_data);
+            return ((ap->pass_mode & 0xFFu) == 0u) ? kGpuSubAttnPass0 : kGpuSubAttnMain;
+        }
+        if ((pid == kPipeV3Gemm || pid == kPipeV3GemmFast) && push_data && push_bytes >= sizeof(PushV3Gemm)) {
+            const auto * gp = static_cast<const PushV3Gemm *>(push_data);
+            if (gp->op_mode == 2u) return kGpuSubMoeGu;
+            if (gp->op_mode == 3u) return kGpuSubMoeDn;
+            if (gp->op_mode == 1u) return kGpuSubTrkDenseGu;
+            if (gp->in_features >= 8192u && gp->out_features == 6144u) return kGpuSubTrkDenseDn;
+            return kGpuSubTrkRouterGate;
+        }
+        return kGpuSubNone;
+    }
+
     bool record_dispatch(
         Magi2PipeId        pid,
         const BufferSpan * spans,
@@ -806,10 +853,12 @@ public:
         std::uint32_t      gx,
         std::uint32_t      gy = 1u,
         std::uint32_t      gz = 1u,
-        bool               barrier_before = true
+        bool               barrier_before = true,
+        GpuProfSubCat      sub_hint = kGpuSubNone
     ) noexcept {
         if (!recording_ && !begin_batch()) return false;
-        if (barrier_before) cmd_compute_barrier();
+        const bool want_detail_ts = ts_enabled_ && ts_detail_kernels_ && (gx > 0u && gy > 0u && gz > 0u);
+        if (barrier_before || want_detail_ts) cmd_compute_barrier();
         if (!bind_pipeline_and_descriptors(pid, spans, num_spans)) return false;
         const std::uint32_t s = cur_slot_;
         if (gx > 0u && gy > 0u && gz > 0u) ++slot_raw_disps_[s];
@@ -820,6 +869,7 @@ public:
         if (time_this) {
             const std::uint32_t di = slot_disp_count_[s]++;
             slot_disp_cats_[s][di] = static_cast<std::uint8_t>(classify_dispatch(pid, push_data, push_bytes));
+            slot_disp_subs_[s][di] = static_cast<std::uint8_t>(classify_sub_dispatch(pid, push_data, push_bytes, sub_hint));
             q0 = 2u + 2u * di;
             pfn_cmd_write_ts_(cmds_[s], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pools_[s], q0);
         }
@@ -1072,7 +1122,9 @@ private:
             const std::uint64_t t1 = ts_harvest_buf_[2u + 2u * d + 1u] & ts_valid_mask_;
             if (t1 >= t0) {
                 const std::uint32_t cat = slot_disp_cats_[s][d];
+                const std::uint32_t sub = slot_disp_subs_[s][d];
                 if (cat < kGpuCatCount) prof_cat_ticks_[cat] += (t1 - t0);
+                if (sub > kGpuSubNone && sub < kGpuSubCount) prof_sub_ticks_[sub] += (t1 - t0);
             }
         }
         prof_cb_submits_ += 1u;
@@ -1155,6 +1207,7 @@ private:
     std::uint32_t                           slot_raw_disps_[2]{};
     std::uint32_t                           slot_reset_queries_[2]{};
     std::uint8_t                            slot_disp_cats_[2][kMaxDispsTimedSlot]{};
+    std::uint8_t                            slot_disp_subs_[2][kMaxDispsTimedSlot]{};
     std::uint64_t                           ts_harvest_buf_[kMaxQueriesPerSlot]{};
     bool                                    ts_enabled_                = false;
     bool                                    ts_detail_kernels_         = false;
@@ -1164,6 +1217,7 @@ private:
     std::uint64_t                           prof_prev_cb_end_tick_     = 0u;
     bool                                    prof_has_prev_cb_end_      = false;
     std::uint64_t                           prof_cat_ticks_[kGpuCatCount]{};
+    std::uint64_t                           prof_sub_ticks_[kGpuSubCount]{};
     std::uint32_t                           prof_cb_submits_           = 0u;
     std::uint32_t                           prof_dispatches_           = 0u;
     std::uint32_t                           cur_slot_                  = 0u;

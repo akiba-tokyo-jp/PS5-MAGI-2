@@ -448,7 +448,7 @@ void handle_http_client(
                 g_infer_mtx.unlock();
             }
         }
-        char json[4096];
+        char json[6144];
         const auto & hdr   = engine.header();
         const auto & bud   = engine.budget();
         const auto & vk    = engine.vulkan_info();
@@ -517,7 +517,22 @@ void handle_http_client(
             "    \"trunk_unpack_us\": %llu,\n"
             "    \"mhc_norm_rot_us\": %llu,\n"
             "    \"router_misc_us\": %llu,\n"
-            "    \"wire_comm_us\": %llu\n"
+            "    \"wire_comm_us\": %llu,\n"
+            "    \"trk_qkv_us\": %llu,\n"
+            "    \"trk_attn_prj_us\": %llu,\n"
+            "    \"trk_split_us\": %llu,\n"
+            "    \"trk_merge_us\": %llu,\n"
+            "    \"trk_shared_gu_us\": %llu,\n"
+            "    \"trk_shared_dn_us\": %llu,\n"
+            "    \"trk_mod_gu_us\": %llu,\n"
+            "    \"trk_mod_dn_us\": %llu,\n"
+            "    \"trk_dense_gu_us\": %llu,\n"
+            "    \"trk_dense_dn_us\": %llu,\n"
+            "    \"trk_router_gate_us\": %llu,\n"
+            "    \"moe_gu_us\": %llu,\n"
+            "    \"moe_dn_us\": %llu,\n"
+            "    \"attn_p0_us\": %llu,\n"
+            "    \"attn_main_us\": %llu\n"
             "  },\n"
             "  \"last_error\": \"%s\"\n"
             "}\n",
@@ -577,6 +592,21 @@ void handle_http_client(
             static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatMhcNormRot]),
             static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatRouterMisc]),
             static_cast<unsigned long long>(gprof.cat_us[magi2::kGpuCatWireComm]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkQkv]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkAttnPrj]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkSplit]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkMerge]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkSharedGu]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkSharedDn]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkModGu]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkModDn]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkDenseGu]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkDenseDn]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubTrkRouterGate]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubMoeGu]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubMoeDn]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubAttnPass0]),
+            static_cast<unsigned long long>(gprof.sub_us[magi2::kGpuSubAttnMain]),
             engine.last_error());
         send_http_response(client_fd, 200, "OK", "application/json", json, static_cast<std::size_t>(len));
         ::close(client_fd);
